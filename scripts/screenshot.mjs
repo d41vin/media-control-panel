@@ -28,7 +28,7 @@ import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { browserName, browserPath as browserPathOf, browserVersion, ensureExtension, extensionArgs } from './browser.mjs';
+import { assertDebugPortFree, browserName, browserPath as browserPathOf, browserVersion, ensureExtension, extensionArgs } from './browser.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // the repo keeps the extension in extension/; the packaged archive has it
@@ -100,6 +100,7 @@ async function main() {
   let ws = null;
 
   try {
+    await assertDebugPortFree(PORT);
     await waitFor(async () => {
       const r = await fetch(`http://127.0.0.1:${SERVE_PORT}/test/media-page.html`);
       return r.ok;

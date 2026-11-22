@@ -25,7 +25,7 @@
 
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
-import { browserName, browserPath as browserPathOf, browserVersion, ensureExtension, extensionArgs } from './browser.mjs';
+import { assertDebugPortFree, browserName, browserPath as browserPathOf, browserVersion, ensureExtension, extensionArgs } from './browser.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -110,6 +110,7 @@ async function main() {
   let ws = null;
 
   try {
+    await assertDebugPortFree(PORT);
     await waitFor(async () => {
       const r = await fetch(`http://127.0.0.1:${SERVE_PORT}/test/media-audio.html`);
       return r.ok;

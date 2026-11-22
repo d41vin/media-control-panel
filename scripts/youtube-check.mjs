@@ -22,7 +22,7 @@
 
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
-import { browserName, browserPath as browserPathOf, browserVersion, ensureExtension, extensionArgs } from './browser.mjs';
+import { assertDebugPortFree, browserName, browserPath as browserPathOf, browserVersion, ensureExtension, extensionArgs } from './browser.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -193,6 +193,7 @@ async function main() {
   let browserProcess = null;
   let ws = null;
   try {
+    await assertDebugPortFree(PORT);
     const browserPath = browserPathOf();
     const browserInfo = `${browserName()} ${browserVersion(browserPath) ?? '(version unknown)'}`;
     console.log(`browser: ${browserInfo} — ${browserPath}`);
@@ -224,18 +225,20 @@ async function main() {
       ws.addEventListener('error', rej);
     });
     const cdp = new Cdp(ws);
-    await ensureExtension((method, params) => cdp.send(method, params), EXT);
+    const loadedId = await ensureExtension((method, params) => cdp.send(method, params), EXT);
 
+    const expectedWorkerUrl = loadedId ? `chrome-extension://${loadedId}/background.js` : null;
     const sw = await waitFor(async () => {
       const { targetInfos } = await cdp.send('Target.getTargets');
-      return targetInfos.find((t) => t.type === 'service_worker' && t.url.endsWith('/background.js'));
-    }, 30000, 250, 'extension service worker', async () => {
+      return targetInfos.find((t) => t.type === 'service_worker' &&
+        (expectedWorkerUrl ? t.url === expectedWorkerUrl : t.url.endsWith('/background.js')));
+    }, 30000, 250, `extension service worker${expectedWorkerUrl ? `: ${expectedWorkerUrl}` : ''}`, async () => {
       const { targetInfos } = await cdp.send('Target.getTargets');
       return targetInfos.filter((t) => t.type === 'service_worker').slice(0, 8).map((t) => t.url);
     });
     const swSession = (await cdp.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true })).sessionId;
-    const extId = new URL(sw.url).host;
-    console.log(`extension loaded: ${extId}`);
+    const extId = loadedId ?? new URL(sw.url).host;
+    console.log(`extension loaded: ${extId}; worker: ${sw.url}`);
 
     // --- youtube.com, playing ------------------------------------------------
     const yt = await cdp.send('Target.createTarget', { url: VIDEO });

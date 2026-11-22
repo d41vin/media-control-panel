@@ -40,6 +40,14 @@ export function browserPath() {
   return found;
 }
 
+/** Refuse to attach a new rig to an endpoint left by an earlier browser. */
+export async function assertDebugPortFree(port) {
+  const free = await fetch(`http://127.0.0.1:${port}/json/version`).then(() => false, () => true);
+  if (!free) {
+    throw new Error(`debug port ${port} is already in use — kill the leftover test browser first`);
+  }
+}
+
 /**
  * The browser's own version, or null when unavailable. Never runs the
  * browser: on Windows `chrome.exe --version` hands off to a running session

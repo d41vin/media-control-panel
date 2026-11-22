@@ -15,7 +15,7 @@
 
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
-import { browserName, browserPath as browserPathOf, browserVersion, ensureExtension, extensionArgs } from './browser.mjs';
+import { assertDebugPortFree, browserName, browserPath as browserPathOf, browserVersion, ensureExtension, extensionArgs } from './browser.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -140,9 +140,7 @@ async function main() {
     // a zombie browser from a killed/failed run holds the debug port; attaching
     // to it would drive a stale session (old tabs, old extension) and produce
     // phantom assertions — refuse to run instead
-    if (!(await fetch(`http://127.0.0.1:${PORT}/json/version`).then(() => false, () => true))) {
-      throw new Error(`debug port ${PORT} is already in use — kill the leftover test browser first`);
-    }
+    await assertDebugPortFree(PORT);
     await waitFor(async () => {
       const r = await fetch(`http://127.0.0.1:${SERVE_PORT}/test/background-mock.html`);
       return r.ok;
