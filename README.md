@@ -248,7 +248,10 @@ command matrix plus the speed-policy and boost state machines.
 ### Testing
 
 Everything runs against an isolated temporary browser profile — never your normal
-browser profile. The test rigs default to Google Chrome (Edge via `MCP_BROWSER=edge`).
+browser profile. The test rigs default to Google Chrome (Edge via `MCP_BROWSER=edge`),
+checking both standard system locations and per-user installs under `%LOCALAPPDATA%`.
+For a custom install, set `MCP_BROWSER_PATH` to an existing `chrome.exe` or `msedge.exe`;
+it must match `MCP_BROWSER` when that is set, or its filename selects the family otherwise.
 
 **Last verified: Google Chrome 156.0.8078.76, 2026-11-04.**
 

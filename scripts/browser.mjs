@@ -2,7 +2,9 @@
 //
 // Google Chrome is the primary target (the user's daily browser); Microsoft
 // Edge stays available for comparison. MCP_BROWSER=chrome|edge overrides the
-// autodetection.
+// autodetection. MCP_BROWSER_PATH selects an explicit executable in that
+// family (or infers the family from chrome.exe/msedge.exe when MCP_BROWSER is
+// unset).
 //
 // Loading the unpacked extension differs per browser:
 //   - Edge: --disable-extensions-except + --load-extension on the command
@@ -15,8 +17,9 @@
 
 import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 
-const CANDIDATES = {
+const SYSTEM_CANDIDATES = {
   chrome: [
     'C:/Program Files/Google/Chrome/Application/chrome.exe',
     'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
@@ -27,15 +30,51 @@ const CANDIDATES = {
   ],
 };
 
-export function browserName() {
-  const forced = (process.env.MCP_BROWSER || '').toLowerCase();
-  if (forced === 'chrome' || forced === 'edge') return forced;
-  return CANDIDATES.chrome.some(existsSync) ? 'chrome' : 'edge';
+/** Standard executable candidates, with system installs kept in their original order. */
+export function browserCandidates(env = process.env) {
+  const candidates = {
+    chrome: [...SYSTEM_CANDIDATES.chrome],
+    edge: [...SYSTEM_CANDIDATES.edge],
+  };
+  if (env.LOCALAPPDATA) {
+    candidates.chrome.push(join(env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+    candidates.edge.push(join(env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
+  }
+  return candidates;
 }
 
-export function browserPath() {
-  const name = browserName();
-  const found = CANDIDATES[name].find(existsSync);
+function overrideName(path) {
+  const executable = path?.split(/[\\/]/).pop()?.toLowerCase();
+  if (executable === 'chrome.exe') return 'chrome';
+  if (executable === 'msedge.exe') return 'edge';
+  return null;
+}
+
+export function browserName(env = process.env, candidates = browserCandidates(env), exists = existsSync) {
+  const forced = (env.MCP_BROWSER || '').toLowerCase();
+  if (forced === 'chrome' || forced === 'edge') return forced;
+  const selected = overrideName(env.MCP_BROWSER_PATH?.trim());
+  if (selected) return selected;
+  return candidates.chrome.some(exists) ? 'chrome' : 'edge';
+}
+
+export function browserPath(env = process.env, candidates = browserCandidates(env), exists = existsSync) {
+  const name = browserName(env, candidates, exists);
+  const override = env.MCP_BROWSER_PATH?.trim();
+  if (override) {
+    const selected = overrideName(override);
+    if (!selected) {
+      throw new Error(`MCP_BROWSER_PATH must point to chrome.exe or msedge.exe: ${override}`);
+    }
+    if (selected !== name) {
+      throw new Error(`MCP_BROWSER_PATH selects ${selected}, but MCP_BROWSER=${name} requires the ${name} executable: ${override}`);
+    }
+    if (!exists(override)) {
+      throw new Error(`MCP_BROWSER_PATH executable does not exist: ${override}`);
+    }
+    return override;
+  }
+  const found = candidates[name].find(exists);
   if (!found) throw new Error(`no ${name} installation found`);
   return found;
 }
