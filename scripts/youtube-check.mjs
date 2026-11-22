@@ -33,11 +33,21 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const EXT = existsSync(join(ROOT, 'extension', 'manifest.json')) ? join(ROOT, 'extension') : ROOT;
 const PORT = 9233;
 const VIDEO = 'https://www.youtube.com/watch?v=aqz-KE-bpKQ';
-// Public multi-video playlist used by youtube-search-python's documentation.
-// The scenario always asserts identities read from the live page, never these
-// IDs as proof of remote behavior; an unavailable playlist is an explicit SKIP.
-const PLAYLIST = 'https://www.youtube.com/watch?v=K4DyBUG242c&list=PLRBp0Fe2GpgmsW46rJyudVFlY6IYjFBIK&index=1';
-const PLAYLIST_LABEL = 'labelled public playlist: first-video Previous / Next / Previous';
+// Use the current first item in the official Blender Open Movies playlist:
+// SINGULARITY is a stable 391-second video, not the original short/unavailable
+// fixture that advanced before its first state could be checked.
+const PLAYLIST_ID = 'PL6B3937A5D230E335';
+// YouTube's current playlist watchEndpoint is zero-based: index=0 is FIRST
+// (index=1 silently selects the second queue position / enables Previous).
+const PLAYLIST = `https://www.youtube.com/watch?v=l5OZu-IrXpw&list=${PLAYLIST_ID}&index=0&autoplay=0`;
+const PLAYLIST_LABEL = 'Official Blender Open Movies playlist: first-video Previous / Next / Previous';
+const VIDEO_ID_EXPR = `(() => {
+  const u = new URL(location.href);
+  const embedded = u.pathname.match(/^\\/embed\\/([^/?]+)/);
+  let apiId = null;
+  try { apiId = document.getElementById('movie_player')?.getVideoData?.().video_id || null; } catch {}
+  return apiId || u.searchParams.get('v') || embedded?.[1] || null;
+})()`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
@@ -251,10 +261,10 @@ async function main() {
     console.log(`extension loaded: ${extId}; worker: ${sw.url}`);
 
     // --- youtube.com, playing ------------------------------------------------
-    const yt = await cdp.send('Target.createTarget', { url: VIDEO });
-    const ytSession = (await cdp.send('Target.attachToTarget', { targetId: yt.targetId, flatten: true })).sessionId;
+    let yt = await cdp.send('Target.createTarget', { url: VIDEO });
+    let ytSession = (await cdp.send('Target.attachToTarget', { targetId: yt.targetId, flatten: true })).sessionId;
     await cdp.send('Runtime.enable', {}, ytSession);
-    const ytTabId = await waitFor(
+    let ytTabId = await waitFor(
       () => evalIn(cdp, swSession, `chrome.tabs.query({url:'https://www.youtube.com/*'}).then(t => t[0]?.id)`, { await: true }),
       30000,
       250,
@@ -504,18 +514,39 @@ async function main() {
     // playlist whose extension controls disagree with the site is a failure.
     let playlist = null;
     try {
-      await evalIn(cdp, swSession, `chrome.tabs.update(${ytTabId}, { url: ${JSON.stringify(PLAYLIST)} })`, { await: true });
+      // Isolate the first-item state from the preceding watch/speed scenario:
+      // pause and close that player, reset the global rate, then open a FRESH
+      // tab directly on the long playlist item (no old autoplay/end events).
+      await evalIn(cdp, ytSession, `(() => {
+         document.getElementById('movie_player')?.pauseVideo?.();
+         document.querySelector('video')?.pause();
+       })()`);
+      await evalIn(cdp, swSession, `chrome.storage.local.set({ speed: 1 })`, { await: true });
+      await cdp.send('Target.closeTarget', { targetId: yt.targetId });
+      yt = await cdp.send('Target.createTarget', { url: PLAYLIST });
+      ytSession = (await cdp.send('Target.attachToTarget', { targetId: yt.targetId, flatten: true })).sessionId;
+      await cdp.send('Runtime.enable', {}, ytSession);
+      ytTabId = await waitFor(
+        () => evalIn(cdp, swSession, `chrome.tabs.query({ url: 'https://www.youtube.com/*' }).then(ts => ts.find(t => (t.url || '').includes(${JSON.stringify(PLAYLIST_ID)}))?.id)`, { await: true }),
+        30000,
+        250,
+        `${PLAYLIST_LABEL} fresh tab ID`,
+      );
+      await evalIn(cdp, swSession, `chrome.storage.session.set({ recent: [${ytTabId}] })`, { await: true });
+      await evalIn(cdp, popupSession, `location.reload()`);
       const originalId = await waitFor(
         () => evalIn(cdp, ytSession, `(() => {
            const u = new URL(location.href);
-           const index = u.searchParams.get('index');
            const video = document.querySelector('video');
-           if (u.searchParams.get('list') === 'PLRBp0Fe2GpgmsW46rJyudVFlY6IYjFBIK' &&
-             (!index || index === '1') && video) {
-             // Keep this labelled FIRST-video case stationary while the popup
-             // probes; autoplay/short videos otherwise advance before assertion.
+           // Pause BEFORE checking YouTube's mutable display index: that index
+           // can advance before metadata, while the actual identity is still
+           // the first item. The required no-Previous assertion remains below.
+           if (video) {
+             document.getElementById('movie_player')?.pauseVideo?.();
              video.pause();
-             return u.searchParams.get('v');
+           }
+           if (u.searchParams.get('list') === ${JSON.stringify(PLAYLIST_ID)} && video) {
+             return ${VIDEO_ID_EXPR};
            }
            return null;
          })()`),
@@ -524,12 +555,42 @@ async function main() {
         `${PLAYLIST_LABEL} availability`,
         () => prerequisiteState(cdp, ytSession),
       );
-      playlist = { originalId };
+      playlist = { originalId, url: PLAYLIST };
+      console.log('  playlist setup:', bounded(playlist));
     } catch (error) {
       skip(PLAYLIST_LABEL, bounded(error?.message ?? error, 800));
     }
 
     if (playlist) {
+      // Make auto-hiding site transport controls genuinely laid out before the
+      // availability probe; pageProbe correctly treats zero-layout as hidden.
+      await evalIn(cdp, swSession, `chrome.tabs.update(${ytTabId}, { active: true })`, { await: true });
+      await cdp.send('Target.activateTarget', { targetId: yt.targetId });
+      const playerRect = await evalIn(cdp, ytSession, `(() => {
+         const video = document.querySelector('video');
+         video?.scrollIntoView({ block: 'center' });
+         const r = video?.getBoundingClientRect();
+         return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+       })()`);
+      const stabilizePlaylist = async () => {
+        // YouTube may still start a playlist despite autoplay=0. Pause through
+        // both the player and element on every observation, and hold the mouse
+        // over the player so its auto-hiding controls remain genuinely eligible.
+        await evalIn(cdp, ytSession, `(() => {
+           const video = document.querySelector('video');
+           document.getElementById('movie_player')?.pauseVideo?.();
+           video?.pause();
+           video?.dispatchEvent(new MouseEvent('mousemove', {
+             bubbles: true,
+             clientX: ${playerRect?.x ?? 0},
+             clientY: ${playerRect?.y ?? 0},
+           }));
+         })()`);
+        if (playerRect) {
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...playerRect }, ytSession);
+        }
+      };
+      await stabilizePlaylist();
       const playlistRowState = () => evalIn(cdp, popupSession, `(() => {
          const r = ${rowExpr};
          return r ? {
@@ -541,6 +602,7 @@ async function main() {
          } : null;
        })()`);
       const initial = await waitFor(async () => {
+        await stabilizePlaylist();
         const row = await playlistRowState();
         return row && row.prevDisabled && row.prevTitle === 'No previous track' &&
           !row.nextDisabled && row.nextTitle === 'Next track'
@@ -553,35 +615,57 @@ async function main() {
           bestEffort(() => evalIn(cdp, ytSession, `(() => {
              const prev = document.querySelector('.ytp-prev-button');
              const next = document.querySelector('.ytp-next-button');
+             const detail = (button) => {
+               if (!button) return null;
+               const style = getComputedStyle(button);
+               const rect = button.getBoundingClientRect();
+               return {
+                 hidden: button.hidden,
+                 ariaHidden: button.getAttribute('aria-hidden'),
+                 disabled: button.disabled,
+                 ariaDisabled: button.getAttribute('aria-disabled'),
+                 rects: button.getClientRects().length,
+                 display: style.display,
+                 visibility: style.visibility,
+                 opacity: style.opacity,
+                 rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+               };
+             };
              return {
                url: location.href,
-               prev: prev ? { hidden: prev.hidden, ariaHidden: prev.getAttribute('aria-hidden'), disabled: prev.disabled, ariaDisabled: prev.getAttribute('aria-disabled'), rects: prev.getClientRects().length } : null,
-               next: next ? { hidden: next.hidden, disabled: next.disabled, ariaDisabled: next.getAttribute('aria-disabled'), rects: next.getClientRects().length } : null,
+               videoId: ${VIDEO_ID_EXPR},
+               playlistIndex: (() => { try { return document.getElementById('movie_player')?.getPlaylistIndex?.() ?? null; } catch { return null; } })(),
+               visibility: document.visibilityState,
+               playerRect: ${JSON.stringify(playerRect)},
+               playerClass: document.getElementById('movie_player')?.className,
+               media: (() => { const v = document.querySelector('video'); return v ? { paused: v.paused, currentTime: v.currentTime, duration: v.duration } : null; })(),
+               prev: detail(prev),
+               next: detail(next),
              };
            })()`)),
         ]);
-        const limitation = bounded({ row, page }, 1200);
-        const siteNextUsable =
-          page?.next && !page.next.hidden && !page.next.disabled &&
-          page.next.ariaDisabled !== 'true' && page.next.rects > 0;
-        let stayedOnFirst = false;
-        try {
-          const current = new URL(page.url);
-          const index = current.searchParams.get('index');
-          stayedOnFirst = current.searchParams.get('v') === playlist.originalId && (!index || index === '1');
-        } catch {}
+        const limitation = bounded({ playlist, row, page }, 1600);
+        const usable = (state) =>
+          state && !state.hidden && state.ariaHidden !== 'true' && !state.disabled &&
+          state.ariaDisabled !== 'true' && state.rects > 0;
+        const siteNextUsable = usable(page?.next);
+        const sitePrevUsable = usable(page?.prev);
+        const stayedOnFirst = page?.videoId === playlist.originalId;
         !stayedOnFirst
-          ? skip(`${PLAYLIST_LABEL} setup`, `playlist auto-advanced away from the first video before controls could be verified: ${limitation}`)
-          : siteNextUsable
-            ? bad(`${PLAYLIST_LABEL}: initial popup Previous/Next state matches the site`, limitation)
-            : skip(`${PLAYLIST_LABEL} setup`, `first-video/next controls unavailable (consent, network, or playlist limitation): ${limitation}`);
+          ? skip(`${PLAYLIST_LABEL} setup`, `playlist did not remain on its first video identity: ${limitation}`)
+          : sitePrevUsable && page?.playlistIndex === 0
+            ? skip(`${PLAYLIST_LABEL} setup`, `YouTube exposes a real Previous action even at player playlist index 0, so its required no-Previous first state is unavailable: ${limitation}`)
+            : siteNextUsable
+              ? bad(`${PLAYLIST_LABEL}: initial popup Previous/Next state matches the site`, limitation)
+              : skip(`${PLAYLIST_LABEL} setup`, `first-video/next controls unavailable (consent, network, or playlist limitation): ${limitation}`);
       } else {
         ok(`${PLAYLIST_LABEL}: popup Previous is disabled on the first video`);
         await evalIn(cdp, popupSession, `(${rowExpr}).querySelector('.next').click()`, { gesture: true });
         const nextId = await waitFor(
           () => evalIn(cdp, ytSession, `(() => {
-             const id = new URL(location.href).searchParams.get('v');
+             const id = ${VIDEO_ID_EXPR};
              if (id && id !== ${JSON.stringify(playlist.originalId)}) {
+               document.getElementById('movie_player')?.pauseVideo?.();
                document.querySelector('video')?.pause();
                return id;
              }
@@ -596,6 +680,7 @@ async function main() {
         } else {
           ok(`${PLAYLIST_LABEL}: Next changes live video identity (${playlist.originalId} → ${nextId})`);
           const afterNext = await waitFor(async () => {
+            await stabilizePlaylist();
             const row = await playlistRowState();
             return row && !row.prevDisabled && row.prevTitle === 'Previous track' ? row : null;
           }, 20000, 250, `${PLAYLIST_LABEL} Previous revalidation`).catch(() => null);
@@ -604,7 +689,12 @@ async function main() {
           } else {
             await evalIn(cdp, popupSession, `(${rowExpr}).querySelector('.prev').click()`, { gesture: true });
             const returned = await waitFor(
-              () => evalIn(cdp, ytSession, `new URL(location.href).searchParams.get('v') === ${JSON.stringify(playlist.originalId)} ? true : null`),
+              () => evalIn(cdp, ytSession, `(() => {
+                 if (${VIDEO_ID_EXPR} !== ${JSON.stringify(playlist.originalId)}) return null;
+                 document.getElementById('movie_player')?.pauseVideo?.();
+                document.querySelector('video')?.pause();
+                 return true;
+               })()`),
               20000,
               250,
               `${PLAYLIST_LABEL} Previous identity restoration`,
