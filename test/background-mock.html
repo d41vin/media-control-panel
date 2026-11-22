@@ -23,7 +23,7 @@
     const extBase = (await fetch('../extension/manifest.json').catch(() => null))?.ok
       ? '../extension/lib/'
       : '../lib/';
-    const { fmtSpeed } = await import(extBase + 'speed.js');
+    const { fmtSpeed, writeOverrides } = await import(extBase + 'speed.js');
     const { installSpeedManager } = await import(extBase + 'manager.js');
     const { pageProbe } = await import(extBase + 'page.js');
     const { adapterFor } = await import(extBase + 'adapters.js');
@@ -1274,6 +1274,109 @@
     assert('the injection retry does not install a stale rate after the policy lifted',
       newRate2Entries <= accountedFailures,
       `new rate-2 entries=${newRate2Entries}, failed attempts=${accountedFailures} — an unaccounted entry is a ghost install`);
+
+    // --- immutable policy snapshots + ordered mutation/persistence ------------
+    // The helper must pass its own snapshot to the API. The mock also clones
+    // at the Chrome boundary, so mutating the source while the write is held
+    // cannot alter either the recorded call or the eventually stored value.
+    const mutableOverrides = {
+      998: { url: 'https://snapshot.example/', documentId: 'snapshot-doc', rate: 1.25, at: 1 },
+    };
+    const snapshotGate = mock.gateNextSpeedPolicyWrites(['speedOverrides']);
+    const snapshotWrite = writeOverrides(mutableOverrides);
+    await until(() => snapshotGate.calls.length === 1);
+    mutableOverrides[998].rate = 4.5;
+    snapshotGate.release();
+    await snapshotWrite;
+    const snapshotStored = (await chrome.storage.session.get('speedOverrides')).speedOverrides;
+    const snapshotCall = snapshotGate.calls[0];
+    assert('writeOverrides passes an immutable API-boundary snapshot',
+      snapshotCall.received.speedOverrides !== mutableOverrides &&
+        snapshotCall.args.speedOverrides[998].rate === 1.25 && snapshotStored?.[998]?.rate === 1.25,
+      `sameReference=${snapshotCall.received.speedOverrides === mutableOverrides} call=${snapshotCall.args.speedOverrides[998]?.rate} stored=${snapshotStored?.[998]?.rate}`);
+    await chrome.storage.session.set({ speedOverrides: {} });
+
+    // The first A write is held for BOTH policy keys. B and C are dispatched
+    // before A is released, allowing the mock to reverse completion exactly;
+    // serialized production mutations must nevertheless leave C durable.
+    await chrome.storage.local.set({ speed: 2 });
+    delete window.__mcpSpeed;
+    const mutationTab = mock.addTab({
+      title: 'Serialized policy mutation target',
+      url: 'https://mutation.example/watch',
+      elements: [{ tag: 'VIDEO', playing: true, time: 0, duration: 300 }],
+    });
+    const mutationId = mutationTab.id;
+    const mutationElement = mutationTab._elements[0];
+    mock.fireCommitted(mutationId, 'https://mutation.example/watch', 'doc-mutation');
+    await until(() => mock.scriptingCalls.some(
+      (c) => c.func === 'installSpeedManager' && c.target.tabId === mutationId && c.args?.[0]?.rate === 2,
+    ));
+    const revBeforeABC = await curRev(mutationId);
+    const abcGate = mock.gateNextSpeedPolicyWrites();
+    mock.fireMessage({ type: 'mcp-speed-page', tabId: mutationId, rate: 1.25 });
+    await until(() => abcGate.calls.length === 2);
+    const abcSnapshot = abcGate.calls.find((c) => c.keys.includes('speedOverrides'))?.args.speedOverrides;
+    mock.fireMessage({ type: 'mcp-speed-page', tabId: mutationId, rate: 1.75 });
+    mock.fireMessage({ type: 'mcp-speed-page', tabId: mutationId, rate: 2.5 });
+    // Pre-serialization this lets the newer writes complete while A is held.
+    // With serialization it simply gives queued events a scheduling checkpoint.
+    await until(async () => {
+      const s = await chrome.storage.session.get(['speedOverrides', 'speedRevs']);
+      return s.speedOverrides?.[mutationId]?.rate === 2.5 && s.speedRevs?.[mutationId] >= revBeforeABC + 3;
+    }, 120);
+    abcGate.release();
+    await until(async () => {
+      const s = await chrome.storage.session.get(['speedOverrides', 'speedRevs']);
+      return s.speedOverrides?.[mutationId]?.rate === 2.5 &&
+        s.speedRevs?.[mutationId] === revBeforeABC + 3 &&
+        Math.abs(mutationElement.playbackRate - 2.5) < 1e-9;
+    });
+    const abcStored = await chrome.storage.session.get(['speedOverrides', 'speedRevs']);
+    const lastABCApply = [...mock.sentTabMessages].reverse().find(
+      (m) => m.tabId === mutationId && m.msg.type === 'mcp-speed-apply',
+    );
+    assert('rapid A→B→C commands finish with C in memory, applied state and durable storage',
+      abcSnapshot?.[mutationId]?.rate === 1.25 &&
+        abcStored.speedOverrides?.[mutationId]?.rate === 2.5 &&
+        abcStored.speedRevs?.[mutationId] === revBeforeABC + 3 &&
+        lastABCApply?.msg.rate === 2.5 && lastABCApply?.msg.rev === revBeforeABC + 3 &&
+        Math.abs(mutationElement.playbackRate - 2.5) < 1e-9,
+      `held=${JSON.stringify(abcSnapshot)} stored=${JSON.stringify(abcStored)} apply=${JSON.stringify(lastABCApply)} rate=${mutationElement.playbackRate}`);
+
+    // Repeat the reversed-write gate, but end in reset. No delayed A/B/C write
+    // may resurrect an override or leave a pre-reset revision as restart truth.
+    const revBeforeResetBurst = await curRev(mutationId);
+    const resetGate = mock.gateNextSpeedPolicyWrites();
+    mock.fireMessage({ type: 'mcp-speed-page', tabId: mutationId, rate: 1.25 });
+    await until(() => resetGate.calls.length === 2);
+    mock.fireMessage({ type: 'mcp-speed-page', tabId: mutationId, rate: 1.75 });
+    mock.fireMessage({ type: 'mcp-speed-page', tabId: mutationId, rate: 2.5 });
+    mock.fireMessage({ type: 'mcp-speed-reset', tabId: mutationId });
+    await until(async () => {
+      const s = await chrome.storage.session.get(['speedOverrides', 'speedRevs']);
+      return !s.speedOverrides?.[mutationId] && s.speedRevs?.[mutationId] >= revBeforeResetBurst + 4;
+    }, 120);
+    resetGate.release();
+    await until(async () => {
+      const s = await chrome.storage.session.get(['speedOverrides', 'speedRevs']);
+      return !s.speedOverrides?.[mutationId] &&
+        s.speedRevs?.[mutationId] === revBeforeResetBurst + 4 &&
+        Math.abs(mutationElement.playbackRate - 2) < 1e-9;
+    });
+    const resetStored = await chrome.storage.session.get(['speedOverrides', 'speedRevs']);
+    const lastResetApply = [...mock.sentTabMessages].reverse().find(
+      (m) => m.tabId === mutationId && m.msg.type === 'mcp-speed-apply',
+    );
+    assert('rapid A→B→C→reset cannot resurrect an old override or revision after reversed writes',
+      !resetStored.speedOverrides?.[mutationId] &&
+        resetStored.speedRevs?.[mutationId] === revBeforeResetBurst + 4 &&
+        lastResetApply?.msg.rate === 2 && lastResetApply?.msg.rev === revBeforeResetBurst + 4 &&
+        Math.abs(mutationElement.playbackRate - 2) < 1e-9,
+      `stored=${JSON.stringify(resetStored)} apply=${JSON.stringify(lastResetApply)} rate=${mutationElement.playbackRate}`);
+    await chrome.tabs.remove(mutationId);
+    delete window.__mcpSpeed;
+    await chrome.storage.local.set({ speed: 1 });
 
     // --- refreshSpeedState is load-once (no popup-open clobber) ---------------
     // Simulate the exact post-race state the invariant guards against: storage

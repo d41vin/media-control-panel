@@ -550,10 +550,29 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
           return {};
         },
         async set(obj) {
+          // Chrome snapshots structured-cloneable inputs when the API is
+          // called, not when an asynchronous write eventually commits. Keep
+          // the received reference too so a regression can verify that our
+          // production persistence helper passed its own immutable snapshot.
+          const received = obj;
+          const input = Object.fromEntries(
+            Object.entries(obj).map(([k, v]) => [k, v === undefined ? undefined : structuredClone(v)]),
+          );
+          const gate = name === 'session' ? chrome._mock?.speedPolicyWriteGate : null;
+          if (gate) {
+            const matched = Object.keys(input).filter((k) => gate.pending.delete(k));
+            if (matched.length) {
+              gate.calls.push({ received, args: structuredClone(input), keys: Object.keys(input) });
+              await gate.promise;
+            }
+          }
           const changes = {};
-          for (const [k, v] of Object.entries(obj)) {
-            changes[k] = { oldValue: map.get(k), newValue: v };
-            map.set(k, v);
+          for (const [k, v] of Object.entries(input)) {
+            changes[k] = {
+              oldValue: map.get(k),
+              newValue: v === undefined ? undefined : structuredClone(v),
+            };
+            map.set(k, v === undefined ? undefined : structuredClone(v));
           }
           // real Chrome delivers onChanged asynchronously after the write
           // commits — queue behind a microtask, values already applied
@@ -671,6 +690,24 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
       },
       offscreenCreateGate: null,
       tabCaptureGates: new Map(),
+      /** Hold the first session write for each named policy key. Inputs and
+        received references are recorded for reversed-completion/snapshot tests. */
+      gateNextSpeedPolicyWrites(keys = ['speedOverrides', 'speedRevs']) {
+        if (!keys.length || keys.some((k) => !['speedOverrides', 'speedRevs'].includes(k))) {
+          throw new Error('speed policy storage gate accepts speedOverrides/speedRevs only');
+        }
+        let release;
+        const promise = new Promise((r) => { release = r; });
+        const gate = { pending: new Set(keys), calls: [], promise };
+        this.speedPolicyWriteGate = gate;
+        return {
+          calls: gate.calls,
+          release: () => {
+            if (this.speedPolicyWriteGate === gate) this.speedPolicyWriteGate = null;
+            release();
+          },
+        };
+      },
       /** Register a fake-page onMessage listener: chrome.tabs.sendMessage
         delivers to it (the real background-to-manager transport). */
     addPageListener(tabId, fn) {
