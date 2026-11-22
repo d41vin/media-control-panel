@@ -384,11 +384,16 @@
     );
 
     mock.fireMessage({ type: 'mcp-speed-reset', tabId: 2 });
-    await until(async () => {
+    const resetWaitCompleted = await until(async () => {
       const m = await chrome.storage.session.get('speedOverrides');
       return !m.speedOverrides?.[2];
     });
-    assert('popup reset clears the page override', true, '');
+    const resetOverrides = (await chrome.storage.session.get('speedOverrides')).speedOverrides;
+    assert(
+      'popup reset clears the page override',
+      resetWaitCompleted && !resetOverrides?.[2],
+      `boundedWait=${resetWaitCompleted} tab2Override=${JSON.stringify(resetOverrides?.[2] ?? null)} storage=${JSON.stringify(resetOverrides ?? null)}`,
+    );
 
     // R7 (matrix #16): a stale page report cannot resurrect a CLEARED override.
     mock.fireMessageFromTab({ type: 'mcp-speed-report', rate: 2.25, rev: await curRev(2) }, 2);
