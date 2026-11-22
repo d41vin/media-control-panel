@@ -329,8 +329,15 @@ async function clearOverride(tabId, resync = true, invalidate = true) {
  * status complete, url changes, global-speed fan-out).
  */
 async function syncSpeedFrame(tabId, frameId, pageUrl) {
+  return queueSpeedSync(() => rawSyncSpeedFrame(tabId, frameId, pageUrl));
+}
+
+async function rawSyncSpeedFrame(tabId, frameId, pageUrl) {
   await ensureSpeedState();
   if (!enforcementNeeded()) return;
+  // Read policy only after this frame reaches the shared sync queue. A rate
+  // captured at event time could otherwise install after a newer global/page
+  // choice and overwrite it.
   const rate = effectiveRate(tabId);
   try {
     await chrome.scripting.executeScript({
@@ -342,7 +349,9 @@ async function syncSpeedFrame(tabId, frameId, pageUrl) {
   } catch (e) {
     const msg = String(e?.message ?? e);
     if (!/Cannot access contents|No tab with id|Frame with ID|cannot be scripted/.test(msg)) {
-      void syncSpeedTab(tabId, pageUrl); // transient: fall back to the whole-tab path
+      // We are already inside queueSpeedSync: schedule, never await, the
+      // whole-tab fallback or the queue would wait on its own tail forever.
+      void syncSpeedTab(tabId, pageUrl);
     }
   }
 }

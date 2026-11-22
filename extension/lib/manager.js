@@ -57,6 +57,12 @@ export function installSpeedManager(init) {
   // instead of stacking a second set of listeners.
   const prior = window.__mcpSpeed;
   if (prior) {
+    // A delayed injection belongs to the policy it was created under. Unlike
+    // the message path below, re-injection used to bypass the revision guard
+    // and could roll a live manager back after a newer command had landed.
+    if (typeof init.rev === 'number' && init.rev < prior.rev) {
+      return { managed: prior.list.length, expected: prior.expected };
+    }
     prior.expected = init.rate;
     prior.rev = typeof init.rev === 'number' ? init.rev : prior.rev;
     prior.adoptForeign = init.adoptForeign !== false;
