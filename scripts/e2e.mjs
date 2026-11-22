@@ -74,14 +74,22 @@ class Cdp {
   }
 }
 
-async function evalIn(cdp, sessionId, expression, awaitPromise = false) {
-  const r = await cdp.send(
-    'Runtime.evaluate',
-    { expression, returnByValue: true, awaitPromise },
-    sessionId,
-  );
+async function evalIn(cdp, sessionId, expression, awaitPromise = false, stage = 'Runtime.evaluate') {
+  const excerpt = expression.replace(/\s+/g, ' ').trim();
+  const boundedExcerpt = `${excerpt.slice(0, 240)}${excerpt.length > 240 ? '…' : ''}`;
+  let r;
+  try {
+    r = await cdp.send(
+      'Runtime.evaluate',
+      { expression, returnByValue: true, awaitPromise },
+      sessionId,
+    );
+  } catch (error) {
+    throw new Error(`E2E eval failed [${stage}]: ${error.message}; expression: ${boundedExcerpt}`);
+  }
   if (r.exceptionDetails) {
-    throw new Error(`page eval failed: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
+    const detail = r.exceptionDetails.exception?.description ?? r.exceptionDetails.text;
+    throw new Error(`E2E eval failed [${stage}]: ${detail}; expression: ${boundedExcerpt}`);
   }
   return r.result?.value;
 }
@@ -195,25 +203,27 @@ async function main() {
     });
     const cdp = new Cdp(ws);
     // Chrome: load the unpacked extension now (Edge: already loaded by flags)
-    await ensureExtension((method, params) => cdp.send(method, params), EXT);
+    const loadedId = await ensureExtension((method, params) => cdp.send(method, params), EXT);
 
     // the extension's service worker target proves the manifest parsed and
-    // the worker started (bad manifests never get here)
+    // the worker started (bad manifests never get here). On Chrome, tie the
+    // target to the exact ID returned by Extensions.loadUnpacked.
+    const workerUrl = loadedId ? `chrome-extension://${loadedId}/background.js` : null;
     let sw;
     try {
       sw = await waitFor(async () => {
         const { targetInfos } = await cdp.send('Target.getTargets');
         return targetInfos.find(
-          (t) => t.type === 'service_worker' && t.url.endsWith('/background.js'),
+          (t) => t.type === 'service_worker' && (workerUrl ? t.url === workerUrl : t.url.endsWith('/background.js')),
         );
       }, 30000);
     } catch {
       const list = await fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.json());
       throw new Error(
-        `extension service worker not found. targets:\n  ${list.map((t) => `${t.type} | ${t.url}`).join('\n  ')}`,
+        `extension service worker not found${workerUrl ? ` (${workerUrl})` : ''}. targets:\n  ${list.map((t) => `${t.type} | ${t.url}`).join('\n  ')}`,
       );
     }
-    const extId = new URL(sw.url).host;
+    const extId = loadedId ?? new URL(sw.url).host;
     console.log(`extension loaded: ${extId}`);
     ok('manifest parses and service worker starts');
     const swSession = (await cdp.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true })).sessionId;
@@ -271,7 +281,23 @@ async function main() {
         cdp,
         swSession,
         `chrome.storage.session.get('recent').then(s => chrome.storage.session.set({ recent: [...new Set([${tabId}, ...(s.recent ?? [])])] }))`,
+        true,
+        'seed recent list',
       );
+    const startupNamespace = await evalIn(
+      cdp,
+      swSession,
+      `({
+        chrome: typeof chrome,
+        storage: typeof chrome?.storage,
+        session: typeof chrome?.storage?.session,
+        runtimeId: chrome.runtime?.id ?? null,
+        workerUrl: ${JSON.stringify(sw.url)},
+      })`,
+      false,
+      'startup namespace diagnostics',
+    );
+    note(`startup namespace: ${JSON.stringify(startupNamespace)}`);
     await seedRecent(mediaTabId);
 
     // popup as a page
@@ -955,11 +981,11 @@ async function main() {
     // paused, recent list without A, pin dropped — then return global to 1.00×.
     // The manager must be disconnected and the rate restored anyway.
     await evalIn(cdp, mediaSession, `document.querySelectorAll('audio')[0].pause()`);
-    await evalIn(cdp, swSession, `chrome.storage.session.remove('target')`);
+    await evalIn(cdp, swSession, `chrome.storage.session.remove('target')`, true, 'clear pinned target');
     const bTabIdOnly = await evalIn(
       cdp, swSession, `chrome.tabs.query({url:'http://127.0.0.1:8080/*'}).then(t => t.find(x => (x.url || '').includes('media-audio')).id)`, true,
     );
-    await evalIn(cdp, swSession, `chrome.storage.session.set({ recent: [${bTabIdOnly}] })`);
+    await evalIn(cdp, swSession, `chrome.storage.session.set({ recent: [${bTabIdOnly}] })`, true, 'seed managed-tab recent list');
     await evalIn(cdp, popupSession2, `document.getElementById('gspeed-reset').click()`);
     await waitFor(() => evalIn(cdp, popupSession2, `document.getElementById('gspeed-value').textContent === '1.00×'`));
     await waitFor(() =>
@@ -1004,7 +1030,7 @@ async function main() {
     const aTabIdAgain = await evalIn(
       cdp, swSession, `chrome.tabs.query({url:'http://127.0.0.1:8080/*'}).then(t => t.find(x => (x.url || '').includes('media-page')).id)`, true,
     );
-    await evalIn(cdp, swSession, `chrome.storage.session.get('recent').then(s => chrome.storage.session.set({ recent: [...new Set([${aTabIdAgain}, ...(s.recent ?? [])])] }))`);
+    await evalIn(cdp, swSession, `chrome.storage.session.get('recent').then(s => chrome.storage.session.set({ recent: [...new Set([${aTabIdAgain}, ...(s.recent ?? [])])] }))`, true, 'restore media recent-list entry');
     await evalIn(cdp, popupSession2, `location.reload()`);
     await waitFor(() => evalIn(cdp, popupSession2, `document.querySelectorAll('.row').length >= 2`));
     let shownNative = null;
@@ -2009,8 +2035,8 @@ async function main() {
     const silentTabId = await evalIn(cdp, swSession, `chrome.tabs.query({}).then(t => t.find(x => (x.url || '').includes('media-audio')).id)`, true);
     // the pin test left the old media tab pinned; a pinned tab earns its row
     // no matter what, so drop the pin to observe the recent list's effect alone
-    await evalIn(cdp, swSession, `chrome.storage.session.remove('target')`);
-    await evalIn(cdp, swSession, `chrome.storage.session.set({ recent: [${silentTabId}] })`);
+    await evalIn(cdp, swSession, `chrome.storage.session.remove('target')`, true, 'clear pinned target');
+    await evalIn(cdp, swSession, `chrome.storage.session.set({ recent: [${silentTabId}] })`, true, 'seed silent recent tab');
 
     await cdp.send('Target.closeTarget', { targetId: popup3.targetId });
     const popup4 = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
@@ -2081,6 +2107,8 @@ async function main() {
     await evalIn(
       cdp, swSession,
       `chrome.storage.local.set({ settings: { autoPauseOnOpen: false, badge: true, recentTabs: true } })`,
+      true,
+      'configure speed-matrix settings',
     );
     await cdp.send('Target.closeTarget', { targetId: popup5.targetId });
     let pm = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
@@ -2352,7 +2380,7 @@ async function main() {
       cdp, swSession,
       `chrome.tabs.query({url:'http://127.0.0.1:8080/test/speed-suite.html*'}).then(ts => ts.find(x => (x.url || '').includes('t=A'))?.id)`, true,
     );
-    await evalIn(cdp, swSession, `chrome.storage.session.set({ recent: [${aTabIdM}] })`);
+    await evalIn(cdp, swSession, `chrome.storage.session.set({ recent: [${aTabIdM}] })`, true, 'seed managed speed-matrix tab');
     await evalIn(cdp, pmS, `document.getElementById('gspeed-inc').click()`);
     await evalIn(cdp, pmS, `document.getElementById('gspeed-inc').click()`);
     await waitSync(() => evalIn(cdp, fix.B.session, `Math.abs(mcpFix.rates()[0] - 2.5) < 0.01`));
@@ -2494,7 +2522,7 @@ async function main() {
           cdp, swSession,
           `chrome.tabs.query({url:'http://127.0.0.1:8080/test/speed-suite.html*'}).then(ts => ts.map(x => x.id).filter((x) => x !== undefined))`, true,
         );
-        await evalIn(cdp, swSession, 'chrome.storage.session.set({ recent: ' + JSON.stringify(ids19) + ' })');
+        await evalIn(cdp, swSession, 'chrome.storage.session.set({ recent: ' + JSON.stringify(ids19) + ' })', true, 'restore speed-matrix recent tabs');
         await reopenPopup();
         await waitSync(
           () => evalIn(cdp, pmS, rowExpr('A', `!r.classList.contains('paused') && r.querySelector('.rate-readout').textContent === '2.75×'`)),
