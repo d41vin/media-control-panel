@@ -2208,6 +2208,26 @@ async function main() {
       `(function(){ const r=[...document.querySelectorAll('.row')].find(x => x.querySelector('.t-title').textContent.includes('${tag}')); return r ? (${inner}) : null; })()`;
     const openOverrides = async () =>
       evalIn(cdp, swSession, `chrome.storage.session.get('speedOverrides').then(s => s.speedOverrides ?? {})`, true);
+    const matrixEvidence = async () => {
+      const [fixture, row, stores, reads] = await Promise.all([
+        evalIn(cdp, fix.A.session, `mcpFix.els.map((el, index) => ({ index, rate: el.playbackRate, playing: !el.paused && !el.ended, ended: el.ended, time: el.currentTime }))`, true).catch((e) => ({ error: e.message })),
+        evalIn(cdp, pmS, rowExpr('A', `({ title: r.querySelector('.t-title').textContent, rate: r.querySelector('.rate-readout').textContent, resetHidden: r.querySelector('.rate-reset').hidden, incDisabled: r.querySelector('.rate-inc').disabled, decDisabled: r.querySelector('.rate-dec').disabled, paused: r.classList.contains('paused') })`)).catch((e) => ({ error: e.message })),
+        evalIn(cdp, swSession, `Promise.all([chrome.storage.local.get('speed'), chrome.storage.session.get(['speedOverrides','speedRevs','speedManaged'])]).then(([l, s]) => ({ speed: l.speed, ...s }))`, true).catch((e) => ({ error: e.message })),
+        evalIn(cdp, pmS, `(async () => {
+           const { pageProbe, pagePing } = await import('./lib/page.js');
+           const tabId = (await chrome.tabs.query({ url: 'http://127.0.0.1:8080/test/speed-suite.html*' }))
+             .find((t) => (t.url || '').includes('t=A'))?.id;
+           const probes = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: pageProbe });
+           const ping = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: pagePing });
+           return {
+             tabId,
+             frames: probes.map((r) => ({ frameId: r.frameId, elements: r.result?.elements?.map((e, index) => ({ index, rate: e.rate, playing: e.playing, time: e.currentTime })) })),
+             ping: ping[0]?.result ?? null,
+           };
+         })()`, true).catch((e) => ({ error: e.message })),
+      ]);
+      return { fixture, row, stores, reads };
+    };
     const reopenPopup = async () => {
       await cdp.send('Target.closeTarget', { targetId: pm.targetId });
       await sleep(250);
@@ -2435,7 +2455,28 @@ async function main() {
 
     // 12. off-grid native rate: exact display, exact adoption, grid stepping (matrix #12)
     await evalIn(cdp, fix.A.session, `mcpFix.rate(3, 1.1)`);
-    await waitSync(() => evalIn(cdp, pmS, rowExpr('A', `r.querySelector('.rate-readout').textContent === '1.10×'`)));
+    try {
+      await waitSync(() => evalIn(cdp, pmS, rowExpr('A', `r.querySelector('.rate-readout').textContent === '1.10×'`)));
+    } catch (error) {
+      // Preserve the assertion and timeout: on failure, separate native
+      // adoption from popup readout/primary selection with exact runtime data.
+      note(`matrix-12 failure evidence: ${JSON.stringify(await matrixEvidence())}`);
+      throw error;
+    }
+    const matrix12Read = await matrixEvidence();
+    const nativeTarget = matrix12Read.fixture?.find?.((el) => el.index === 3);
+    const primaryRate = matrix12Read.reads?.ping?.rate;
+    if (
+      Number.isFinite(nativeTarget?.rate) &&
+      Number.isFinite(primaryRate) &&
+      Math.abs(nativeTarget.rate - primaryRate) > 1e-9
+    ) {
+      // Exact input for the separately-planned primary-media work: the native
+      // write targets element 3, while pagePing reads its first playing peer.
+      // Keep speed behavior asserted above; do not redesign primary selection
+      // in this transport revision.
+      note(`matrix-12 primary-read evidence: ${JSON.stringify({ nativeTarget, ping: matrix12Read.reads.ping, override: matrix12Read.stores?.speedOverrides?.[matrix12Read.reads?.tabId] })}`);
+    }
     await evalIn(cdp, pmS, rowExpr('A', `r.querySelector('.rate-inc').click()`));
     await waitSync(() => evalIn(cdp, fix.A.session, `Math.abs(mcpFix.rates()[3] - 1.35) < 0.001`));
     ok('speed-matrix 12: native 1.10× preserved exactly; extension step lands on the grid (1.35×)');
@@ -2484,6 +2525,9 @@ async function main() {
     // 15b. a hard reload of the SAME URL is a new document (new documentId):
     //      the override dies with the old page
     await waitSync(() => evalIn(cdp, fix.A.session, `!!window.mcpFix`));
+    // Navigation invalidation deliberately disables commands until its fresh
+    // full probe lands; wait for that exact readiness before the real click.
+    await waitSync(() => evalIn(cdp, pmS, rowExpr('A', `!r.querySelector('.rate-inc').disabled`)));
     await evalIn(cdp, pmS, rowExpr('A', `r.querySelector('.rate-inc').click()`));
     await waitSync(() => evalIn(cdp, pmS, rowExpr('A', `!r.querySelector('.rate-reset').hidden`)));
     await evalIn(cdp, fix.A.session, `location.reload()`);
@@ -2496,6 +2540,7 @@ async function main() {
     // 15c. a hash-only change is the same document: the override and the
     //      applied rate survive
     await waitSync(() => evalIn(cdp, fix.A.session, `!!window.mcpFix`));
+    await waitSync(() => evalIn(cdp, pmS, rowExpr('A', `!r.querySelector('.rate-inc').disabled`)));
     await evalIn(cdp, pmS, rowExpr('A', `r.querySelector('.rate-inc').click()`));
     await waitSync(() => evalIn(cdp, pmS, rowExpr('A', `!r.querySelector('.rate-reset').hidden`)));
     // wait for the element to actually carry the override before snapshotting
@@ -2618,6 +2663,8 @@ async function main() {
     }
 
     } catch (e) {
+      note(`speed-matrix failure stack: ${e.stack ?? e.message}`);
+      note(`speed-matrix failure evidence: ${JSON.stringify(await matrixEvidence())}`);
       bad('speed regression matrix completed', e.message);
     }
 
