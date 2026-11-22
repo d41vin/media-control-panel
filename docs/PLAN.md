@@ -124,7 +124,8 @@ extension to be complete:
   the idle cost).
 - Boost limiter tuning / optional compressor presets for music vs speech.
 - Remembering speed per hostname (opt-in; speed is currently per-page
-  override, session-scoped).
+  override, session-scoped). See the unimplemented
+  [host speed profile design spike](HOST-SPEED-PROFILE-SPIKE.md).
 
 ## Known limitations (by design or platform)
 
