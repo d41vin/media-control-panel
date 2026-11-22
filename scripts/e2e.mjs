@@ -1071,25 +1071,70 @@ async function main() {
     adapterGone
       ? ok('adapter buttons disabled (not hidden) on non-adapter sites')
       : bad('adapter buttons disabled (not hidden) on non-adapter sites', 'prev/next enabled on 127.0.0.1');
-    const adapterClick = await evalIn(
+    const adapterCases = [
+      ['youtube', 'next', 'nextSel', 'class', 'ytp-next-button'],
+      ['youtube', 'prev', 'prevSel', 'class', 'ytp-prev-button'],
+      ['spotify', 'next', 'nextSel', 'data-testid', 'control-button-skip-forward'],
+      ['spotify', 'prev', 'prevSel', 'data-testid', 'control-button-skip-back'],
+      ['soundcloud', 'next', 'nextSel', 'class', 'skipControl__next'],
+      ['soundcloud', 'prev', 'prevSel', 'class', 'skipControl__previous'],
+    ];
+    const adapterResults = [];
+    for (const [host, direction, selectorKey, attr, value] of adapterCases) {
+      await evalIn(
+        cdp,
+        mediaSession,
+        `(() => {
+           document.getElementById('mcp-adapter-fixture')?.remove();
+           window.__mcpAdapterClicks = 0;
+           const b = document.createElement('button');
+           b.id = 'mcp-adapter-fixture';
+           b.type = 'button';
+           b.setAttribute(${JSON.stringify(attr)}, ${JSON.stringify(value)});
+           b.addEventListener('click', () => window.__mcpAdapterClicks++);
+           document.body.append(b);
+         })()`,
+      );
+      const executed = await evalIn(
+        cdp,
+        popupSession2,
+        `(async () => {
+           const { ADAPTERS } = await import('./lib/adapters.js');
+           const tabId = (await chrome.tabs.query({ url: 'http://127.0.0.1:8080/test/media-page.html' }))[0]?.id;
+           const results = await chrome.scripting.executeScript({
+             target: { tabId, frameIds: [0] },
+             func: ADAPTERS[${JSON.stringify(host)}].transport,
+             args: [{ selector: ADAPTERS[${JSON.stringify(host)}].${selectorKey} }],
+           });
+           return results[0]?.result ?? null;
+         })()`,
+        true,
+        `${host} ${direction} production transport injection`,
+      );
+      const clicks = await evalIn(cdp, mediaSession, `window.__mcpAdapterClicks`);
+      adapterResults.push({ host, direction, acted: executed?.acted === true, clicks });
+      await evalIn(cdp, mediaSession, `document.getElementById('mcp-adapter-fixture')?.remove()`);
+    }
+    adapterResults.length === 6 && adapterResults.every((r) => r.acted && r.clicks === 1)
+      ? ok('all six adapter mappings click exactly once through chrome.scripting from the popup context')
+      : bad('all six adapter mappings click exactly once through chrome.scripting from the popup context', JSON.stringify(adapterResults));
+    const adapterFalse = await evalIn(
       cdp,
-      mediaSession,
+      popupSession2,
       `(async () => {
-        const b = document.createElement('button');
-        b.className = 'ytp-next-button';
-        let clicks = 0;
-        b.click = () => { clicks++; };
-        document.body.append(b);
-        const lib = await import('${EXT_URL}/lib/adapters.js');
-        const r = lib.ADAPTERS.youtube.next();
-        b.remove();
-        return { acted: r.acted, clicks };
-      })()`,
+         const { ADAPTERS } = await import('./lib/adapters.js');
+         const tabId = (await chrome.tabs.query({ url: 'http://127.0.0.1:8080/test/media-page.html' }))[0]?.id;
+         return chrome.scripting.executeScript({
+           target: { tabId, frameIds: [0] },
+           func: ADAPTERS.youtube.transport,
+           args: [{ selector: ADAPTERS.youtube.nextSel }],
+         }).then((r) => r[0]?.result ?? null);
+       })()`,
       true,
     );
-    adapterClick?.acted && adapterClick.clicks === 1
-      ? ok('youtube adapter clicks the site next button')
-      : bad('youtube adapter clicks the site next button', JSON.stringify(adapterClick));
+    adapterFalse?.acted === false && adapterFalse.found === false && adapterFalse.disabled === true
+      ? ok('adapter transport reports an absent control without claiming a click')
+      : bad('adapter transport reports an absent control without claiming a click', JSON.stringify(adapterFalse));
 
     // --- adapter disabled-state truth (supported site, first video, no control) -----
     const adapterStates = await evalIn(
@@ -1703,6 +1748,48 @@ async function main() {
         picked.picked !== 0
         ? ok("toggle-target frame selection picks the playing media's frame (handler-logic parity)")
         : bad("toggle-target frame selection picks the playing media's frame (handler-logic parity)", JSON.stringify(picked));
+
+      // Put an eligible selector in BOTH documents, then execute production
+      // transport only in the chosen capability frame. Exactly that fixture
+      // may record a click; an all-frames transport would fail this outright.
+      const frameTransport = await evalIn(
+        cdp,
+        popupSession2,
+        `(async () => {
+           const { ADAPTERS } = await import('./lib/adapters.js');
+           const tabId = (await chrome.tabs.query({ url: 'http://127.0.0.1:8080/test/frame-host.html' }))[0]?.id;
+           await chrome.scripting.executeScript({
+             target: { tabId, allFrames: true },
+             func: () => {
+               document.getElementById('mcp-frame-transport')?.remove();
+               const b = document.createElement('button');
+               b.id = 'mcp-frame-transport';
+               b.className = 'ytp-next-button';
+               b.dataset.clicks = '0';
+               b.addEventListener('click', () => { b.dataset.clicks = String(Number(b.dataset.clicks) + 1); });
+               document.body.append(b);
+             },
+           });
+           const acted = await chrome.scripting.executeScript({
+             target: { tabId, frameIds: [${picked.picked}] },
+             func: ADAPTERS.youtube.transport,
+             args: [{ selector: ADAPTERS.youtube.nextSel }],
+           });
+           const counts = await chrome.scripting.executeScript({
+             target: { tabId, allFrames: true },
+             func: () => document.getElementById('mcp-frame-transport')?.dataset.clicks ?? null,
+           });
+           return { outcome: acted[0]?.result ?? null, counts: counts.map((r) => ({ frameId: r.frameId, clicks: r.result })) };
+         })()`,
+        true,
+      );
+      frameTransport?.outcome?.acted === true &&
+        frameTransport.counts.length >= 2 &&
+        frameTransport.counts.filter((r) => r.clicks === '1').length === 1 &&
+        frameTransport.counts.find((r) => r.frameId === picked.picked)?.clicks === '1' &&
+        frameTransport.counts.filter((r) => r.frameId !== picked.picked).every((r) => r.clicks === '0')
+        ? ok('popup-context transport clicks exactly once in the selected capability frame (no duplicate all-frames clicks)')
+        : bad('popup-context transport clicks exactly once in the selected capability frame (no duplicate all-frames clicks)', JSON.stringify(frameTransport));
       await cdp.send('Target.closeTarget', { targetId: ttTarget.targetId });
     }
 

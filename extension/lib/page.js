@@ -19,32 +19,32 @@
 export function pageProbe(site) {
   const siteButtonState = (sel) => {
     if (!sel) return { found: false, disabled: true };
-    let b = null;
+    let candidates = [];
     try {
-      b = document.querySelector(sel);
+      candidates = [...document.querySelectorAll(sel)];
     } catch {
       return { found: false, disabled: true };
     }
-    if (!b) return { found: false, disabled: true };
+    if (!candidates.length) return { found: false, disabled: true };
     // A site can express "no previous track" in more than one way: a real
-    // disabled attribute, aria-disabled, or (YouTube) a hidden button. All of
-    // them mean the control is unavailable, so the popup disables its own
-    // button instead of clicking a no-op.
-    let invisible = false;
-    try {
-      invisible =
-        b.hidden === true ||
-        b.getAttribute('aria-hidden') === 'true' ||
-        (typeof b.getClientRects === 'function' && b.getClientRects().length === 0) ||
-        (typeof getComputedStyle === 'function' &&
-          (getComputedStyle(b).display === 'none' || getComputedStyle(b).visibility === 'hidden'));
-    } catch {
-      // non-Element stand-ins (mock harnesses) have no layout; treat visible
+    // disabled attribute, aria-disabled, or (YouTube) a hidden button. Inspect
+    // every candidate: one stale hidden node must not mask an eligible peer.
+    for (const b of candidates) {
+      let invisible = false;
+      try {
+        invisible =
+          b.hidden === true ||
+          b.getAttribute('aria-hidden') === 'true' ||
+          (typeof b.getClientRects === 'function' && b.getClientRects().length === 0) ||
+          (typeof getComputedStyle === 'function' &&
+            (getComputedStyle(b).display === 'none' || getComputedStyle(b).visibility === 'hidden'));
+      } catch {
+        // non-Element stand-ins (mock harnesses) have no layout; treat visible
+      }
+      const disabled = !!(b.disabled || b.getAttribute('aria-disabled') === 'true' || invisible);
+      if (!disabled) return { found: true, disabled: false };
     }
-    return {
-      found: true,
-      disabled: !!(b.disabled || b.getAttribute('aria-disabled') === 'true' || invisible),
-    };
+    return { found: true, disabled: true };
   };
   const els = (() => {
     // root worklist: every open shadow root is another root to search, so
@@ -116,30 +116,31 @@ export function pageProbe(site) {
 export function pagePing(site) {
   const siteButtonState = (sel) => {
     if (!sel) return { found: false, disabled: true };
-    let b = null;
+    let candidates = [];
     try {
-      b = document.querySelector(sel);
+      candidates = [...document.querySelectorAll(sel)];
     } catch {
       return { found: false, disabled: true };
     }
-    if (!b) return { found: false, disabled: true };
-    // keep this identical to pageProbe's checker: disabled, aria-disabled and
-    // hidden all mean the site's control is unavailable
-    let invisible = false;
-    try {
-      invisible =
-        b.hidden === true ||
-        b.getAttribute('aria-hidden') === 'true' ||
-        (typeof b.getClientRects === 'function' && b.getClientRects().length === 0) ||
-        (typeof getComputedStyle === 'function' &&
-          (getComputedStyle(b).display === 'none' || getComputedStyle(b).visibility === 'hidden'));
-    } catch {
-      // non-Element stand-ins (mock harnesses) have no layout; treat visible
+    if (!candidates.length) return { found: false, disabled: true };
+    // keep this identical to pageProbe's checker: inspect all candidates and
+    // exclude hidden, zero-layout, native-disabled and ARIA-disabled controls
+    for (const b of candidates) {
+      let invisible = false;
+      try {
+        invisible =
+          b.hidden === true ||
+          b.getAttribute('aria-hidden') === 'true' ||
+          (typeof b.getClientRects === 'function' && b.getClientRects().length === 0) ||
+          (typeof getComputedStyle === 'function' &&
+            (getComputedStyle(b).display === 'none' || getComputedStyle(b).visibility === 'hidden'));
+      } catch {
+        // non-Element stand-ins (mock harnesses) have no layout; treat visible
+      }
+      const disabled = !!(b.disabled || b.getAttribute('aria-disabled') === 'true' || invisible);
+      if (!disabled) return { found: true, disabled: false };
     }
-    return {
-      found: true,
-      disabled: !!(b.disabled || b.getAttribute('aria-disabled') === 'true' || invisible),
-    };
+    return { found: true, disabled: true };
   };
   const els = (() => {
     // root worklist: every open shadow root is another root to search, so

@@ -420,8 +420,8 @@ async function main() {
       true,
       45000,
     );
-    // popup state reliability: adapter refresh, ghost-override fallback,
-    // authoritative volume commit (each pins one plans/006 fix)
+    // popup state reliability: adapter full-probe refresh, ghost-override
+    // fallback, authoritative volume commit
     const reliability = await evalIn(
       cdp,
       pmSession,
@@ -430,8 +430,8 @@ async function main() {
            [...document.querySelectorAll('.row')].find((r) =>
              r.querySelector('.t-title').textContent.includes(needle));
          const out = {};
-         // adapter click refreshes the card even when paused (no ping loop
-         // runs for a paused card): the click must schedule a ping
+         // adapter click refreshes the card even when paused through a full
+         // probe (no ping loop runs and a ping cannot refresh track metadata)
          chrome._mock.toggle(1); // pause tab 1's element
          await new Promise((r) => setTimeout(r, 300));
          const ytRow = rowFor('Big Buck Bunny —');
@@ -441,7 +441,7 @@ async function main() {
          await new Promise((r) => setTimeout(r, 700));
          const newCalls = chrome._mock.scriptingCalls.slice(callsBefore);
          out.adapterClicked = (chrome._mock.tabs.get(1)._clicks.next ?? 0) === clicksBefore + 1;
-         out.adapterPingFollowed = newCalls.some((c) => c.func === 'pagePing');
+         out.adapterProbeFollowed = newCalls.some((c) => c.func === 'pageProbe');
          chrome._mock.toggle(1); // restore playback
          await new Promise((r) => setTimeout(r, 150));
          // page-speed fallback: a command that never lands must restore the
@@ -477,6 +477,205 @@ async function main() {
        })()`,
       true,
     );
+    // --- adapter contract: all six mappings + eligibility/frame/failure cases ----
+    const ap = await cdp.send('Target.createTarget', {
+      url: `http://127.0.0.1:${SERVE_PORT}/test/popup-mock.html?adapters=1`,
+    });
+    const apSession = (await cdp.send('Target.attachToTarget', { targetId: ap.targetId, flatten: true })).sessionId;
+    await cdp.send('Runtime.enable', {}, apSession);
+    const adapters = await evalIn(
+      cdp,
+      apSession,
+      `(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const until = async (fn, label) => {
+           const end = Date.now() + 5000;
+           let last;
+           while (Date.now() < end) {
+             last = fn();
+             if (last) return last;
+             await sleep(25);
+           }
+           throw new Error(label + ': last=' + JSON.stringify(last));
+         };
+         const rows = () => [...document.querySelectorAll('.row')];
+         const rowFor = (title) => rows().find((r) => r.querySelector('.t-title').textContent === title);
+         const tabFor = (title) => [...chrome._mock.tabs.values()].find((t) => t.title === title);
+         const focusRevalidate = async () => {
+           window.dispatchEvent(new Event('focus'));
+           await sleep(50); // let a prior focus reconciliation release its shared in-flight slot
+         };
+         const { ADAPTERS } = await import('../extension/lib/adapters.js');
+         const out = { mappings: [], failures: {} };
+         await until(() => rows().length === 6 && !rowFor('YouTube fixture track 0').querySelector('.next').disabled, 'adapter rows ready');
+
+         for (const [name, key] of [['YouTube', 'youtube'], ['Spotify', 'spotify'], ['SoundCloud', 'soundcloud']]) {
+           const firstTitle = name + ' fixture track 0';
+           const secondTitle = name + ' fixture track 1';
+           const tab = tabFor(firstTitle);
+           const row = rowFor(firstTitle);
+           const next = row.querySelector('.next');
+           const prev = row.querySelector('.prev');
+           await until(() => !next.disabled && prev.disabled, name + ' initial availability');
+           const art0 = row.querySelector('.artwork').src;
+           const callsBefore = chrome._mock.scriptingCalls.length;
+           next.click();
+           await until(() => {
+             const current = rowFor(secondTitle);
+             return current && tab._frames.get(0).trackIndex === 1 &&
+               !current.querySelector('.prev').disabled && current.querySelector('.next').disabled &&
+               current.querySelector('.artwork').src && current.querySelector('.artwork').src !== art0 &&
+               current.querySelector('.pos-readout').textContent === '0:12 / 1:42';
+           }, name + ' next identity/artwork/time refresh');
+           const nextCall = chrome._mock.scriptingCalls.slice(callsBefore).find((c) => c.func === 'siteTransport');
+           const prevCallsBefore = chrome._mock.scriptingCalls.length;
+           rowFor(secondTitle).querySelector('.prev').click();
+           await until(() => {
+             const current = rowFor(firstTitle);
+             return current && tab._frames.get(0).trackIndex === 0 &&
+               current.querySelector('.prev').disabled && !current.querySelector('.next').disabled &&
+               current.querySelector('.artwork').src === art0 &&
+               current.querySelector('.pos-readout').textContent === '0:11 / 1:41';
+           }, name + ' previous identity/artwork/time refresh');
+           const prevCall = chrome._mock.scriptingCalls.slice(prevCallsBefore).find((c) => c.func === 'siteTransport');
+           out.mappings.push({
+             name,
+             nextClick: tab._clicks.next === 1,
+             prevClick: tab._clicks.prev === 1,
+             nextSelector: nextCall?.args?.[0]?.selector === ADAPTERS[key].nextSel,
+             prevSelector: prevCall?.args?.[0]?.selector === ADAPTERS[key].prevSel,
+             nextFrame: JSON.stringify(nextCall?.target?.frameIds) === '[0]',
+             prevFrame: JSON.stringify(prevCall?.target?.frameIds) === '[0]',
+           });
+         }
+
+         const absent = rowFor('Both controls absent');
+         out.failures.bothAbsent = absent.querySelector('.next').disabled && absent.querySelector('.prev').disabled &&
+           absent.querySelector('.next').title === 'This site has no next-track control' &&
+           absent.querySelector('.prev').title === 'This site has no previous-track control';
+
+         const eligibilityTab = tabFor('Eligibility fixture');
+         const frame = eligibilityTab._frames.get(0);
+         const selector = '.ytp-next-button';
+         const eligible = () => rowFor('Eligibility fixture').querySelector('.next');
+         for (const prop of ['hidden', 'disabled', 'ariaDisabled', 'ariaHidden', 'zeroLayout']) {
+           const specs = frame._buttonSpecs.get(selector);
+           for (const spec of specs) spec[prop] = true;
+           await focusRevalidate();
+           await until(() => eligible().disabled && eligible().title === 'No next track', prop + ' disables');
+           for (const spec of specs) spec[prop] = false;
+           await focusRevalidate();
+           await until(() => !eligible().disabled, prop + ' re-enables');
+         }
+         frame._buttonSpecs.set(selector, [
+           { key: 'hiddenFirst', hidden: true },
+           { key: 'secondEligible' },
+         ]);
+         await focusRevalidate();
+         await until(() => !eligible().disabled, 'multiple candidates probe eligibility');
+         eligible().click();
+         await until(() => eligibilityTab._clicks.secondEligible === 1 && !eligible().disabled, 'multiple candidates click eligible peer and reconcile');
+         out.failures.multipleCandidates = !eligibilityTab._clicks.hiddenFirst && eligibilityTab._clicks.secondEligible === 1;
+
+         const currentSpecs = () => frame._buttonSpecs.get(selector);
+         currentSpecs()[1].hidden = true;
+         currentSpecs().splice(0, 1);
+         const falseClicks = eligibilityTab._clicks.secondEligible;
+         const falseCalls = chrome._mock.scriptingCalls.length;
+         eligible().click();
+         await until(() => eligible().disabled && eligible().title === 'No next track', 'acted false disables and reconciles');
+         out.failures.actedFalse = eligibilityTab._clicks.secondEligible === falseClicks &&
+           chrome._mock.scriptingCalls.slice(falseCalls).some((c) => c.func === 'siteTransport') &&
+           chrome._mock.scriptingCalls.slice(falseCalls).some((c) => c.func === 'pageProbe');
+
+         currentSpecs()[0].hidden = false;
+         await focusRevalidate();
+         await until(() => !eligible().disabled, 'restore before rejection');
+         currentSpecs()[0].hidden = true;
+         const rejectClicks = eligibilityTab._clicks.secondEligible ?? 0;
+         chrome._mock.failNextExecuteScript(eligibilityTab.id, 'adapter injection rejected by fixture');
+         eligible().click();
+         await until(() => eligible().disabled, 'rejection disables and reconciles');
+         out.failures.rejected = (eligibilityTab._clicks.secondEligible ?? 0) === rejectClicks &&
+           chrome._mock._failLog.some((x) => x.msg === 'adapter injection rejected by fixture');
+
+         currentSpecs()[0].hidden = false;
+         await focusRevalidate();
+         await until(() => !eligible().disabled, 'restore before supported navigation');
+         const oldUrl = eligibilityTab.url;
+         eligibilityTab.url = 'https://open.spotify.com/track/new-document';
+         eligibilityTab.title = 'Navigated Spotify fixture';
+         frame.title = eligibilityTab.title; // the replacement document has the new title too
+         frame._buttonSpecs.clear();
+         chrome._mock.fireUpdated(eligibilityTab.id, { url: eligibilityTab.url, title: eligibilityTab.title });
+         const afterNavigation = rowFor('Navigated Spotify fixture');
+         out.failures.navigationDisabledImmediately = !!afterNavigation && afterNavigation.querySelector('.next').disabled &&
+           afterNavigation.querySelector('.next').title === 'Checking next-track availability…';
+         await until(() => rowFor('Navigated Spotify fixture').querySelector('.next').title === 'This site has no next-track control', 'supported navigation re-probe');
+         out.failures.navigationReprobed = oldUrl !== eligibilityTab.url && rowFor('Navigated Spotify fixture').querySelector('.prev').disabled;
+
+         const multiTab = tabFor('Multi-frame primary');
+         const multiRow = rowFor('Multi-frame primary');
+         await until(() => !multiRow.querySelector('.next').disabled && !multiRow.querySelector('.prev').disabled, 'multi-frame capabilities');
+         const multiBefore = chrome._mock.scriptingCalls.length;
+         multiRow.querySelector('.next').click();
+         await until(() => multiTab._frames.get(1).trackIndex === 1 && multiRow.querySelector('.next').disabled && multiRow.querySelector('.next').title === 'No next track', 'non-primary click and probe');
+         const multiNext = chrome._mock.scriptingCalls.slice(multiBefore).find((c) => c.func === 'siteTransport');
+         const prevBefore = chrome._mock.scriptingCalls.length;
+         multiRow.querySelector('.prev').click();
+         await until(() => chrome._mock.scriptingCalls.slice(prevBefore).some((c) => c.func === 'pageProbe'), 'independent previous action');
+         const multiPrev = chrome._mock.scriptingCalls.slice(prevBefore).find((c) => c.func === 'siteTransport');
+         out.failures.nonPrimaryFrame = JSON.stringify(multiNext?.target?.frameIds) === '[1]' &&
+           multiTab._frames.get(1)._clicks.embeddedNext === 1 && !multiTab._clicks.primaryNext &&
+           !multiNext?.target?.allFrames && !multiPrev?.target?.allFrames &&
+           JSON.stringify(multiPrev?.target?.frameIds) === '[0]' && multiTab._clicks.primaryPrev === 1;
+
+         const deferredTab = chrome._mock.addTab({
+           title: 'Deferred control',
+           url: 'https://www.youtube.com/watch?v=deferred',
+           muted: true,
+           siteButtons: { '.ytp-next-button': { key: 'deferredNext' } },
+           elements: [{ tag: 'VIDEO', playing: false, muted: true }],
+         });
+         const gate = chrome._mock.deferNextExecuteScript(deferredTab.id, 'pageProbe');
+         chrome._mock.fireUpdated(deferredTab.id, { audible: true });
+         await until(() => !!rowFor('Deferred control'), 'deferred row exists');
+         const deferredRow = rowFor('Deferred control');
+         out.failures.initialChecking = deferredRow.querySelector('.next').disabled &&
+           deferredRow.querySelector('.next').title === 'Checking next-track availability…';
+         gate.release();
+         await until(() => !rowFor('Deferred control').querySelector('.next').disabled, 'deferred initial probe finishes');
+         out.failures.noAllFramesTransport = chrome._mock.scriptingCalls
+           .filter((c) => c.func === 'siteTransport')
+           .every((c) => !c.target.allFrames && c.target.frameIds?.length === 1);
+         return out;
+       })().catch((error) => ({
+         error: String(error),
+         rows: [...document.querySelectorAll('.row')].map((r) => ({
+           title: r.querySelector('.t-title').textContent,
+           nextDisabled: r.querySelector('.next').disabled,
+           nextTitle: r.querySelector('.next').title,
+         })),
+         calls: chrome._mock.scriptingCalls.slice(-30),
+       }))`,
+      true,
+      60000,
+    );
+    const adapterMappingsOk =
+      adapters?.mappings?.length === 3 &&
+      adapters.mappings.every((m) => Object.entries(m).every(([k, v]) => k === 'name' || v === true));
+    const adapterFailuresOk =
+      adapters?.failures && Object.values(adapters.failures).length === 9 &&
+      Object.values(adapters.failures).every((v) => v === true);
+    if (!adapterMappingsOk || !adapterFailuresOk) {
+      failed = true;
+      console.error(`FAIL  popup adapter contract: ${JSON.stringify(adapters)}`);
+    } else {
+      console.log('  ok  popup adapters: YouTube/Spotify/SoundCloud previous+next transition title, artwork, time and controls');
+      console.log('  ok  popup adapters: checking/absent/hidden/disabled/ARIA/zero-layout/multiple-candidate states stay truthful');
+      console.log('  ok  popup adapters: non-primary frame ownership, acted:false, rejection and navigation reconciliation');
+    }
+
     // let any async fallout surface
     await sleep(800);
     const themeOk =
@@ -520,7 +719,7 @@ async function main() {
     const rel = reliability;
     const reliabilityOk =
       rel?.adapterClicked === true &&
-      rel?.adapterPingFollowed === true &&
+      rel?.adapterProbeFollowed === true &&
       rel?.ghostShownOptimistic === true &&
       rel?.ghostGone === true &&
       rel?.ghostNotInStore === true &&

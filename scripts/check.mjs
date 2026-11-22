@@ -6,7 +6,7 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 // the repo keeps the extension in extension/; the packaged archive has it at
@@ -162,7 +162,7 @@ const pageFns = [...pageSrc.matchAll(/export (?:async )?function (page\w+)/g)].m
 // adapter functions are injected too — derive them from the ADAPTERS literal
 // (not a name pattern) so a new verb cannot ship unguarded
 const adaptersBlock = adapterSrc.slice(adapterSrc.indexOf('const ADAPTERS'));
-const adapterFns = [...adaptersBlock.matchAll(/^\s+(?:next|prev|syncPlayer|setMuted|readState):\s*(\w+),?$/gm)].map((m) => m[1]);
+const adapterFns = [...adaptersBlock.matchAll(/^\s+(?:transport|syncPlayer|setMuted|readState):\s*(\w+),?$/gm)].map((m) => m[1]);
 if (!pageFns.length) fail('no exported page functions found');
 if (!adapterFns.length) fail('no adapter functions found in the ADAPTERS literal');
 checkSelfContained('lib/page.js', pageSrc, pageFns);
@@ -214,6 +214,24 @@ if (siteButtonCopies.length === 2 && siteButtonCopies[0] !== siteButtonCopies[1]
 ok(
   `page.js + adapters.js + manager.js functions self-contained (${pageFns.length + new Set(adapterFns).size + 1} injected); collection copies in sync (9+1+1), siteButtonState in sync (2)`,
 );
+
+// One selector mapping and one serialized transport function drive every
+// previous/next direction. Check the live module exports rather than trusting
+// comments or copying the selectors into this test.
+const { ADAPTERS, adapterFor } = await import(pathToFileURL(join(ext, 'lib', 'adapters.js')).href);
+const transportBody = topLevelBody(adapterSrc, 'siteTransport') ?? '';
+for (const [key, adapter] of Object.entries(ADAPTERS)) {
+  const exposed = adapterFor(`https://${adapter.hosts[0]}/`);
+  if (adapter.transport?.name !== 'siteTransport') fail(`${key}: adapter must use siteTransport`);
+  if (!exposed || exposed.transport !== adapter.transport) fail(`${key}: adapterFor must expose the production transport`);
+  if (exposed?.nextSel !== adapter.nextSel || exposed?.prevSel !== adapter.prevSel) {
+    fail(`${key}: adapterFor selector mapping drifted from ADAPTERS`);
+  }
+  for (const selector of [adapter.nextSel, adapter.prevSel]) {
+    if (selector && transportBody.includes(selector)) fail(`${key}: selector ${selector} leaked into siteTransport`);
+  }
+}
+ok('adapter table drives all six selector mappings through the shared serialized transport');
 
 // 6. message-type and storage-key contracts -----------------------------------
 // The mcp-* message types and the storage keys are kept in sync across

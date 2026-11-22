@@ -148,40 +148,119 @@
     const chrome = installMockChrome({ sessionSeed: { recent: [3] } });
     const mock = chrome._mock;
 
-    mock.addTab({
-      title: 'Big Buck Bunny — YouTube',
-      url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
-      favicon: faviconSvg('Y', '#f00'),
-      active: true, // the viewed tab — boost starts are offered here
-      siteButtons: {
-        '.ytp-next-button': 'next',
-        '.ytp-prev-button': 'prev',
-      },
-      elements: [{ tag: 'VIDEO', playing: true, time: 83, duration: 596, volume: 0.8 }],
-    });
-    mock.addTab({
-      title: 'Big Buck Bunny (muted tab) — YouTube',
-      url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=1',
-      favicon: faviconSvg('Y', '#c00'),
-      muted: true,
-      elements: [{ tag: 'VIDEO', playing: true, time: 40, duration: 596, muted: true }],
-    });
-    mock.addTab({
-      title: 'Some Series: S01E01 — Netflix',
-      url: 'https://www.netflix.com/watch/81234567',
-      elements: [{ tag: 'VIDEO', playing: false, time: 1200, duration: 3600 }],
-    });
-    mock.addTab({
-      title: 'Muted tab without media — will be dropped',
-      url: 'https://news.example.com/article',
-      muted: true,
-    });
-    mock.addTab({
-      title: 'System media player',
-      url: 'chrome://media-app',
-      injectable: false,
-      elements: [{ tag: 'AUDIO', playing: true, time: 5, duration: -1 }],
-    });
+    const adapterMode = new URLSearchParams(location.search).has('adapters');
+    if (adapterMode) {
+      const mappings = [
+        {
+          key: 'YouTube',
+          url: (i) => `https://www.youtube.com/watch?v=fixture-${i}`,
+          nextSel: '.ytp-next-button',
+          prevSel: '.ytp-prev-button',
+        },
+        {
+          key: 'Spotify',
+          url: (i) => `https://open.spotify.com/track/fixture-${i}`,
+          nextSel: '[data-testid="control-button-skip-forward"]',
+          prevSel: '[data-testid="control-button-skip-back"]',
+        },
+        {
+          key: 'SoundCloud',
+          url: (i) => `https://soundcloud.com/fixture/track-${i}`,
+          nextSel: '.skipControl__next',
+          prevSel: '.skipControl__previous',
+        },
+      ];
+      for (const mapping of mappings) {
+        const tracks = [0, 1].map((i) => ({
+          title: `${mapping.key} fixture track ${i}`,
+          artwork: faviconSvg(String(i), mapping.key === 'YouTube' ? '#f00' : '#147'),
+          url: mapping.url(i),
+          time: 11 + i,
+          duration: 101 + i,
+        }));
+        mock.addTab({
+          title: tracks[0].title,
+          url: tracks[0].url,
+          muted: true, // paused cards stay listed without starting a ping loop
+          tracks,
+          trackIndex: 0,
+          siteButtons: {
+            [mapping.nextSel]: { key: 'next', action: 'next' },
+            [mapping.prevSel]: { key: 'prev', action: 'prev' },
+          },
+          elements: [{ tag: 'AUDIO', playing: false, muted: true }],
+        });
+      }
+      mock.addTab({
+        title: 'Multi-frame primary',
+        url: 'https://www.youtube.com/watch?v=multiframe',
+        muted: true,
+        frames: [
+          {
+            frameId: 0,
+            elements: [{ tag: 'VIDEO', playing: false, muted: true }],
+            siteButtons: {
+              '.ytp-next-button': { key: 'primaryNext', disabled: true },
+              '.ytp-prev-button': { key: 'primaryPrev' },
+            },
+          },
+          {
+            frameId: 1,
+            elements: [{ tag: 'VIDEO', playing: false, muted: true }],
+            tracks: [{ title: 'Embedded track 0', time: 2, duration: 50 }, { title: 'Embedded track 1', time: 3, duration: 51 }],
+            siteButtons: { '.ytp-next-button': { key: 'embeddedNext', action: 'next' } },
+          },
+        ],
+      });
+      mock.addTab({
+        title: 'Both controls absent',
+        url: 'https://open.spotify.com/track/absent',
+        muted: true,
+        elements: [{ tag: 'AUDIO', playing: false, muted: true }],
+      });
+      mock.addTab({
+        title: 'Eligibility fixture',
+        url: 'https://www.youtube.com/watch?v=eligibility',
+        muted: true,
+        siteButtons: { '.ytp-next-button': { key: 'eligibleNext' } },
+        elements: [{ tag: 'VIDEO', playing: false, time: 5, duration: 60, muted: true }],
+      });
+    } else {
+      mock.addTab({
+        title: 'Big Buck Bunny — YouTube',
+        url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
+        favicon: faviconSvg('Y', '#f00'),
+        active: true, // the viewed tab — boost starts are offered here
+        siteButtons: {
+          '.ytp-next-button': 'next',
+          '.ytp-prev-button': 'prev',
+        },
+        elements: [{ tag: 'VIDEO', playing: true, time: 83, duration: 596, volume: 0.8 }],
+      });
+      mock.addTab({
+        title: 'Big Buck Bunny (muted tab) — YouTube',
+        url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=1',
+        favicon: faviconSvg('Y', '#c00'),
+        muted: true,
+        elements: [{ tag: 'VIDEO', playing: true, time: 40, duration: 596, muted: true }],
+      });
+      mock.addTab({
+        title: 'Some Series: S01E01 — Netflix',
+        url: 'https://www.netflix.com/watch/81234567',
+        elements: [{ tag: 'VIDEO', playing: false, time: 1200, duration: 3600 }],
+      });
+      mock.addTab({
+        title: 'Muted tab without media — will be dropped',
+        url: 'https://news.example.com/article',
+        muted: true,
+      });
+      mock.addTab({
+        title: 'System media player',
+        url: 'chrome://media-app',
+        injectable: false,
+        elements: [{ tag: 'AUDIO', playing: true, time: 5, duration: -1 }],
+      });
+    }
 
     // --- fake background: speed policy + boost ---------------------------------
     // Stands in for the service worker + page managers: applies chosen rates

@@ -23,46 +23,52 @@
 // closures, no module-scope references). Only hosts listed below are ever
 // handed these functions — no global dependence on private player internals.
 
-function ytNext() {
-  const btn = document.querySelector('.ytp-next-button');
-  if (!btn) return { acted: false };
-  btn.click();
-  return { acted: true };
-}
-
-function ytPrev() {
-  const btn = document.querySelector('.ytp-prev-button');
-  if (!btn) return { acted: false };
-  btn.click();
-  return { acted: true };
-}
-
-function spNext() {
-  const btn = document.querySelector('[data-testid="control-button-skip-forward"]');
-  if (!btn) return { acted: false };
-  btn.click();
-  return { acted: true };
-}
-
-function spPrev() {
-  const btn = document.querySelector('[data-testid="control-button-skip-back"]');
-  if (!btn) return { acted: false };
-  btn.click();
-  return { acted: true };
-}
-
-function scNext() {
-  const btn = document.querySelector('.skipControl__next');
-  if (!btn) return { acted: false };
-  btn.click();
-  return { acted: true };
-}
-
-function scPrev() {
-  const btn = document.querySelector('.skipControl__previous');
-  if (!btn) return { acted: false };
-  btn.click();
-  return { acted: true };
+/**
+ * ISOLATED world. Click one eligible site transport control. The selector is
+ * supplied by the adapter table through args, so capability detection and
+ * execution cannot drift into separate selector copies. A DOM click is only an
+ * invocation outcome: the popup must re-probe to learn whether a track changed.
+ */
+function siteTransport({ selector } = {}) {
+  if (!selector) return { acted: false, found: false, disabled: true };
+  let candidates;
+  try {
+    candidates = [...document.querySelectorAll(selector)];
+  } catch {
+    return { acted: false, found: false, disabled: true };
+  }
+  if (!candidates.length) return { acted: false, found: false, disabled: true };
+  for (const btn of candidates) {
+    // Keep the eligibility semantics of pageProbe/pagePing: hidden controls,
+    // controls with no layout, and native/ARIA-disabled controls are not
+    // actionable. Inspect every candidate instead of blindly clicking the first.
+    let invisible = false;
+    try {
+      invisible =
+        btn.hidden === true ||
+        btn.getAttribute('aria-hidden') === 'true' ||
+        (typeof btn.getClientRects === 'function' && btn.getClientRects().length === 0) ||
+        (typeof getComputedStyle === 'function' &&
+          (getComputedStyle(btn).display === 'none' || getComputedStyle(btn).visibility === 'hidden'));
+    } catch {
+      // non-Element stand-ins (mock harnesses) have no layout; treat visible
+    }
+    let disabled = false;
+    try {
+      disabled = !!(btn.disabled || btn.getAttribute('aria-disabled') === 'true' || invisible);
+    } catch {
+      disabled = true;
+    }
+    if (disabled) continue;
+    try {
+      btn.click();
+      return { acted: true };
+    } catch {
+      // Do not try another candidate after a failed click: one attempt only.
+      return { acted: false, found: true, disabled: true };
+    }
+  }
+  return { acted: false, found: true, disabled: true };
 }
 
 /**
@@ -219,8 +225,7 @@ export const ADAPTERS = {
   youtube: {
     hosts: ['youtube.com', 'youtube-nocookie.com'],
     caps: ['next', 'prev', 'speed-sync', 'volume-sync', 'mute-sync', 'mute-api', 'read-state'],
-    next: ytNext,
-    prev: ytPrev,
+    transport: siteTransport,
     nextSel: '.ytp-next-button',
     prevSel: '.ytp-prev-button',
     syncPlayer: ytSyncPlayer,
@@ -230,8 +235,7 @@ export const ADAPTERS = {
   spotify: {
     hosts: ['spotify.com'],
     caps: ['next', 'prev'],
-    next: spNext,
-    prev: spPrev,
+    transport: siteTransport,
     nextSel: '[data-testid="control-button-skip-forward"]',
     prevSel: '[data-testid="control-button-skip-back"]',
     // no syncPlayer: the web player exposes no reliable public API in the
@@ -241,8 +245,7 @@ export const ADAPTERS = {
   soundcloud: {
     hosts: ['soundcloud.com'],
     caps: ['next', 'prev'],
-    next: scNext,
-    prev: scPrev,
+    transport: siteTransport,
     nextSel: '.skipControl__next',
     prevSel: '.skipControl__previous',
     // no syncPlayer, same reason as Spotify
@@ -263,8 +266,7 @@ export function adapterFor(url) {
         return {
           key,
           caps: adapter.caps,
-          next: adapter.next,
-          prev: adapter.prev,
+          transport: adapter.transport,
           nextSel: adapter.nextSel,
           prevSel: adapter.prevSel,
           syncPlayer: adapter.syncPlayer ?? null,

@@ -53,9 +53,8 @@ function fakeMedia(tag, props) {
   };
 }
 
-/** A fake tab: page state + the fake documents the injected functions see. */
+/** A fake tab: independent page state + fake documents for each frame. */
 function fakeTab(def) {
-  const elements = (def.elements ?? []).map((e) => fakeMedia(e.tag, e));
   const tab = {
     id: def.id,
     index: def.id - 1,
@@ -66,63 +65,168 @@ function fakeTab(def) {
     audible: false,
     active: !!def.active,
     mutedInfo: def.muted ? { muted: true, reason: 'extension' } : { muted: false, reason: '' },
-    // harness-only handles
-    _elements: elements,
     _injectable: def.injectable !== false,
-    _siteButtons: def.siteButtons ?? {}, // '.selector' -> click counter name
     _clicks: {},
+    _frames: new Map(),
+    _notify: null,
   };
-  Object.defineProperty(tab, '_doc', {
-    get() {
-      const els = this._elements;
-      const tabRef = this;
-      return {
-        // a REAL detached node: injected managers observe it with the page's
-        // genuine MutationObserver, which rejects plain-object stand-ins
-        documentElement: document.createElement('div'),
-        querySelectorAll(sel) {
-          if (sel === 'video, audio' || sel === 'video') {
-            return els.filter((el) => (sel === 'video' ? el.tagName === 'VIDEO' : true));
-          }
-          return []; // no shadow roots in the fake pages
-        },
-        querySelector(sel) {
-          if (sel in tabRef._siteButtons) {
-            // a stand-in for a real, visible, enabled site button — probed
-            // by pageProbe's availability check (hidden/disabled/aria all
-            // read), so it must answer like a live element
-            return {
-              disabled: false,
-              hidden: false,
-              getAttribute: () => null,
-              getClientRects: () => [{}],
-              click() {
-                const key = tabRef._siteButtons[sel];
-                tabRef._clicks[key] = (tabRef._clicks[key] ?? 0) + 1;
-              },
-            };
-          }
-          return null;
-        },
-        // player-API sync functions probe the page for a private player; the
-        // fake pages have none, so the probe must resolve cleanly to null
-        getElementById() {
-          return null;
-        },
-        get pictureInPictureElement() {
-          return els.find((el) => el._pip) ?? null;
-        },
-        exitPictureInPicture() {
-          for (const el of els) el._pip = false;
-          return Promise.resolve();
-        },
-        title: def.title,
-      };
+  const frameDefs = def.frames ?? [
+    {
+      frameId: 0,
+      elements: def.elements,
+      siteButtons: def.siteButtons,
+      tracks: def.tracks,
+      trackIndex: def.trackIndex,
+      title: def.title,
+      artwork: def.artwork,
     },
-  });
+  ];
+
+  const setTrack = (frame, index) => {
+    if (!frame.tracks.length) return;
+    const nextIndex = Math.max(0, Math.min(frame.tracks.length - 1, index));
+    const track = frame.tracks[nextIndex];
+    frame.trackIndex = nextIndex;
+    frame.title = track.title ?? frame.title;
+    frame.artwork = track.artwork ?? null;
+    for (const el of frame._elements) {
+      el.currentTime = track.time ?? 0;
+      el.duration = track.duration ?? el.duration;
+      el.title = track.elementTitle ?? '';
+      if (track.playing !== undefined) el.paused = !track.playing;
+    }
+    if (frame.frameId === 0) {
+      tab.title = frame.title;
+      if (track.url) tab.url = track.url;
+      tab._notify?.({ title: tab.title, url: tab.url, audible: tab.audible });
+    }
+  };
+
+  for (const [position, frameDef] of frameDefs.entries()) {
+    const frameId = frameDef.frameId ?? position;
+    const tracks = frameDef.tracks ?? [];
+    const trackIndex = Math.max(0, Math.min(Math.max(0, tracks.length - 1), frameDef.trackIndex ?? 0));
+    const currentTrack = tracks[trackIndex] ?? {};
+    const frame = {
+      frameId,
+      _elements: (frameDef.elements ?? []).map((e) => fakeMedia(e.tag, e)),
+      _siteButtons: frameDef.siteButtons ?? {},
+      _clicks: {},
+      _buttonSpecs: new Map(),
+      tracks,
+      trackIndex,
+      title: currentTrack.title ?? frameDef.title ?? def.title,
+      artwork: currentTrack.artwork ?? frameDef.artwork ?? null,
+      setTrack(index) {
+        setTrack(this, index);
+      },
+    };
+    // Preserve the legacy single-frame fixture's initial element properties.
+    if (tracks.length) {
+      for (const el of frame._elements) {
+        el.currentTime = currentTrack.time ?? el.currentTime;
+        el.duration = currentTrack.duration ?? el.duration;
+        el.title = currentTrack.elementTitle ?? el.title;
+      }
+    }
+    for (const [selector, value] of Object.entries(frame._siteButtons)) {
+      const defs = Array.isArray(value) ? value : [value];
+      frame._buttonSpecs.set(
+        selector,
+        defs.filter((entry) => entry !== null && entry !== false).map((entry) =>
+          typeof entry === 'string' ? { key: entry } : { key: selector, ...entry },
+        ),
+      );
+    }
+    tab._frames.set(frameId, frame);
+  }
+  const primary = tab._frames.get(0) ?? tab._frames.values().next().value;
+  tab._elements = primary?._elements ?? [];
+  tab._siteButtons = primary?._siteButtons ?? {};
+
+  const candidates = (frame, selector) => {
+    const specs = frame._buttonSpecs.get(selector) ?? [];
+    return specs.map((spec) => ({
+      get disabled() {
+        return (
+          spec.disabled === true ||
+          (spec.action === 'prev' && frame.tracks.length > 0 && frame.trackIndex === 0) ||
+          (spec.action === 'next' && frame.tracks.length > 0 && frame.trackIndex === frame.tracks.length - 1)
+        );
+      },
+      get hidden() {
+        return spec.hidden === true;
+      },
+      getAttribute(name) {
+        if (name === 'aria-disabled') return spec.ariaDisabled === true ? 'true' : null;
+        if (name === 'aria-hidden') return spec.ariaHidden === true ? 'true' : null;
+        return null;
+      },
+      getClientRects() {
+        return spec.zeroLayout === true ? [] : [{}];
+      },
+      click() {
+        const key = spec.key ?? selector;
+        tab._clicks[key] = (tab._clicks[key] ?? 0) + 1;
+        frame._clicks[key] = (frame._clicks[key] ?? 0) + 1;
+        if (typeof spec.onClick === 'function') spec.onClick(frame, tab);
+        if (spec.action === 'next') frame.setTrack(frame.trackIndex + 1);
+        if (spec.action === 'prev') frame.setTrack(frame.trackIndex - 1);
+      },
+    }));
+  };
+
+  const docFor = (frame) => {
+    const els = frame._elements;
+    return {
+      // a REAL detached node: injected managers observe it with the page's
+      // genuine MutationObserver, which rejects plain-object stand-ins
+      documentElement: document.createElement('div'),
+      querySelectorAll(sel) {
+        if (sel === 'video, audio' || sel === 'video') {
+          return els.filter((el) => (sel === 'video' ? el.tagName === 'VIDEO' : true));
+        }
+        return candidates(frame, sel); // no shadow roots in the fake pages
+      },
+      querySelector(sel) {
+        return candidates(frame, sel)[0] ?? null;
+      },
+      getElementById() {
+        return null;
+      },
+      get pictureInPictureElement() {
+        return els.find((el) => el._pip) ?? null;
+      },
+      exitPictureInPicture() {
+        for (const el of els) el._pip = false;
+        return Promise.resolve();
+      },
+      get title() {
+        return frame.title;
+      },
+    };
+  };
+  Object.defineProperty(tab, '_doc', { get: () => docFor(primary) });
+  tab._docFor = (frameId) => docFor(tab._frames.get(frameId) ?? primary);
+  tab._navigatorFor = (frameId) => {
+    const frame = tab._frames.get(frameId) ?? primary;
+    return {
+      mediaSession: {
+        get metadata() {
+          return {
+            title: frame?.title ?? null,
+            artwork: frame?.artwork ? [{ src: frame.artwork, sizes: '512x512' }] : [],
+          };
+        },
+      },
+    };
+  };
   Object.defineProperty(tab, 'audible', {
     get() {
-      return !this.mutedInfo.muted && this._elements.some((el) => !el.paused && !el.ended);
+      return (
+        !this.mutedInfo.muted &&
+        [...this._frames.values()].some((f) => f._elements.some((el) => !el.paused && !el.ended))
+      );
     },
   });
   return tab;
@@ -150,6 +254,7 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
 
   const addTab = (def) => {
     const tab = fakeTab({ id: nextId++, ...def });
+    tab._notify = (info) => fireUpdated(tab.id, info);
     tabs.set(tab.id, tab);
     // like the real API: a created tab fires tabs.onCreated with its Tab
     for (const fn of onCreated) fn({ ...tab, id: tab.id, windowId: tab.windowId, index: tab.index });
@@ -319,13 +424,13 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
         if ('frameId' in target) {
           throw new Error('ScriptInjectionTarget uses frameIds: [id], not frameId');
         }
-        const runIn = (doc) => {
+        const runIn = (doc, frameNavigator) => {
           const factory = new Function(
             'document',
             'navigator',
             `"use strict"; return (${func.toString()});`,
           );
-          const fn = factory(doc, navigator);
+          const fn = factory(doc, frameNavigator);
           return fn(...(args ?? []));
         };
         const tab = tabs.get(target.tabId);
@@ -339,10 +444,21 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
           (chrome._mock._failLog ??= []).push({ func: func?.name, msg: failOnce.message });
           throw new Error(failOnce.message);
         }
+        const deferOnce = chrome._mock._deferOnce;
+        if (deferOnce && deferOnce.tabId === target.tabId && deferOnce.func === func?.name) {
+          chrome._mock._deferOnce = null;
+          (chrome._mock._deferLog ??= []).push({ func: func?.name, tabId: target.tabId });
+          await deferOnce.promise;
+        }
         const before = tab.audible;
-        const result = target.allFrames
-          ? [{ frameId: 0, result: runIn(tab._doc) }]
-          : (target.frameIds ?? [0]).map((frameId) => ({ frameId, result: runIn(tab._doc) }));
+        const frameIds = target.allFrames ? [...tab._frames.keys()] : target.frameIds ?? [0];
+        for (const frameId of frameIds) {
+          if (!tab._frames.has(frameId)) throw new Error(`No frame with id ${frameId}`);
+        }
+        const result = frameIds.map((frameId) => ({
+          frameId,
+          result: runIn(tab._docFor(frameId), tab._navigatorFor(frameId)),
+        }));
         // like real Chrome, where injected play/pause flips the tab's audible
         // state and that arrives as a tabs.onUpdated event
         if (tab.audible !== before) fireUpdated(target.tabId, { audible: tab.audible });
@@ -516,6 +632,15 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
       failNextExecuteScript(tabId, message) {
         this._failOnce = { tabId, message };
       },
+      /** Hold the next matching injection before execution (one shot). */
+      deferNextExecuteScript(tabId, func) {
+        let release;
+        const promise = new Promise((r) => {
+          release = r;
+        });
+        this._deferOnce = { tabId, func, promise };
+        return { release: () => release() };
+      },
       fireCommand(command) {
         for (const fn of commandHandlers) fn(command);
       },
@@ -542,9 +667,11 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
       /** Advance playing media one second (drives the popup's ping loop). */
       tick() {
         for (const t of tabs.values()) {
-          for (const el of t._elements) {
-            if (!el.paused && Number.isFinite(el.duration) && el.duration > 0) {
-              el.currentTime = Math.min(el.duration, el.currentTime + 1);
+          for (const frame of t._frames.values()) {
+            for (const el of frame._elements) {
+              if (!el.paused && Number.isFinite(el.duration) && el.duration > 0) {
+                el.currentTime = Math.min(el.duration, el.currentTime + 1);
+              }
             }
           }
         }
