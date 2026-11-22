@@ -10,6 +10,7 @@
   "scripts": {
     "icons": "node scripts/make-icons.mjs",
     "serve": "node serve.mjs",
+    "serve-check": "node scripts/serve-check.mjs",
     "test": "node scripts/check.mjs",
     "harness": "node scripts/harness.mjs",
     "shots": "node scripts/screenshot.mjs",

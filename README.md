@@ -195,6 +195,8 @@ The browser-based commands below require **Node.js 22+** (they use Node's global
 
 - `npm test` — static checks (module syntax, manifest sanity, icons, references, and a guard
   that injected functions stay serialization-safe).
+- `npm run serve-check` — verifies the loopback fixture server's Host validation, fixture-only
+  file exposure, documented imports, and MIME/content behavior; refuses an occupied test port.
 - `npm run harness` — runs three mock pages in headless Chrome (Edge via `MCP_BROWSER=edge`): the
   background command/speed/boost page (100 assertions), a fresh-worker cold-start/restart page
   (12 assertions: a cold boost event must not wipe another tab's pipeline; restart reconciliation
