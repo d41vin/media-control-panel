@@ -33,9 +33,19 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const EXT = existsSync(join(ROOT, 'extension', 'manifest.json')) ? join(ROOT, 'extension') : ROOT;
 const PORT = 9233;
 const VIDEO = 'https://www.youtube.com/watch?v=aqz-KE-bpKQ';
+// Public multi-video playlist used by youtube-search-python's documentation.
+// The scenario always asserts identities read from the live page, never these
+// IDs as proof of remote behavior; an unavailable playlist is an explicit SKIP.
+const PLAYLIST = 'https://www.youtube.com/watch?v=K4DyBUG242c&list=PLRBp0Fe2GpgmsW46rJyudVFlY6IYjFBIK&index=1';
+const PLAYLIST_LABEL = 'labelled public playlist: first-video Previous / Next / Previous';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
+const skips = [];
+const skip = (name, detail) => {
+  skips.push({ name, detail });
+  console.log(`SKIP ${name} — ${detail}`);
+};
 const ok = (name) => {
   results.push({ name, pass: true });
   console.log(`  ok  ${name}`);
@@ -487,8 +497,128 @@ async function main() {
       : bad('the popup displays the applied rate at the 16× ceiling', JSON.stringify({ shownRate, last }));
     await evalIn(cdp, swSession, `chrome.storage.local.set({ speed: 1 })`, { await: true });
 
+    // --- 8) labelled playlist transport --------------------------------------
+    // Navigate the SAME tab through the popup's actual controls. Video identity
+    // comes from the live URL after each transition; a DOM click alone is never
+    // counted as success. Setup limitations are SKIPs, while a reachable
+    // playlist whose extension controls disagree with the site is a failure.
+    let playlist = null;
+    try {
+      await evalIn(cdp, swSession, `chrome.tabs.update(${ytTabId}, { url: ${JSON.stringify(PLAYLIST)} })`, { await: true });
+      const originalId = await waitFor(
+        () => evalIn(cdp, ytSession, `(() => {
+           const u = new URL(location.href);
+           const index = u.searchParams.get('index');
+           const video = document.querySelector('video');
+           if (u.searchParams.get('list') === 'PLRBp0Fe2GpgmsW46rJyudVFlY6IYjFBIK' &&
+             (!index || index === '1') && video) {
+             // Keep this labelled FIRST-video case stationary while the popup
+             // probes; autoplay/short videos otherwise advance before assertion.
+             video.pause();
+             return u.searchParams.get('v');
+           }
+           return null;
+         })()`),
+        45000,
+        250,
+        `${PLAYLIST_LABEL} availability`,
+        () => prerequisiteState(cdp, ytSession),
+      );
+      playlist = { originalId };
+    } catch (error) {
+      skip(PLAYLIST_LABEL, bounded(error?.message ?? error, 800));
+    }
+
+    if (playlist) {
+      const playlistRowState = () => evalIn(cdp, popupSession, `(() => {
+         const r = ${rowExpr};
+         return r ? {
+           title: r.querySelector('.t-title')?.textContent,
+           prevDisabled: r.querySelector('.prev')?.disabled,
+           prevTitle: r.querySelector('.prev')?.title,
+           nextDisabled: r.querySelector('.next')?.disabled,
+           nextTitle: r.querySelector('.next')?.title,
+         } : null;
+       })()`);
+      const initial = await waitFor(async () => {
+        const row = await playlistRowState();
+        return row && row.prevDisabled && row.prevTitle === 'No previous track' &&
+          !row.nextDisabled && row.nextTitle === 'Next track'
+          ? row
+          : null;
+      }, 20000, 250, `${PLAYLIST_LABEL} initial controls`).catch(() => null);
+      if (!initial) {
+        const [row, page] = await Promise.all([
+          bestEffort(playlistRowState),
+          bestEffort(() => evalIn(cdp, ytSession, `(() => {
+             const prev = document.querySelector('.ytp-prev-button');
+             const next = document.querySelector('.ytp-next-button');
+             return {
+               url: location.href,
+               prev: prev ? { hidden: prev.hidden, ariaHidden: prev.getAttribute('aria-hidden'), disabled: prev.disabled, ariaDisabled: prev.getAttribute('aria-disabled'), rects: prev.getClientRects().length } : null,
+               next: next ? { hidden: next.hidden, disabled: next.disabled, ariaDisabled: next.getAttribute('aria-disabled'), rects: next.getClientRects().length } : null,
+             };
+           })()`)),
+        ]);
+        const limitation = bounded({ row, page }, 1200);
+        const siteNextUsable =
+          page?.next && !page.next.hidden && !page.next.disabled &&
+          page.next.ariaDisabled !== 'true' && page.next.rects > 0;
+        let stayedOnFirst = false;
+        try {
+          const current = new URL(page.url);
+          const index = current.searchParams.get('index');
+          stayedOnFirst = current.searchParams.get('v') === playlist.originalId && (!index || index === '1');
+        } catch {}
+        !stayedOnFirst
+          ? skip(`${PLAYLIST_LABEL} setup`, `playlist auto-advanced away from the first video before controls could be verified: ${limitation}`)
+          : siteNextUsable
+            ? bad(`${PLAYLIST_LABEL}: initial popup Previous/Next state matches the site`, limitation)
+            : skip(`${PLAYLIST_LABEL} setup`, `first-video/next controls unavailable (consent, network, or playlist limitation): ${limitation}`);
+      } else {
+        ok(`${PLAYLIST_LABEL}: popup Previous is disabled on the first video`);
+        await evalIn(cdp, popupSession, `(${rowExpr}).querySelector('.next').click()`, { gesture: true });
+        const nextId = await waitFor(
+          () => evalIn(cdp, ytSession, `(() => {
+             const id = new URL(location.href).searchParams.get('v');
+             if (id && id !== ${JSON.stringify(playlist.originalId)}) {
+               document.querySelector('video')?.pause();
+               return id;
+             }
+             return null;
+           })()`),
+          20000,
+          250,
+          `${PLAYLIST_LABEL} Next identity change`,
+        ).catch(() => null);
+        if (!nextId) {
+          bad(`${PLAYLIST_LABEL}: Next changes live video identity`, JSON.stringify({ original: playlist.originalId, row: await playlistRowState() }));
+        } else {
+          ok(`${PLAYLIST_LABEL}: Next changes live video identity (${playlist.originalId} → ${nextId})`);
+          const afterNext = await waitFor(async () => {
+            const row = await playlistRowState();
+            return row && !row.prevDisabled && row.prevTitle === 'Previous track' ? row : null;
+          }, 20000, 250, `${PLAYLIST_LABEL} Previous revalidation`).catch(() => null);
+          if (!afterNext) {
+            bad(`${PLAYLIST_LABEL}: Previous enables after Next reconciliation`, JSON.stringify(await playlistRowState()));
+          } else {
+            await evalIn(cdp, popupSession, `(${rowExpr}).querySelector('.prev').click()`, { gesture: true });
+            const returned = await waitFor(
+              () => evalIn(cdp, ytSession, `new URL(location.href).searchParams.get('v') === ${JSON.stringify(playlist.originalId)} ? true : null`),
+              20000,
+              250,
+              `${PLAYLIST_LABEL} Previous identity restoration`,
+            ).catch(() => null);
+            returned
+              ? ok(`${PLAYLIST_LABEL}: Previous returns to the original video identity`)
+              : bad(`${PLAYLIST_LABEL}: Previous returns to the original video identity`, JSON.stringify({ expected: playlist.originalId, last: nextId }));
+          }
+        }
+      }
+    }
+
     const failed = results.filter((r) => !r.pass).length;
-    console.log(`\n${results.length - failed}/${results.length} real-site checks passed`);
+    console.log(`\n${results.length - failed}/${results.length} real-site checks passed; ${skips.length} explicitly skipped`);
     if (failed) process.exitCode = 1;
   } catch (err) {
     console.error('Real-site check failure:', err.message);
