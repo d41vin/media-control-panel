@@ -150,11 +150,20 @@ function near(a, b) {
   return Math.abs(a - b) < 1e-6;
 }
 
+/** Persist a detached revision-map snapshot for restart recovery. */
+async function writeTabRevs() {
+  const speedRevs = structuredClone(tabRevs);
+  try {
+    await chrome.storage.session.set({ speedRevs });
+  } catch {
+    // storage unavailable: the monotonic in-memory map governs this worker
+  }
+}
+
 /** This tab's policy mutated: anything in flight under the old rev is stale. */
 function bumpTabRev(tabId) {
   tabRevs[tabId] = (tabRevs[tabId] ?? 0) + 1;
-  void chrome.storage.session.set({ speedRevs: tabRevs }).catch(() => {});
-  return tabRevs[tabId];
+  return writeTabRevs();
 }
 
 function revOf(tabId) {
@@ -229,9 +238,27 @@ function ensureSpeedState() {
   return speedStateReady;
 }
 
+// One mutation chain owns command/report/reset/navigation memory changes AND
+// their persistence. speedOverrides/speedRevs are whole shared maps, so the
+// chain is global rather than per-tab: per-tab chains could still overwrite
+// each other's snapshots. Injection/fan-out stays on the independent
+// queueSpeedSync chain below; no mutation ever waits on that chain while it
+// holds this one, and queued syncs can therefore safely request a mutation.
+let speedMutationChain = Promise.resolve();
+function queueSpeedMutation(fn) {
+  const run = speedMutationChain.then(async () => {
+    await ensureSpeedState();
+    return fn();
+  });
+  speedMutationChain = run.catch(() => {});
+  return run;
+}
+
 async function persistCommitted() {
+  const speedCommitted = structuredClone(committedDocs);
+  const speedFrameDocs = structuredClone(frameDocs);
   try {
-    await chrome.storage.session.set({ speedCommitted: committedDocs, speedFrameDocs: frameDocs });
+    await chrome.storage.session.set({ speedCommitted, speedFrameDocs });
   } catch {
     // storage unavailable: the in-memory map still governs this worker life
   }
@@ -291,14 +318,17 @@ async function sendToTab(tabId, msg) {
   }
 }
 
+// Raw mutation body: callers own queueSpeedMutation. Keeping queue acquisition
+// out of this helper lets navigation compose its one revision bump + override
+// deletion without recursively joining the mutation chain.
 async function clearOverride(tabId, resync = true, invalidate = true) {
   if (overrides[tabId]) {
     delete overrides[tabId];
     // the override is gone — reports written under it must not resurrect it.
     // Committed navigation owns one document-scoped invalidation for both the
     // global-only and override-clearing paths, so it suppresses this bump.
-    if (invalidate) bumpTabRev(tabId);
-    await writeOverrides(overrides);
+    const revWrite = invalidate ? bumpTabRev(tabId) : null;
+    await Promise.all([revWrite, writeOverrides(overrides)]);
   }
   if (!enforcementNeeded()) {
     // the policy just lifted: EVERY previously managed tab must tear its
@@ -384,7 +414,7 @@ async function rawSyncSpeedTab(tabId, pageUrl, adoptForeign = true) {
   await ensureSpeedState(); // never decide policy from unloaded defaults
   const url = pageUrl ?? (await safeTabUrl(tabId));
   if (url === null) {
-    await clearOverride(tabId, false);
+    await queueSpeedMutation(() => clearOverride(tabId, false));
     noteUnmanaged(tabId);
     return;
   }
@@ -392,7 +422,13 @@ async function rawSyncSpeedTab(tabId, pageUrl, adoptForeign = true) {
   // navigation, even to a URL that looks similar; a same-document (SPA) URL
   // change is not a committed navigation, so it leaves the override alone
   if (overrides[tabId] && !overrideIsCurrent(tabId)) {
-    await clearOverride(tabId, false);
+    await queueSpeedMutation(async () => {
+      // Revalidate after joining the chain: navigation or a command may have
+      // replaced the override while this sync was waiting to mutate.
+      if (overrides[tabId] && !overrideIsCurrent(tabId)) {
+        await clearOverride(tabId, false);
+      }
+    });
   }
   if (!enforcementNeeded()) {
     await sendToTab(tabId, { type: 'mcp-speed-disconnect' });
@@ -812,52 +848,45 @@ async function routeMessage(msg, sender) {
   switch (msg.type) {
     // --- from page managers --------------------------------------------------
     case 'mcp-speed-report': {
-      const tabId = sender.tab?.id;
-      if (typeof tabId !== 'number' || !Number.isFinite(msg.rate)) return;
-      // R1: a report is honored only under the policy revision it was
-      // enforced under — anything else is a stale page speaking about a
-      // superseded policy (pre-reset, pre-navigation, pre-page-command).
-      // Global-speed changes don't advance the tab rev, so a native choice
-      // made while a global apply is queued is still honored.
-      if (msg.rev !== revOf(tabId)) return;
-      // frame-aware provenance: the manager runs in every frame, and each
-      // frame has its own documentId — validate the report against the
-      // committed document of the FRAME it came from. A current iframe
-      // document is accepted; a replaced/navigated-away document is not.
-      const frameId = typeof sender.frameId === 'number' ? sender.frameId : 0;
-      const frameDoc = committedFrameDocOf(tabId, frameId);
-      if (frameDoc?.documentId && sender.documentId && sender.documentId !== frameDoc.documentId) {
-        return;
-      }
-      // the page override belongs to the tab's committed TOP-LEVEL document,
-      // whichever frame the native change came from
-      const committed = committedDocOf(tabId);
-      const url = committed?.url ?? sender.tab?.url ?? (await safeTabUrl(tabId));
-      if (url === null) return;
-      // clamp before use: the report carries an element rate (platform-
-      // bounded), and the clamp keeps the stored override inside the
-      // supported range — a 0-rate element (legal) must not freeze the page
-      // as an override the popup then displays as "1.00×"
-      const rate = clampSpeed(msg.rate);
-      if (near(rate, globalSpeed)) {
-        // a native change landing exactly on the global rate is inheritance
-        await clearOverride(tabId);
-        if (enforcementNeeded()) {
-          await sendToTab(tabId, { type: 'mcp-speed-apply', rate: globalSpeed, rev: revOf(tabId) });
+      await queueSpeedMutation(async () => {
+        const tabId = sender.tab?.id;
+        if (typeof tabId !== 'number' || !Number.isFinite(msg.rate)) return;
+        // Validate at execution time, after earlier navigation/commands have
+        // settled: arrival-time checks are not an ordered mutation history.
+        // Global-speed changes still do NOT advance the tab rev (R1/R7).
+        if (msg.rev !== revOf(tabId)) return;
+        const frameId = typeof sender.frameId === 'number' ? sender.frameId : 0;
+        const frameDoc = committedFrameDocOf(tabId, frameId);
+        if (frameDoc?.documentId && sender.documentId && sender.documentId !== frameDoc.documentId) {
+          return;
         }
-      } else {
-        overrides[tabId] = {
-          url,
-          documentId: committed?.documentId ?? sender.documentId,
-          rate,
-          at: Date.now(),
-        };
-        bumpTabRev(tabId);
-        await writeOverrides(overrides);
-        // apply, not re-injection: re-running adopt here could re-report the
-        // other elements of a multi-rate page and churn the fresh override
-        await sendToTab(tabId, { type: 'mcp-speed-apply', rate, rev: revOf(tabId) });
-      }
+        // The override belongs to the committed TOP-LEVEL document, whichever
+        // frame reported the native change.
+        const committed = committedDocOf(tabId);
+        const url = committed?.url ?? sender.tab?.url ?? (await safeTabUrl(tabId));
+        if (url === null) return;
+        const rate = clampSpeed(msg.rate);
+        if (near(rate, globalSpeed)) {
+          // a native change landing exactly on the global rate is inheritance
+          await clearOverride(tabId);
+          if (enforcementNeeded()) {
+            await sendToTab(tabId, { type: 'mcp-speed-apply', rate: globalSpeed, rev: revOf(tabId) });
+          }
+        } else {
+          overrides[tabId] = {
+            url,
+            documentId: committed?.documentId ?? sender.documentId,
+            rate,
+            at: Date.now(),
+          };
+          const revWrite = bumpTabRev(tabId);
+          await Promise.all([revWrite, writeOverrides(overrides)]);
+          // apply, not re-injection: re-running adopt here could re-report the
+          // other elements of a multi-rate page and churn the fresh override.
+          // This direct send cannot recursively enter either queue.
+          await sendToTab(tabId, { type: 'mcp-speed-apply', rate, rev: revOf(tabId) });
+        }
+      });
       return;
     }
 
@@ -865,28 +894,34 @@ async function routeMessage(msg, sender) {
     case 'mcp-speed-page': {
       const { tabId, rate } = msg;
       if (typeof tabId !== 'number' || !Number.isFinite(rate)) return;
-      const committed = committedDocOf(tabId);
-      const url = committed?.url ?? (await safeTabUrl(tabId));
-      if (url === null) return;
-      overrides[tabId] = {
-        url,
-        documentId: committed?.documentId,
-        rate: clampSpeed(rate),
-        at: Date.now(),
-      };
-      bumpTabRev(tabId);
-      await writeOverrides(overrides);
-      // adoptForeign: false — the user just chose this tab's rate; a stale
-      // install-time report must not adopt the old element rate over it
-      await syncSpeedTab(tabId, url, false);
+      let commandUrl = null;
+      await queueSpeedMutation(async () => {
+        const committed = committedDocOf(tabId);
+        const url = committed?.url ?? (await safeTabUrl(tabId));
+        if (url === null) return;
+        overrides[tabId] = {
+          url,
+          documentId: committed?.documentId,
+          rate: clampSpeed(rate),
+          at: Date.now(),
+        };
+        const revWrite = bumpTabRev(tabId);
+        await Promise.all([revWrite, writeOverrides(overrides)]);
+        commandUrl = url;
+      });
+      if (commandUrl === null) return;
+      // Only AFTER releasing the mutation chain do we join queueSpeedSync;
+      // queued sync bodies may themselves need to clear a stale override.
+      // adoptForeign:false makes this a command, not an adoption opportunity.
+      await syncSpeedTab(tabId, commandUrl, false);
       return;
     }
     case 'mcp-speed-reset': {
       if (typeof msg.tabId !== 'number') return;
-      await clearOverride(msg.tabId);
-      // adoptForeign: false — reset is a user command, like a page-speed
-      // choice: it reaches paused media and overwrites pre-existing foreign
-      // rates instead of adopting them back as a resurrected override
+      await queueSpeedMutation(() => clearOverride(msg.tabId));
+      // Same queue ownership as page commands: mutation+persistence settles
+      // before enforcement joins the independent sync chain.
+      // adoptForeign:false reaches paused media and rejects foreign revivals.
       if (enforcementNeeded()) await syncSpeedTab(msg.tabId, undefined, false);
       return;
     }
@@ -1084,8 +1119,9 @@ chrome.webNavigation.onCommitted.addListener((details) => {
     // manager into the NEW frame document only (idempotent; the other
     // frames' managers are current — a whole-tab sync per subframe commit
     // is O(frames²) during page load)
-    noteFrameCommit(details.tabId, details.frameId, details.url, details.documentId);
-    if (enforcementNeeded()) void syncSpeedFrame(details.tabId, details.frameId, details.url);
+    void noteFrameCommit(details.tabId, details.frameId, details.url, details.documentId).then(() => {
+      if (enforcementNeeded()) void syncSpeedFrame(details.tabId, details.frameId, details.url);
+    });
   }
 });
 
@@ -1103,31 +1139,35 @@ chrome.webNavigation.onReferenceFragmentUpdated.addListener((details) => {
 });
 
 /** Record a subframe's committed document (frameId > 0). */
-function noteFrameCommit(tabId, frameId, url, documentId) {
-  const forTab = frameDocs[tabId] ?? (frameDocs[tabId] = {});
-  forTab[frameId] = { url, documentId };
-  void persistCommitted();
+async function noteFrameCommit(tabId, frameId, url, documentId) {
+  await queueSpeedMutation(async () => {
+    const forTab = frameDocs[tabId] ?? (frameDocs[tabId] = {});
+    forTab[frameId] = { url, documentId };
+    await persistCommitted();
+  });
 }
 
 async function onCommittedNavigation(tabId, url, documentId) {
-  const previous = committedDocs[tabId];
-  const newDocument = !previous || (
-    previous.documentId && documentId
-      ? previous.documentId !== documentId
-      : previous.url !== url || previous.documentId !== documentId
-  );
-  committedDocs[tabId] = { url, documentId };
-  // the old top-level page is gone — its frame documents went with it (the
-  // new page's frames repopulate this as they commit)
-  if (frameDocs[tabId]) delete frameDocs[tabId];
-  void persistCommitted();
-  // Every replacement document gets exactly one invalidation, even when there
-  // is no override to clear. Global-only old-frame reports must go stale too;
-  // clearOverride therefore never adds a second bump for this same commit.
-  if (newDocument) bumpTabRev(tabId);
-  if (newDocument && overrides[tabId] && !overrideIsCurrent(tabId)) {
-    await clearOverride(tabId, false, false);
-  }
+  await queueSpeedMutation(async () => {
+    const previous = committedDocs[tabId];
+    const newDocument = !previous || (
+      previous.documentId && documentId
+        ? previous.documentId !== documentId
+        : previous.url !== url || previous.documentId !== documentId
+    );
+    committedDocs[tabId] = { url, documentId };
+    // the old top-level page is gone — its frame documents went with it (the
+    // new page's frames repopulate this as they commit)
+    if (frameDocs[tabId]) delete frameDocs[tabId];
+    const committedWrite = persistCommitted();
+    // Every replacement document gets exactly one invalidation, even when no
+    // override exists. Navigation, not clearOverride, owns that document rev.
+    const revWrite = newDocument ? bumpTabRev(tabId) : null;
+    const overrideWrite = newDocument && overrides[tabId] && !overrideIsCurrent(tabId)
+      ? clearOverride(tabId, false, false)
+      : null;
+    await Promise.all([committedWrite, revWrite, overrideWrite]);
+  });
   if (enforcementNeeded()) void syncSpeedTab(tabId, url);
 }
 
@@ -1138,20 +1178,22 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 async function onTabGone(tabId) {
-  if (overrides[tabId]) {
-    delete overrides[tabId];
-    bumpTabRev(tabId);
-    await writeOverrides(overrides);
-  }
-  if (committedDocs[tabId] !== undefined || frameDocs[tabId] !== undefined) {
-    delete committedDocs[tabId];
-    delete frameDocs[tabId];
-    void persistCommitted();
-  }
-  if (tabRevs[tabId] !== undefined) {
-    delete tabRevs[tabId];
-    void chrome.storage.session.set({ speedRevs: tabRevs }).catch(() => {});
-  }
+  await queueSpeedMutation(async () => {
+    if (overrides[tabId]) {
+      delete overrides[tabId];
+      const revWrite = bumpTabRev(tabId);
+      await Promise.all([revWrite, writeOverrides(overrides)]);
+    }
+    if (committedDocs[tabId] !== undefined || frameDocs[tabId] !== undefined) {
+      delete committedDocs[tabId];
+      delete frameDocs[tabId];
+      await persistCommitted();
+    }
+    if (tabRevs[tabId] !== undefined) {
+      delete tabRevs[tabId];
+      await writeTabRevs();
+    }
+  });
   noteUnmanaged(tabId);
   // a cold worker must load persisted boost state before deciding whether
   // this tab's boost needs the stop path

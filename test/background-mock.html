@@ -1300,6 +1300,10 @@
     // before A is released, allowing the mock to reverse completion exactly;
     // serialized production mutations must nevertheless leave C durable.
     await chrome.storage.local.set({ speed: 2 });
+    await until(async () => {
+      const managed = (await chrome.storage.session.get('speedManaged')).speedManaged ?? [];
+      return managed.includes(1) && managed.includes(4);
+    });
     delete window.__mcpSpeed;
     const mutationTab = mock.addTab({
       title: 'Serialized policy mutation target',
@@ -1312,6 +1316,7 @@
     await until(() => mock.scriptingCalls.some(
       (c) => c.func === 'installSpeedManager' && c.target.tabId === mutationId && c.args?.[0]?.rate === 2,
     ));
+    await until(async () => (await curRev(mutationId)) > 0); // committed-document invalidation is durable
     const revBeforeABC = await curRev(mutationId);
     const abcGate = mock.gateNextSpeedPolicyWrites();
     mock.fireMessage({ type: 'mcp-speed-page', tabId: mutationId, rate: 1.25 });

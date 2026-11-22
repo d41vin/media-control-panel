@@ -96,8 +96,11 @@ export async function loadOverrides() {
 }
 
 export async function writeOverrides(map) {
+  // Detach the mutable worker cache at the persistence boundary. Later policy
+  // choices must never rewrite an older in-flight call's argument object.
+  const speedOverrides = structuredClone(map);
   try {
-    await chrome.storage.session.set({ speedOverrides: map });
+    await chrome.storage.session.set({ speedOverrides });
   } catch {
     // storage unavailable: enforcement falls back to the global speed
   }
