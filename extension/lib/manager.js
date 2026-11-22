@@ -76,6 +76,7 @@ export function installSpeedManager(init) {
     adoptForeign: init.adoptForeign !== false,
     list: [],
     observer: null,
+    observedRoots: new Set(),
     scanTimer: 0,
     handler: null,
   };
@@ -114,6 +115,27 @@ export function installSpeedManager(init) {
     return Number.isFinite(at) && age >= 0 && age < PLAYER_SYNC_WINDOW_MS;
   };
 
+  // One observer covers the document and every connected open root discovered
+  // by either the initial walk or a mutation-scoped walk. A document observer
+  // alone does not receive mutations made exclusively inside a shadow root.
+  const observeRoot = (root) => {
+    if (root === document || !root.host?.isConnected || S.observedRoots.has(root)) return;
+    S.observedRoots.add(root);
+    S.observer.observe(root, { childList: true, subtree: true });
+  };
+
+  const pruneObservedRoots = () => {
+    // MutationObserver has no per-target unobserve on the minimum supported
+    // Chromium. Rebuild registrations only when roots actually detached; the
+    // same observer is restored synchronously, retaining normal pruning bounds.
+    const connected = [...S.observedRoots].filter((root) => root.host.isConnected);
+    if (connected.length === S.observedRoots.size) return;
+    S.observer.disconnect();
+    S.observedRoots.clear();
+    S.observer.observe(document.documentElement, { childList: true, subtree: true });
+    for (const root of connected) observeRoot(root);
+  };
+
   const collect = () => {
     // root worklist: every open shadow root is another root to search, so
     // media nested inside component-in-component players is reached too
@@ -122,6 +144,7 @@ export function installSpeedManager(init) {
     const roots = [document];
     while (roots.length) {
       const root = roots.pop();
+      observeRoot(root);
       for (const el of root.querySelectorAll('video, audio')) {
         if (!seen.has(el)) {
           seen.add(el);
@@ -201,6 +224,7 @@ export function installSpeedManager(init) {
     // replaced SPA elements leave detached nodes behind: drop them so dead
     // elements cannot be stamped and their writes cannot report
     S.list = S.list.filter((el) => el.isConnected);
+    pruneObservedRoots();
     for (const el of S.list) applyTo(el);
   };
 
@@ -291,23 +315,34 @@ export function installSpeedManager(init) {
   };
 
   // Subtree scan: walk only the roots the mutations actually touched (the
-  // initial install still walks the whole document). An inserted SUBTREE is
-  // scanned whole (the added node IS a root); media added inside an existing
-  // open shadow root is reached via getRootNode().
+  // initial install still walks the whole document). The worklist includes
+  // every nested open root, and explicitly checks the receiver because
+  // querySelectorAll does not include an inserted media element itself.
   const scan = (roots) => {
     // replaced SPA elements leave detached nodes behind: prune them so the
     // list cannot grow without bound while a policy stays active
     S.list = S.list.filter((el) => el.isConnected);
+    pruneObservedRoots();
     if (!roots) {
       for (const el of collect()) attach(el);
       return;
     }
-    for (const root of roots) {
-      for (const el of root.querySelectorAll('video, audio')) attach(el);
+    const pending = [...roots];
+    const seen = new Set();
+    while (pending.length) {
+      const root = pending.pop();
+      if (seen.has(root)) continue;
+      seen.add(root);
+      observeRoot(root);
+      if (root.nodeType === 1) {
+        if (root.isConnected && root.matches('video, audio')) attach(root);
+        if (root.shadowRoot && !seen.has(root.shadowRoot)) pending.push(root.shadowRoot);
+      }
+      for (const el of root.querySelectorAll('video, audio')) {
+        if (el.isConnected) attach(el);
+      }
       for (const el of root.querySelectorAll('*')) {
-        if (el.shadowRoot) {
-          for (const m of el.shadowRoot.querySelectorAll('video, audio')) attach(m);
-        }
+        if (el.shadowRoot && !seen.has(el.shadowRoot)) pending.push(el.shadowRoot);
       }
     }
   };
@@ -321,7 +356,12 @@ export function installSpeedManager(init) {
     for (const m of mutations) {
       for (const n of m.addedNodes) {
         if (n.nodeType !== 1) continue;
-        roots.add(n.getRootNode());
+        // A normal light-DOM node's getRootNode() is document: queueing that
+        // would resurrect the full-document walk. The inserted element is the
+        // subtree root. Only an actual open containing root is added as well.
+        roots.add(n);
+        const containing = n.getRootNode();
+        if (containing !== document) roots.add(containing);
         if (n.shadowRoot) roots.add(n.shadowRoot);
       }
     }
@@ -388,6 +428,7 @@ export function installSpeedManager(init) {
       delete el.__mcpPrevDefault;
     }
     S.observer?.disconnect();
+    S.observedRoots.clear();
     if (S.handler) chrome.runtime.onMessage.removeListener(S.handler);
     delete window.__mcpSpeed;
     S.list.length = 0; // hygiene: drop the strong references immediately

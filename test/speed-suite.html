@@ -77,6 +77,17 @@
           els.push(e);
           return els.length - 1;
         },
+        // a wrapper is the ordinary mutation case: only this inserted subtree
+        // should be searched for its nested media, never the whole document
+        addWrapper() {
+          const wrapper = document.createElement('div');
+          const a = document.createElement('audio');
+          a.src = SRC;
+          wrapper.append(a);
+          document.body.append(wrapper);
+          els.push(a);
+          return els.length - 1;
+        },
         // source reload on the same element — the load algorithm resets
         // playbackRate to defaultPlaybackRate here
         swapSrc(i = 0) {
@@ -97,6 +108,33 @@
         },
         reattach(i) {
           document.body.append(els[i]);
+        },
+        // a pre-existing empty root is installed before the manager. Adding to
+        // it later must be observed directly, without a document-wide rescan
+        seedEmptyShadow() {
+          const host = document.createElement('div');
+          host.id = 'empty-shadow-host';
+          host.attachShadow({ mode: 'open' });
+          document.body.append(host);
+        },
+        addDirectShadow() {
+          const host = document.getElementById('empty-shadow-host');
+          const a = document.createElement('audio');
+          a.src = SRC;
+          host.shadowRoot.append(a);
+          els.push(a);
+          return els.length - 1;
+        },
+        // replacement in one mutation turn: pruning the detached media and its
+        // observed root while discovering the new media root must balance exactly
+        replaceDetachedShadow() {
+          const host = document.getElementById('empty-shadow-host');
+          host.remove();
+          const a = document.createElement('audio');
+          a.src = SRC;
+          document.body.append(a);
+          els.push(a);
+          return els.length - 1;
         },
         // a web-component-style player: host → shadow root → nested host →
         // its shadow root → the actual media (the walk must descend)

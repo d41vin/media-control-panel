@@ -2955,6 +2955,186 @@ async function main() {
       bad('cross-frame / silent-tab section completed', e.message);
     }
 
+    // --- mutation-scoped manager discovery --------------------------------------
+    // Install one isolated fixture manager directly so the query instrumentation
+    // cannot be confused with popup probes or unrelated policy activity. The
+    // disconnect still travels through the production tabs.sendMessage path.
+    let discoveryTarget = null;
+    let discoveryTabId = null;
+    const discoveryScans = [];
+    try {
+      discoveryTarget = await cdp.send('Target.createTarget', {
+        url: `http://127.0.0.1:${SERVE_PORT}/test/speed-suite.html?t=DISCOVERY`,
+      });
+      const discoverySession = (await cdp.send('Target.attachToTarget', { targetId: discoveryTarget.targetId, flatten: true })).sessionId;
+      await waitSync(() => evalIn(cdp, discoverySession, `!!window.mcpFix`));
+      // This empty root predates installation. Initial discovery must register
+      // the SAME observer on it so the later direct insertion reaches the queue.
+      await evalIn(cdp, discoverySession, `mcpFix.seedEmptyShadow()`);
+      discoveryTabId = await evalIn(
+        cdp, swSession,
+        `chrome.tabs.query({url:'http://127.0.0.1:8080/test/speed-suite.html*'}).then(ts => ts.find(t => (t.url || '').includes('t=DISCOVERY'))?.id)`,
+        true,
+        'find mutation-discovery fixture tab',
+      );
+      const discoveryProbe = async (action = 'snapshot') => evalIn(
+        cdp,
+        swSession,
+        `(async () => {
+           const results = await chrome.scripting.executeScript({
+             target: { tabId: ${discoveryTabId}, frameIds: [0] },
+             func: (action) => {
+               const probe = window.__mcpDiscoveryProbe;
+               const manager = window.__mcpSpeed;
+               const snapshot = {
+                 active: !!manager,
+                 managed: manager?.list.length ?? 0,
+                 detached: manager ? manager.list.filter((el) => !el.isConnected).length : 0,
+                 observedRoots: manager?.observedRoots?.size ?? 0,
+                 scanning: !!manager?.scanTimer,
+                 scans: probe?.scans.map((entry) => ({ ...entry })) ?? [],
+               };
+               if (action === 'reset' && probe) probe.scans.length = 0;
+               return snapshot;
+             },
+             args: [${JSON.stringify(action)}],
+           });
+           return results[0]?.result ?? null;
+         })()`,
+        true,
+        `mutation-discovery ${action} probe`,
+      );
+      const installed = await evalIn(
+        cdp,
+        swSession,
+        `(async () => {
+           const { installSpeedManager } = await import('./lib/manager.js');
+           await chrome.scripting.executeScript({
+             target: { tabId: ${discoveryTabId}, frameIds: [0] },
+             func: () => {
+               const scans = [];
+               const identities = new WeakMap();
+               let serial = 0;
+               const identity = (root) => {
+                 if (root === document) return 'document';
+                 if (!identities.has(root)) identities.set(root, ++serial);
+                 const kind = root.nodeType === 1
+                   ? root.localName
+                   : root.host ? 'shadow:' + root.host.localName : 'node-' + root.nodeType;
+                 return kind + '#' + identities.get(root);
+               };
+               for (const proto of [Document.prototype, Element.prototype, DocumentFragment.prototype]) {
+                 const original = proto.querySelectorAll;
+                 proto.querySelectorAll = function(selector) {
+                   scans.push({ root: identity(this), selector });
+                   return original.call(this, selector);
+                 };
+               }
+               window.__mcpDiscoveryProbe = { scans };
+             },
+           });
+           const results = await chrome.scripting.executeScript({
+             target: { tabId: ${discoveryTabId}, frameIds: [0] },
+             func: installSpeedManager,
+             args: [{ rate: 2, adoptForeign: true, rev: 1 }],
+           });
+           return results[0]?.result ?? null;
+         })()`,
+        true,
+        'install instrumented mutation-discovery manager',
+      );
+      const initial = await discoveryProbe();
+      const initialDocumentMedia = initial.scans.filter((s) => s.root === 'document' && s.selector === 'video, audio').length;
+      const initialDocumentAll = initial.scans.filter((s) => s.root === 'document' && s.selector === '*').length;
+      installed?.managed === 2 && initial.active && initial.managed === 2 &&
+      initialDocumentMedia === 1 && initialDocumentAll === 1 && initial.observedRoots === 1
+        ? ok('mutation discovery: one initial full scan registers the pre-existing empty open root')
+        : bad('mutation discovery: one initial full scan registers the pre-existing empty open root', JSON.stringify({ installed, initial }));
+      await discoveryProbe('reset');
+      const settled = (managed, roots) => waitSync(async () => {
+        const probe = await discoveryProbe();
+        return probe.active && probe.managed === managed && probe.detached === 0 &&
+          probe.observedRoots === roots && !probe.scanning ? probe : null;
+      });
+      const noDocument = (probe) => probe.scans.every((s) => s.root !== 'document');
+
+      const wrapperIndex = await evalIn(cdp, discoverySession, `mcpFix.addWrapper()`);
+      const wrapper = await settled(3, 1);
+      discoveryScans.push(...wrapper.scans);
+      const wrapperRate = await evalIn(cdp, discoverySession, `mcpFix.rates()[${wrapperIndex}]`);
+      wrapper.scans.some((s) => s.root.startsWith('div#')) && noDocument(wrapper) && Math.abs(wrapperRate - 2) < 0.01
+        ? ok('mutation discovery: inserted wrapper scans its subtree and manages its media once')
+        : bad('mutation discovery: inserted wrapper scans its subtree and manages its media once', JSON.stringify({ wrapper, wrapperRate }));
+      await discoveryProbe('reset');
+
+      const mediaRootIndex = await evalIn(cdp, discoverySession, `mcpFix.newMedia()`);
+      const mediaRoot = await settled(4, 1);
+      discoveryScans.push(...mediaRoot.scans);
+      const mediaRootRate = await evalIn(cdp, discoverySession, `mcpFix.rates()[${mediaRootIndex}]`);
+      mediaRoot.scans.some((s) => s.root.startsWith('audio#')) && noDocument(mediaRoot) && Math.abs(mediaRootRate - 2) < 0.01
+        ? ok('mutation discovery: an inserted media root is explicitly attached exactly once')
+        : bad('mutation discovery: an inserted media root is explicitly attached exactly once', JSON.stringify({ mediaRoot, mediaRootRate }));
+      await discoveryProbe('reset');
+
+      const nestedIndex = await evalIn(cdp, discoverySession, `mcpFix.addNested()`);
+      const nested = await settled(5, 3);
+      discoveryScans.push(...nested.scans);
+      const nestedRate = await evalIn(cdp, discoverySession, `mcpFix.rates()[${nestedIndex}]`);
+      nested.scans.filter((s) => s.root.startsWith('shadow:')).length >= 2 && noDocument(nested) && Math.abs(nestedRate - 2) < 0.01
+        ? ok('mutation discovery: inserted nested open roots are walked and registered once')
+        : bad('mutation discovery: inserted nested open roots are walked and registered once', JSON.stringify({ nested, nestedRate }));
+      await discoveryProbe('reset');
+
+      const directIndex = await evalIn(cdp, discoverySession, `mcpFix.addDirectShadow()`);
+      const direct = await settled(6, 3);
+      discoveryScans.push(...direct.scans);
+      const directRate = await evalIn(cdp, discoverySession, `mcpFix.rates()[${directIndex}]`);
+      direct.scans.some((s) => s.root.startsWith('shadow:')) &&
+      direct.scans.some((s) => s.root.startsWith('audio#')) && noDocument(direct) && Math.abs(directRate - 2) < 0.01
+        ? ok('mutation discovery: direct insertion into a pre-existing empty root is managed exactly once')
+        : bad('mutation discovery: direct insertion into a pre-existing empty root is managed exactly once', JSON.stringify({ direct, directRate }));
+      await discoveryProbe('reset');
+
+      const replacementIndex = await evalIn(cdp, discoverySession, `mcpFix.replaceDetachedShadow()`);
+      const replacement = await settled(6, 2);
+      discoveryScans.push(...replacement.scans);
+      const replacementState = await evalIn(
+        cdp,
+        discoverySession,
+        `({ oldConnected: mcpFix.els[${directIndex}].isConnected, rate: mcpFix.rates()[${replacementIndex}] })`,
+      );
+      !replacementState.oldConnected && noDocument(replacement) && Math.abs(replacementState.rate - 2) < 0.01
+        ? ok('mutation discovery: detached replacement prunes media and root registration without duplication')
+        : bad('mutation discovery: detached replacement prunes media and root registration without duplication', JSON.stringify({ replacement, replacementState }));
+      await discoveryProbe('reset');
+
+      discoveryScans.length > 0 && discoveryScans.every((s) => s.root !== 'document')
+        ? ok('mutation discovery: no ordinary insertion scans the containing document')
+        : bad('mutation discovery: no ordinary insertion scans the containing document', JSON.stringify(discoveryScans));
+
+      await evalIn(
+        cdp,
+        swSession,
+        `chrome.tabs.sendMessage(${discoveryTabId}, { type: 'mcp-speed-disconnect' })`,
+        true,
+        'disconnect mutation-discovery manager',
+      );
+      const disconnected = await discoveryProbe();
+      const restored = await evalIn(
+        cdp,
+        discoverySession,
+        `mcpFix.els.filter((el) => el.isConnected).every((el) => el.playbackRate === 1 && el.defaultPlaybackRate === 1)`,
+      );
+      !disconnected.active && disconnected.managed === 0 && disconnected.observedRoots === 0 && restored
+        ? ok('mutation discovery: policy lift disconnects every newly discovered media manager')
+        : bad('mutation discovery: policy lift disconnects every newly discovered media manager', JSON.stringify({ disconnected, restored }));
+    } catch (e) {
+      note(`mutation-discovery scan evidence: ${JSON.stringify(discoveryScans)}`);
+      bad('mutation-scoped manager discovery section completed', e.message);
+    } finally {
+      if (discoveryTarget) await cdp.send('Target.closeTarget', { targetId: discoveryTarget.targetId }).catch(() => {});
+    }
+
     // --- current-primary movement in real Chrome -------------------------------
     // A finite, generated local video avoids all network media. The row must
     // re-resolve both frame and element identity, then send every control to B.

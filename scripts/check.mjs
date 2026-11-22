@@ -201,8 +201,17 @@ if (standardCopies.length && new Set(standardCopies).size !== 1) {
 const mgrCollect = managerSrc.match(/const collect = \(\) => \{[\s\S]*?\n  \};/);
 if (!mgrCollect) {
   fail('lib/manager.js: collect() not found for the drift guard');
-} else if (standardCopies.length && innerOf(mgrCollect[0]) !== standardCopies[0]) {
-  fail('lib/manager.js: collect() has diverged from lib/page.js collection copies');
+} else {
+  // The manager additionally registers each discovered open root with its one
+  // existing MutationObserver. Strip only that side effect: collection identity
+  // and nested-root traversal must still match every page.js copy exactly.
+  const managerCollect = innerOf(mgrCollect[0]);
+  const observation = 'observeRoot(root); ';
+  if (!managerCollect.includes(observation)) {
+    fail('lib/manager.js: collect() must register each discovered root');
+  } else if (standardCopies.length && managerCollect.replace(observation, '') !== standardCopies[0]) {
+    fail('lib/manager.js: collect() has diverged from lib/page.js collection copies');
+  }
 }
 const siteButtonCopies = [...pageSrc.matchAll(/const siteButtonState = \(sel\) => \{[\s\S]*?\n  \};/g)].map((m) => innerOf(m[0]));
 if (siteButtonCopies.length !== 2) {
