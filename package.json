@@ -4,6 +4,9 @@
   "private": true,
   "description": "A Swiss-minimal command center for every tab playing media — global speed, tab boost, pure HTML/CSS/JS, no build step.",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "icons": "node scripts/make-icons.mjs",
     "serve": "node serve.mjs",

@@ -191,6 +191,8 @@ For the UI without Chrome at all: <http://localhost:8080/test/popup-mock.html> r
 popup against a mock browser; <http://localhost:8080/test/background-mock.html> asserts the
 command matrix plus the speed-policy and boost state machines.
 
+The browser-based commands below require **Node.js 22+** (they use Node's global `WebSocket`).
+
 - `npm test` — static checks (module syntax, manifest sanity, icons, references, and a guard
   that injected functions stay serialization-safe).
 - `npm run harness` — runs three mock pages in headless Chrome (Edge via `MCP_BROWSER=edge`): the

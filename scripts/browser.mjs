@@ -19,6 +19,15 @@ import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 
+export function assertBrowserNode(version = process.versions.node) {
+  if (Number(version.split('.')[0]) < 22) {
+    throw new Error(`browser test rigs require Node.js 22+ (global WebSocket); current Node.js ${version}`);
+  }
+}
+
+// Run before any rig can spawn its fixture server or browser.
+assertBrowserNode();
+
 const SYSTEM_CANDIDATES = {
   chrome: [
     'C:/Program Files/Google/Chrome/Application/chrome.exe',
