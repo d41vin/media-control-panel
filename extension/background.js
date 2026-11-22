@@ -291,11 +291,13 @@ async function sendToTab(tabId, msg) {
   }
 }
 
-async function clearOverride(tabId, resync = true) {
+async function clearOverride(tabId, resync = true, invalidate = true) {
   if (overrides[tabId]) {
     delete overrides[tabId];
-    // the override is gone — reports written under it must not resurrect it
-    bumpTabRev(tabId);
+    // the override is gone — reports written under it must not resurrect it.
+    // Committed navigation owns one document-scoped invalidation for both the
+    // global-only and override-clearing paths, so it suppresses this bump.
+    if (invalidate) bumpTabRev(tabId);
     await writeOverrides(overrides);
   }
   if (!enforcementNeeded()) {
@@ -1100,16 +1102,22 @@ function noteFrameCommit(tabId, frameId, url, documentId) {
 
 async function onCommittedNavigation(tabId, url, documentId) {
   const previous = committedDocs[tabId];
+  const newDocument = !previous || (
+    previous.documentId && documentId
+      ? previous.documentId !== documentId
+      : previous.url !== url || previous.documentId !== documentId
+  );
   committedDocs[tabId] = { url, documentId };
   // the old top-level page is gone — its frame documents went with it (the
   // new page's frames repopulate this as they commit)
   if (frameDocs[tabId]) delete frameDocs[tabId];
   void persistCommitted();
-  // a committed navigation replaces the document — the old page's override
-  // dies with it (a hard reload of the SAME URL counts: new documentId).
-  // It is a policy mutation, so the tab rev advances with it.
-  if (previous && overrides[tabId] && !overrideIsCurrent(tabId)) {
-    await clearOverride(tabId, false);
+  // Every replacement document gets exactly one invalidation, even when there
+  // is no override to clear. Global-only old-frame reports must go stale too;
+  // clearOverride therefore never adds a second bump for this same commit.
+  if (newDocument) bumpTabRev(tabId);
+  if (newDocument && overrides[tabId] && !overrideIsCurrent(tabId)) {
+    await clearOverride(tabId, false, false);
   }
   if (enforcementNeeded()) void syncSpeedTab(tabId, url);
 }
