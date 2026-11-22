@@ -4,7 +4,8 @@
 // chrome.* context), then drives the whole feature matrix over CDP:
 // detection, playback, seek/volume, the global + per-page speed policy
 // (including native ratechange adoption), mute/global actions, badge, pin,
-// boost plumbing, keyboard navigation, commands and settings.
+// boost plumbing, keyboard navigation, commands, settings and a genuine MV3
+// service-worker stop/wake cycle with persisted-policy recovery.
 //
 //   node scripts/e2e.mjs
 //
@@ -138,6 +139,27 @@ async function waitFor(fn, ms = 8000, step = 250) {
   }
 }
 
+// ServiceWorker versions describe the installed script, not a worker instance.
+// The target/session identities below are the restart generation evidence.
+function extensionWorkerVersion(versions, extId) {
+  const scriptURL = `chrome-extension://${extId}/background.js`;
+  const matches = [...versions.values()].reverse().filter((v) => v.scriptURL === scriptURL);
+  return matches.find((v) => v.runningStatus === 'running') ?? matches[0] ?? null;
+}
+
+function workerIdentity(extId, target, sessionId, generation, version) {
+  return {
+    extensionId: extId,
+    workerUrl: `chrome-extension://${extId}/background.js`,
+    targetId: target.targetId,
+    sessionId,
+    sessionGeneration: generation,
+    versionId: version?.versionId ?? null,
+    registrationId: version?.registrationId ?? null,
+    runningStatus: version?.runningStatus ?? null,
+  };
+}
+
 // --- browsers -------------------------------------------------------------------
 
 
@@ -202,12 +224,18 @@ async function main() {
       ws.addEventListener('open', res);
       ws.addEventListener('error', rej);
     });
+    // Keep protocol-owned worker versions for the real restart scenario. The
+    // exact extension script URL below prevents a different worker from being
+    // stopped or reacquired by a generic /background.js suffix match.
+    const workerVersions = new Map();
     // surface service-worker exceptions (and any MCPDBG-tagged logs) inline —
     // an exception inside the worker otherwise fails assertions far away
     ws.addEventListener('message', (ev) => {
       try {
         const msg = JSON.parse(ev.data);
-        if (msg.method === 'Runtime.consoleAPICalled') {
+        if (msg.method === 'ServiceWorker.workerVersionUpdated') {
+          for (const version of msg.params.versions ?? []) workerVersions.set(version.versionId, version);
+        } else if (msg.method === 'Runtime.consoleAPICalled') {
           const text = msg.params.args.map((a) => a.value ?? a.description ?? '').join(' ');
           if (text.includes('MCPDBG')) console.log('  SW:', text.slice(0, 300));
         } else if (msg.method === 'Runtime.exceptionThrown') {
@@ -216,6 +244,7 @@ async function main() {
       } catch {}
     });
     cdp = new Cdp(ws);
+    await cdp.send('ServiceWorker.enable');
     // Chrome: load the unpacked extension now (Edge: already loaded by flags)
     const loadedId = await ensureExtension((method, params) => cdp.send(method, params), EXT);
 
@@ -242,6 +271,7 @@ async function main() {
     ok('manifest parses and service worker starts');
     const swSession = (await cdp.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true })).sessionId;
     await cdp.send('Runtime.enable', {}, swSession); // temporary diagnostics
+    note(`worker ${JSON.stringify(workerIdentity(extId, sw, swSession, 0, extensionWorkerVersion(workerVersions, extId)))}`);
 
     // media page
     const media = await cdp.send('Target.createTarget', {
@@ -3347,6 +3377,302 @@ async function main() {
       await cdp.send('Target.closeTarget', { targetId: primaryTarget.targetId });
     } catch (e) {
       bad('current-primary real Chrome section completed', e.message);
+    }
+
+    // --- genuine MV3 worker stop/wake and startup persistence ---------------------
+    // test/background-restart.html deliberately remains a fresh-module
+    // SIMULATION. This complement stops the browser's actual extension worker:
+    // no product-internal lifecycle function is called and no fixed sleep is
+    // accepted as death/wake evidence. Active capture continuity stays in the
+    // existing headed/capture suites; only orphaned, non-live state is seeded.
+    let restartPage = null;
+    let restartPopup = null;
+    try {
+      // Use a freshly resolved lifecycle session rather than assuming the
+      // suite's original worker generation is still current after many tests.
+      const restartWorkerUrl = `chrome-extension://${extId}/background.js`;
+      const restartWorkerTarget = await waitFor(async () => {
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        return targetInfos.find((t) => t.type === 'service_worker' && t.url === restartWorkerUrl);
+      }, 15000);
+      const restartWorkerSession = (await cdp.send('Target.attachToTarget', { targetId: restartWorkerTarget.targetId, flatten: true })).sessionId;
+      await cdp.send('Runtime.enable', {}, restartWorkerSession);
+      const restartWorkerVersion = await waitFor(() => extensionWorkerVersion(workerVersions, extId), 15000);
+      if (!restartWorkerVersion?.versionId) {
+        throw new Error(`ServiceWorker.stopWorker has no versionId for exact extension ${extId}; refusing a generic worker stop`);
+      }
+      const oldWorkerIdentity = workerIdentity(extId, restartWorkerTarget, restartWorkerSession, 1, restartWorkerVersion);
+      note(`restart old worker: ${JSON.stringify(oldWorkerIdentity)}`);
+
+      const restartUrl = `http://127.0.0.1:${SERVE_PORT}/test/speed-suite.html?t=WORKER_RESTART`;
+      await evalIn(
+        cdp,
+        restartWorkerSession,
+        `chrome.storage.local.set({ settings: { autoPauseOnOpen: false, badge: true, recentTabs: true } })`,
+        true,
+        'configure isolated worker-restart settings',
+      );
+      restartPage = await cdp.send('Target.createTarget', { url: restartUrl });
+      const restartPageSession = (await cdp.send('Target.attachToTarget', { targetId: restartPage.targetId, flatten: true })).sessionId;
+      await waitFor(() => evalIn(cdp, restartPageSession, `!!window.mcpFix`), 15000);
+      await evalIn(cdp, restartPageSession, `mcpFix.play(0)`, true);
+      const restartTabId = await evalIn(
+        cdp,
+        restartWorkerSession,
+        `chrome.tabs.query({ url: ${JSON.stringify(restartUrl)} }).then(ts => ts[0]?.id)`,
+        true,
+        'find worker-restart media tab',
+      );
+      if (typeof restartTabId !== 'number') throw new Error(`worker-restart fixture has no tab id: ${restartTabId}`);
+
+      // Recent membership uses the public extension storage API (the same
+      // deterministic fallback as the audible-environment gate above), while
+      // global speed, override and pin are all real popup behavior.
+      await evalIn(
+        cdp,
+        restartWorkerSession,
+        `chrome.storage.session.get('recent').then(s => chrome.storage.session.set({ recent: [...new Set([${restartTabId}, ...(s.recent ?? [])])] }))`,
+        true,
+        'establish worker-restart recent membership',
+      );
+      restartPopup = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
+      const restartPopupSession = (await cdp.send('Target.attachToTarget', { targetId: restartPopup.targetId, flatten: true })).sessionId;
+      const restartRow = (inner = 'true') =>
+        `(function(){ const r=[...document.querySelectorAll('.row')].find(x => x.querySelector('.t-title').textContent === 'Speed Suite WORKER_RESTART'); return r ? (${inner}) : null; })()`;
+      await waitFor(() =>
+        evalIn(cdp, restartPopupSession, restartRow(`!r.querySelector('.rate-inc').disabled && r.querySelector('.pos-readout').textContent.includes('/')`)),
+        15000,
+      );
+      await evalIn(cdp, restartPopupSession, `document.getElementById('gspeed-reset').click()`);
+      await waitFor(() => evalIn(cdp, restartPopupSession, `document.getElementById('gspeed-value').textContent === '1.00×'`));
+      await evalIn(cdp, restartPopupSession, `document.getElementById('gspeed-inc').click()`);
+      await evalIn(cdp, restartPopupSession, `document.getElementById('gspeed-inc').click()`);
+      await waitFor(() => evalIn(cdp, restartPopupSession, `document.getElementById('gspeed-value').textContent === '1.50×'`));
+      await waitFor(() => evalIn(cdp, restartPageSession, `Math.abs(mcpFix.rates()[0] - 1.5) < 0.01`), 15000);
+      await evalIn(cdp, restartPopupSession, restartRow(`r.querySelector('.rate-inc').click()`));
+      await evalIn(cdp, restartPopupSession, restartRow(`r.querySelector('.rate-inc').click()`));
+      await waitFor(() =>
+        evalIn(cdp, restartPopupSession, restartRow(`!r.querySelector('.rate-reset').hidden && r.querySelector('.rate-readout').textContent === '2.00×'`)),
+        15000,
+      );
+      await waitFor(() => evalIn(cdp, restartPageSession, `Math.abs(mcpFix.rates()[0] - 2) < 0.01`), 15000);
+      await evalIn(cdp, restartPopupSession, restartRow(`r.querySelector('.menu-btn').click()`));
+      await evalIn(cdp, restartPopupSession, restartRow(`r.querySelector('.pin').click()`));
+      await waitFor(async () => {
+        const target = await evalIn(cdp, restartWorkerSession, `chrome.storage.session.get('target').then(s => s.target)`, true);
+        return target === restartTabId;
+      });
+
+      const readRestartState = (session) => evalIn(
+        cdp,
+        session,
+        `Promise.all([
+           chrome.storage.local.get('speed'),
+           chrome.storage.session.get(['speedOverrides','speedRevs','speedManaged','speedCommitted','target','recent'])
+         ]).then(([local, session]) => ({ speed: local.speed, ...session }))`,
+        true,
+        'read worker-restart persisted state',
+      );
+      const validBeforeState = (state) => {
+        const override = state.speedOverrides?.[restartTabId];
+        const committed = state.speedCommitted?.[restartTabId];
+        const rev = state.speedRevs?.[restartTabId];
+        return Math.abs(state.speed - 1.5) < 1e-9 &&
+          Math.abs(override?.rate - 2) < 1e-9 && override?.url === restartUrl &&
+          typeof override?.documentId === 'string' && override.documentId.length > 0 &&
+          committed?.url === restartUrl && committed?.documentId === override.documentId &&
+          Number.isFinite(rev) && rev > 0 && state.speedManaged?.includes(restartTabId) &&
+          state.target === restartTabId && state.recent?.includes(restartTabId);
+      };
+      // Persisted managed membership and document metadata trail the visible
+      // commands asynchronously; readiness is their actual storage state.
+      const beforeRestart = await waitFor(async () => {
+        const state = await readRestartState(restartWorkerSession);
+        return validBeforeState(state) ? state : null;
+      }, 15000).catch(async () => {
+        throw new Error(`real restart setup did not establish valid policy/target/recent state: ${JSON.stringify(await readRestartState(restartWorkerSession))}`);
+      });
+      const beforeOverride = beforeRestart.speedOverrides[restartTabId];
+      const beforeCommitted = beforeRestart.speedCommitted[restartTabId];
+      const beforeRev = beforeRestart.speedRevs[restartTabId];
+      ok('real worker restart: popup commands establish global 1.50×, a document-valid 2.00× override/revision, managed membership, pin and recent state');
+
+      // No playing-card ping may wake the worker before our explicit event.
+      // Paused media remains speed-commandable because it is pinned + recent.
+      await evalIn(cdp, restartPageSession, `mcpFix.pause(0); mcpFix.pause(1)`);
+      await waitFor(() =>
+        evalIn(cdp, restartPopupSession, restartRow(`r.classList.contains('paused') && !r.querySelector('.rate-inc').disabled && r.querySelector('.rate-readout').textContent === '2.00×'`)),
+        15000,
+      );
+
+      // The pending request is orphaned by a fresh worker by definition. The
+      // separate active-looking record has no offscreen document, so it is not
+      // a restorable pipeline and must not survive as a capture claim.
+      const vanishedBoostTabId = restartTabId + 1000000;
+      const boostSeed = {
+        [restartTabId]: { gain: 150, state: 'pending' },
+        [vanishedBoostTabId]: { gain: 250, state: 'active' },
+      };
+      const boostBefore = await evalIn(
+        cdp,
+        restartWorkerSession,
+        `(async () => {
+           const contexts = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
+           await chrome.storage.session.set({ boosts: ${JSON.stringify(boostSeed)} });
+           const stored = await chrome.storage.session.get('boosts');
+           return { boosts: stored.boosts ?? {}, offscreenDocuments: contexts.length };
+         })()`,
+        true,
+        'seed orphaned non-live worker-restart boost state',
+      );
+      if (boostBefore.offscreenDocuments !== 0 ||
+          boostBefore.boosts?.[restartTabId]?.state !== 'pending' ||
+          boostBefore.boosts?.[vanishedBoostTabId]?.state !== 'active') {
+        throw new Error(`invalid orphaned-boost baseline: ${JSON.stringify(boostBefore)}`);
+      }
+
+      // Browser-supported, worker-specific CDP stop. No browser/profile
+      // mutation and no ServiceWorker.stopAllWorkers collateral damage.
+      note(`CDP ServiceWorker.stopWorker: ${JSON.stringify({ versionId: restartWorkerVersion.versionId, extensionId: extId, sessionGeneration: 1 })}`);
+      await cdp.send('ServiceWorker.stopWorker', { versionId: restartWorkerVersion.versionId });
+      await waitFor(async () => {
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        return targetInfos.every((t) => t.targetId !== restartWorkerTarget.targetId);
+      }, 15000);
+
+      // This one negative probe is solely proof of invalidation. Recovery and
+      // every later state read use only the newly acquired exact-ID session.
+      let staleSessionOutcome;
+      try {
+        await cdp.send('Runtime.evaluate', { expression: 'chrome.runtime.id', returnByValue: true }, restartWorkerSession);
+        staleSessionOutcome = 'stale session unexpectedly accepted Runtime.evaluate';
+      } catch (error) {
+        staleSessionOutcome = error.message;
+      }
+      if (staleSessionOutcome === 'stale session unexpectedly accepted Runtime.evaluate') {
+        throw new Error(staleSessionOutcome);
+      }
+      const { targetInfos: preWakeTargets } = await cdp.send('Target.getTargets');
+      if (preWakeTargets.some((t) => t.type === 'service_worker' && t.url === restartWorkerUrl)) {
+        throw new Error('worker target reappeared before the explicit extension wake event');
+      }
+      note(`restart stopped worker: ${JSON.stringify({ ...oldWorkerIdentity, staleSessionOutcome, preWakeMatchingTargets: 0 })}`);
+      ok('real worker restart: ServiceWorker.stopWorker removed the actual old target and its CDP session is unusable');
+
+      // A genuine extension runtime message is the wake event; it is sent by
+      // the extension page, never by product-internal startup/reconcile calls.
+      const wakeSender = await evalIn(
+        cdp,
+        restartPopupSession,
+        `chrome.runtime.sendMessage({ type: 'mcp-speed-sync' }).then(() => ({ runtimeId: chrome.runtime.id }))`,
+        true,
+        'wake actual worker through an extension runtime event',
+      );
+      if (wakeSender?.runtimeId !== extId) throw new Error(`wake sender has wrong extension identity: ${JSON.stringify(wakeSender)}`);
+      const wokenTarget = await waitFor(async () => {
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        return targetInfos.find((t) =>
+          t.type === 'service_worker' && t.url === restartWorkerUrl && t.targetId !== restartWorkerTarget.targetId,
+        );
+      }, 15000);
+      const wokenSession = (await cdp.send('Target.attachToTarget', { targetId: wokenTarget.targetId, flatten: true })).sessionId;
+      if (wokenSession === restartWorkerSession) throw new Error('worker wake reused the invalidated CDP session');
+      await cdp.send('Runtime.enable', {}, wokenSession);
+      const wokenRuntimeId = await evalIn(cdp, wokenSession, `chrome.runtime.id`, false, 'verify woken extension identity');
+      if (wokenRuntimeId !== extId) throw new Error(`reacquired worker belongs to ${wokenRuntimeId}, expected ${extId}`);
+      const wokenVersion = await waitFor(() => extensionWorkerVersion(workerVersions, extId), 15000);
+      note(`restart woken worker: ${JSON.stringify(workerIdentity(extId, wokenTarget, wokenSession, 2, wokenVersion))}`);
+      ok(`real worker restart: runtime event woke a new exact-ID target/session (generation 1 → 2)`);
+
+      // storage.local survives worker sleep/wake; storage.session also lives
+      // for this browser session (unlike a full browser/profile restart).
+      const afterRestart = await readRestartState(wokenSession);
+      const afterOverride = afterRestart.speedOverrides?.[restartTabId];
+      const afterCommitted = afterRestart.speedCommitted?.[restartTabId];
+      const persisted = Math.abs(afterRestart.speed - 1.5) < 1e-9 &&
+        Math.abs(afterOverride?.rate - 2) < 1e-9 && afterOverride?.url === beforeOverride.url &&
+        afterOverride?.documentId === beforeOverride.documentId &&
+        afterCommitted?.documentId === beforeCommitted.documentId && afterCommitted?.url === beforeCommitted.url &&
+        afterRestart.speedRevs?.[restartTabId] === beforeRev &&
+        afterRestart.speedManaged?.includes(restartTabId) && afterRestart.target === restartTabId &&
+        afterRestart.recent?.includes(restartTabId);
+      if (!persisted) {
+        throw new Error(`worker wake did not recover documented state: ${JSON.stringify({ before: beforeRestart, after: afterRestart })}`);
+      }
+      ok('real worker restart: global speed, override/document identity, revision, managed membership, pin and recent state persist');
+
+      await waitFor(async () => {
+        const terminal = await evalIn(
+          cdp,
+          wokenSession,
+          `Promise.all([
+             chrome.storage.session.get('boosts'),
+             chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] })
+           ]).then(([stored, contexts]) => ({ boosts: stored.boosts ?? {}, offscreenDocuments: contexts.length }))`,
+          true,
+          'read orphaned boost convergence after worker wake',
+        );
+        return Object.keys(terminal.boosts).length === 0 && terminal.offscreenDocuments === 0 ? terminal : null;
+      }, 15000);
+      ok('real worker restart: orphaned/non-live boost records converge empty without an offscreen document (no capture recovery claimed)');
+
+      // Real post-wake UI commands, not internal handlers: step the recovered
+      // 2.00× override, move the global to 1.75×, then reset to that CURRENT
+      // global. Revision progress and final element rate exclude stale rollback.
+      await evalIn(cdp, restartPopupSession, restartRow(`r.querySelector('.rate-inc').click()`));
+      const commanded = await waitFor(async () => {
+        const [rate, state] = await Promise.all([
+          evalIn(cdp, restartPageSession, `mcpFix.rates()[0]`),
+          evalIn(
+            cdp,
+            wokenSession,
+            `chrome.storage.session.get(['speedOverrides','speedRevs','speedManaged','speedCommitted']).then(s => ({
+               override: s.speedOverrides?.[${restartTabId}] ?? null,
+               rev: s.speedRevs?.[${restartTabId}] ?? null,
+               managed: s.speedManaged ?? [],
+               committed: s.speedCommitted?.[${restartTabId}] ?? null,
+             }))`,
+            true,
+            'read post-restart page command state',
+          ),
+        ]);
+        return Math.abs(rate - 2.25) < 0.01 && Math.abs(state.override?.rate - 2.25) < 1e-9 &&
+          state.override?.documentId === beforeOverride.documentId && state.committed?.documentId === beforeCommitted.documentId &&
+          Number.isFinite(state.rev) && state.rev > beforeRev && state.managed.includes(restartTabId)
+          ? { rate, ...state }
+          : null;
+      }, 15000);
+      await evalIn(cdp, restartPopupSession, `document.getElementById('gspeed-inc').click()`);
+      await waitFor(async () => {
+        const [stored, shown] = await Promise.all([
+          evalIn(cdp, wokenSession, `chrome.storage.local.get('speed').then(s => s.speed)`, true),
+          evalIn(cdp, restartPopupSession, `document.getElementById('gspeed-value').textContent`),
+        ]);
+        return Math.abs(stored - 1.75) < 1e-9 && shown === '1.75×';
+      }, 15000);
+      const overrideHeldAcrossGlobal = await evalIn(cdp, restartPageSession, `Math.abs(mcpFix.rates()[0] - 2.25) < 0.01`);
+      if (!overrideHeldAcrossGlobal) throw new Error('global 1.75× command rolled the recovered page override back before reset');
+      await evalIn(cdp, restartPopupSession, restartRow(`r.querySelector('.rate-reset').click()`));
+      const afterCurrentReset = await waitFor(async () => {
+        const [rate, state] = await Promise.all([
+          evalIn(cdp, restartPageSession, `mcpFix.rates()[0]`),
+          readRestartState(wokenSession),
+        ]);
+        return Math.abs(rate - 1.75) < 0.01 && Math.abs(state.speed - 1.75) < 1e-9 &&
+          !state.speedOverrides?.[restartTabId] && Number.isFinite(state.speedRevs?.[restartTabId]) &&
+          state.speedRevs[restartTabId] > commanded.rev && state.speedManaged?.includes(restartTabId)
+          ? { rate, rev: state.speedRevs[restartTabId], speed: state.speed }
+          : null;
+      }, 15000);
+      note(`restart command revisions: ${JSON.stringify({ before: beforeRev, commanded: commanded.rev, reset: afterCurrentReset.rev })}`);
+      ok('real worker restart: post-wake page command advances revision and reset applies current global 1.75× without stale rollback');
+    } catch (e) {
+      note(`real-worker restart failure stack: ${e.stack ?? e.message}`);
+      bad('real service-worker restart lifecycle completed', e.message);
+    } finally {
+      for (const target of [restartPopup, restartPage]) {
+        if (target) await cdp.send('Target.closeTarget', { targetId: target.targetId }).catch((e) => note(`restart fixture close: ${e.message}`));
+      }
     }
 
     // summary: environmental skips are never passes and never make the exit
