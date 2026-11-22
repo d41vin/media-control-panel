@@ -418,6 +418,7 @@
       `override=${JSON.stringify(ovA)}`,
     );
 
+    const revBeforeSameDocument = await curRev(1);
     const appliesBeforeSpa = mock.sentTabMessages.filter((m) => m.msg.type === 'mcp-speed-apply').length;
     mock.fireHistoryState(1, 'https://www.youtube.com/watch?v=b');
     await until(
@@ -442,6 +443,11 @@
       'hash-only fragment change keeps the override (same document)',
       (await chrome.storage.session.get('speedOverrides')).speedOverrides?.[1]?.rate === 1.4,
       'override was cleared by a hash change',
+    );
+    assert(
+      'same-document history and fragment transitions do not advance the policy rev',
+      (await curRev(1)) === revBeforeSameDocument,
+      `rev before=${revBeforeSameDocument}, after=${await curRev(1)}`,
     );
 
     mock.fireCommitted(1, 'https://www.youtube.com/watch?v=c');
@@ -540,6 +546,12 @@
     const revBeforeTopNav = await curRev(1);
     mock.fireCommitted(1, 'https://www.youtube.com/watch?v=next', 'doc-T2');
     await until(async () => !((await chrome.storage.session.get('speedOverrides')).speedOverrides?.[1]));
+    await until(async () => (await curRev(1)) >= revBeforeTopNav + 1);
+    assert(
+      'top-level navigation invalidates an overridden document exactly once',
+      (await curRev(1)) === revBeforeTopNav + 1,
+      `rev before=${revBeforeTopNav}, after=${await curRev(1)}`,
+    );
     mock.fireMessageFromTab(
       { type: 'mcp-speed-report', rate: 1.8, rev: revBeforeTopNav },
       1,
@@ -552,6 +564,62 @@
       !((await chrome.storage.session.get('speedOverrides')).speedOverrides?.[1]),
       'a frame report from the previous page restored its override',
     );
+
+    // Global-only navigation has no clearOverride() call to hide a missing
+    // invalidation. The old frame's rev must go stale even though the override
+    // map is empty, and exactly one new rev must belong to the replacement doc.
+    mock.fireFrameCommitted(1, 7, 'https://embed.example/global-old', 'doc-GF1');
+    const revBeforeGlobalOnlyNav = await curRev(1);
+    mock.fireCommitted(1, 'https://www.youtube.com/watch?v=global-next', 'doc-G2');
+    await until(async () => (await curRev(1)) >= revBeforeGlobalOnlyNav + 1);
+    assert(
+      'global-only top-level navigation advances the document rev exactly once',
+      (await curRev(1)) === revBeforeGlobalOnlyNav + 1,
+      `rev before=${revBeforeGlobalOnlyNav}, after=${await curRev(1)}`,
+    );
+    mock.fireMessageFromTab(
+      { type: 'mcp-speed-report', rate: 1.9, rev: revBeforeGlobalOnlyNav },
+      1,
+      'doc-GF1',
+      7,
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    assert(
+      'global-only stale pre-navigation frame report cannot create an override',
+      !((await chrome.storage.session.get('speedOverrides')).speedOverrides?.[1]),
+      'a report from the replaced global-only document created an override',
+    );
+
+    const revAfterGlobalOnlyNav = await curRev(1);
+    await chrome.storage.local.set({ speed: 2.25 });
+    await until(() =>
+      mock.scriptingCalls.some(
+        (c) => c.func === 'installSpeedManager' && c.target.tabId === 1 && c.args?.[0]?.rate === 2.25,
+      ),
+    );
+    assert(
+      'global-speed changes retain the same document rev',
+      (await curRev(1)) === revAfterGlobalOnlyNav,
+      `rev before=${revAfterGlobalOnlyNav}, after=${await curRev(1)}`,
+    );
+    await chrome.storage.local.set({ speed: 2 });
+
+    mock.fireFrameCommitted(1, 7, 'https://embed.example/global-new', 'doc-GF2');
+    mock.fireMessageFromTab(
+      { type: 'mcp-speed-report', rate: 1.9, rev: await curRev(1) },
+      1,
+      'doc-GF2',
+      7,
+    );
+    await until(async () => (await chrome.storage.session.get('speedOverrides')).speedOverrides?.[1]?.rate === 1.9);
+    const replacementOverride = (await chrome.storage.session.get('speedOverrides')).speedOverrides?.[1];
+    assert(
+      'a valid report from the replacement frame is accepted for the replacement top document',
+      replacementOverride?.rate === 1.9 && replacementOverride?.documentId === 'doc-G2',
+      `override=${JSON.stringify(replacementOverride)}`,
+    );
+    mock.fireMessage({ type: 'mcp-speed-reset', tabId: 1 });
+    await until(async () => !((await chrome.storage.session.get('speedOverrides')).speedOverrides?.[1]));
 
     // --- rate display: off-grid values keep their precision (lib/speed.js) ----------
     const fmtCases = [
