@@ -966,10 +966,21 @@ async function main() {
       throw new Error('B never reached 3.00×');
     }
     await cdp.send('Target.closeTarget', { targetId: popup.targetId });
-    await sleep(300);
+    await waitFor(async () => {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      return targetInfos.every((t) => t.targetId !== popup.targetId);
+    });
     popup2 = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
     popupSession2 = (await cdp.send('Target.attachToTarget', { targetId: popup2.targetId, flatten: true })).sessionId;
-    await sleep(800);
+    // Exact restored-card readiness: an attached target or an initially empty
+    // popup says nothing about the persisted B override having been applied.
+    await waitFor(() =>
+      evalIn(
+        cdp,
+        popupSession2,
+        `[...document.querySelectorAll('.row')].findIndex(r => (r.querySelector('.rate-readout').textContent || '').startsWith('3.00')) >= 0`,
+      ),
+    ).catch(() => null);
     const reopenedRow = await evalIn(
       cdp,
       popupSession2,
@@ -1340,17 +1351,24 @@ async function main() {
     );
     const freshRow = `[...document.querySelectorAll('.row')].find(r => r.querySelector('.t-title').textContent.includes('Volume Sync'))`;
     await evalIn(cdp, popupRSession, `(${freshRow}).querySelector('.vol-btn').click()`);
-    await sleep(500); // the popover-open ping lands
-    const freshState = await evalIn(
+    const readFreshState = () => evalIn(
       cdp,
       popupRSession,
       `({
+         open: (${freshRow}).querySelector('.vol-pop').classList.contains('open'),
          vol: (${freshRow}).querySelector('.vol-readout').textContent,
          player: (${freshRow}).querySelector('.vol-state.player-audio .vs-value').textContent,
          slider: Math.round(parseFloat((${freshRow}).querySelector('.vol').value) * 100),
        })`,
     );
-    freshState.vol === '55%' && freshState.player === 'Muted' && freshState.slider === 55
+    const freshStateReady = (s) => s.open && s.vol === '55%' && s.player === 'Muted' && s.slider === 55;
+    // The open popover plus all three current values proves its fresh ping
+    // landed; no single one of those values is an initialization signal alone.
+    const freshState = await waitFor(async () => {
+      const state = await readFreshState();
+      return freshStateReady(state) ? state : null;
+    }).catch(() => readFreshState());
+    freshStateReady(freshState)
       ? ok('reopened popup reads current volume (55%) and player mute — no stale snapshot, no jump-back')
       : bad('reopened popup reads current volume (55%) and player mute — no stale snapshot, no jump-back', JSON.stringify(freshState));
     await cdp.send('Target.closeTarget', { targetId: popupR.targetId });
@@ -2060,6 +2078,18 @@ async function main() {
     }
     // Which popup is live when the settings section starts.
     let settingsPopup = null;
+    const waitForSettingsCard = (session) => waitFor(() =>
+      evalIn(
+        cdp,
+        session,
+        `[...document.querySelectorAll('.row')].some(r => {
+           const boost = r.querySelector('.boost-btn');
+           return boost && !boost.disabled && !boost.classList.contains('active') &&
+             boost.querySelector('.boost-readout').textContent === '100%' &&
+             !r.querySelector('.pos').disabled && r.querySelector('.pos-readout').textContent.includes('/');
+         })`,
+      ),
+    );
 
     if (boostOutcome === 'active') {
       ok('boost capture established — chip shows 250% truthfully');
@@ -2103,6 +2133,8 @@ async function main() {
 
       // popup close must not kill an active boost
       await cdp.send('Target.closeTarget', { targetId: popup2.targetId });
+      // Deliberate negative-observation window: an immediate no-change sample
+      // would miss delayed teardown, so this is not a positive-readiness sleep.
       await sleep(500);
       const boostSurvives = await evalIn(
         cdp,
@@ -2118,12 +2150,13 @@ async function main() {
       // reopen: state restored from session, still truthful
       const popupB = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
       const popupBSession = (await cdp.send('Target.attachToTarget', { targetId: popupB.targetId, flatten: true })).sessionId;
-      await sleep(700);
-      const chipRestored = await evalIn(
-        cdp,
-        popupBSession,
-        `[...document.querySelectorAll('.row')].some(r => r.querySelector('.boost-btn').classList.contains('active') && r.querySelector('.boost-btn').textContent.includes('300'))`,
-      );
+      const chipRestored = await waitFor(() =>
+        evalIn(
+          cdp,
+          popupBSession,
+          `[...document.querySelectorAll('.row')].some(r => r.querySelector('.boost-btn').classList.contains('active') && r.querySelector('.boost-btn').textContent.includes('300'))`,
+        ),
+      ).catch(() => false);
       chipRestored
         ? ok('reopened popup restores the active boost state from session')
         : bad('reopened popup restores the active boost state from session', 'chip not active after reopen');
@@ -2145,7 +2178,7 @@ async function main() {
       await cdp.send('Target.closeTarget', { targetId: popupB.targetId });
       settingsPopup = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
       popupSession2 = (await cdp.send('Target.attachToTarget', { targetId: settingsPopup.targetId, flatten: true })).sessionId;
-      await sleep(600);
+      await waitForSettingsCard(popupSession2);
     } else {
       if (boostOutcome === 'error') {
         ok('boost failure surfaces a truthful error state (capture refused by this browser)');
@@ -2184,7 +2217,7 @@ async function main() {
       await cdp.send('Target.closeTarget', { targetId: popup2.targetId });
       settingsPopup = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
       popupSession2 = (await cdp.send('Target.attachToTarget', { targetId: settingsPopup.targetId, flatten: true })).sessionId;
-      await sleep(600);
+      await waitForSettingsCard(popupSession2);
     }
 
     // --- settings -----------------------------------------------------------------
@@ -2372,12 +2405,20 @@ async function main() {
     await cdp.send('Target.closeTarget', { targetId: popup4.targetId });
     const popup5 = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
     const popupSession5 = (await cdp.send('Target.attachToTarget', { targetId: popup5.targetId, flatten: true })).sessionId;
-    await sleep(800);
-    const emptyWithNoRecent = await evalIn(
-      cdp,
-      popupSession5,
-      `document.getElementById('empty').hidden === false && document.querySelectorAll('.row').length === 0`,
-    );
+    // Static markup already shows the empty panel with every switch unchecked,
+    // so that alone is a false readiness signal. Requiring all three persisted
+    // values proves settings hydration; with no audible/muted/pinned/recent
+    // candidate remaining, the settled zero-row empty state is then truthful.
+    const emptyWithNoRecent = await waitFor(() =>
+      evalIn(
+        cdp,
+        popupSession5,
+        `document.getElementById('empty').hidden === false && document.querySelectorAll('.row').length === 0 &&
+         document.getElementById('set-recent').checked === false &&
+         document.getElementById('set-badge').checked === true &&
+         document.getElementById('set-autopause').checked === true`,
+      ),
+    ).catch(() => false);
     emptyWithNoRecent
       ? ok('recently-playing off leaves paused media tabs unlisted')
       : bad('recently-playing off leaves paused media tabs unlisted', 'empty state not shown');
