@@ -88,7 +88,22 @@ export function pageProbe(site) {
   } catch {
     // isolated world may refuse mediaSession access; DOM fallbacks cover it
   }
-  const elements = els.map((el) => ({
+  // On-demand injections share the frame's isolated world, so a WeakMap can
+  // give each actual element a stable frame-local identity across probe/ping
+  // calls without retaining detached media. Collector order alone cannot tell
+  // an SPA's replacement node apart from the node that previously held its slot.
+  const identities = (globalThis.__mcpMediaElementIds ??= { next: 0, ids: new WeakMap() });
+  const identityFor = (el) => {
+    let id = identities.ids.get(el);
+    if (!id) {
+      id = ++identities.next;
+      identities.ids.set(el, id);
+    }
+    return id;
+  };
+  const elements = els.map((el, index) => ({
+    elementId: identityFor(el),
+    elementIndex: index,
     tag: el.tagName === 'VIDEO' ? 'video' : 'audio',
     playing: !el.paused && !el.ended,
     currentTime: el.currentTime || 0,
@@ -165,10 +180,21 @@ export function pagePing(site) {
     }
     return found;
   })();
+  const identities = (globalThis.__mcpMediaElementIds ??= { next: 0, ids: new WeakMap() });
+  const identityFor = (el) => {
+    let id = identities.ids.get(el);
+    if (!id) {
+      id = ++identities.next;
+      identities.ids.set(el, id);
+    }
+    return id;
+  };
   const el = els.find((m) => !m.paused && !m.ended) || els[0];
   if (!el) return { present: false };
   return {
     present: true,
+    elementId: identityFor(el),
+    elementIndex: els.indexOf(el),
     playing: !el.paused && !el.ended,
     currentTime: el.currentTime || 0,
     duration: el.duration === Infinity ? -1 : Number.isFinite(el.duration) ? el.duration : null,

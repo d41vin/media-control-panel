@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Primary Switch Host</title>
+    <style>
+      body { font: 14px/1.5 system-ui, sans-serif; margin: 16px; }
+      video { width: 96px; height: 54px; margin: 4px; background: #111; }
+      iframe { width: 240px; height: 150px; border: 1px solid #999; }
+    </style>
+  </head>
+  <body data-title="Primary Switch Host — two local videos plus a same-origin frame">
+    <video id="m0" muted playsinline loop title="Top A"></video>
+    <video id="m1" muted playsinline loop title="Top B"></video>
+    <iframe id="primary-frame" title="Primary switch child"></iframe>
+    <script type="module">
+      const IS_FRAME = new URLSearchParams(location.search).has('frame');
+      document.body.dataset.title = IS_FRAME
+        ? 'Primary Switch Frame — local frame media'
+        : 'Primary Switch Host — two local videos plus a same-origin frame';
+      document.title = IS_FRAME ? 'Primary Switch Frame' : 'Primary Switch Host';
+      if (IS_FRAME) document.getElementById('primary-frame').remove();
+
+      // Finite local WebM (4.969 s): deterministic metadata for seek, and a
+      // real video track for PiP. An explicit Blob MIME keeps media loading
+      // independent of static-server type mappings; no network or live stream.
+      const els = [...document.querySelectorAll('video')];
+      const SRC = 'media/primary-switch.webm';
+      const response = await fetch(SRC);
+      if (!response.ok) throw new Error(`media fixture failed to load: ${response.status}`);
+      const MEDIA_URL = URL.createObjectURL(new Blob([await response.arrayBuffer()], { type: 'video/webm' }));
+      if (!IS_FRAME) {
+        window.mcpPrimarySource = MEDIA_URL;
+        document.getElementById('primary-frame').src = 'primary-switch.html?frame=1';
+      }
+      for (const [index, el] of els.entries()) {
+        el.src = MEDIA_URL;
+        el.volume = index === 0 ? 0.2 : 0.4;
+        el.playbackRate = index === 0 ? 1 : 1.25;
+        el.load();
+      }
+      if (IS_FRAME) els[0].playbackRate = 1.5;
+
+      window.mcpPrimary = {
+        els,
+        async only(index) {
+          for (const el of els) el.pause();
+          await els[index].play();
+          return els[index].playbackRate;
+        },
+        pauseAll() {
+          for (const el of els) el.pause();
+        },
+        async replace(index, { title, rate }) {
+          const old = els[index];
+          old.pause();
+          const replacement = old.cloneNode(false);
+          replacement.title = title;
+          replacement.playbackRate = rate;
+          replacement.volume = 0.6;
+          old.replaceWith(replacement);
+          els[index] = replacement;
+          replacement.src = MEDIA_URL;
+          replacement.load();
+          await replacement.play();
+          return { title: replacement.title, rate: replacement.playbackRate };
+        },
+        removeAll() {
+          for (const el of els) {
+            el.pause();
+            el.removeAttribute('src');
+            el.load();
+            el.remove();
+          }
+          els.length = 0;
+        },
+      };
+
+      if (!IS_FRAME) {
+        // Resolve the child fixture lazily: controls can switch frames while
+        // its document is still being replaced and never retain a stale node.
+        window.mcpPrimaryFrame = () => document.getElementById('primary-frame')?.contentWindow.mcpPrimary;
+        window.mcpPrimarySwitch = async (where, index) => {
+          const target = where === 'frame' ? window.mcpPrimaryFrame() : window.mcpPrimary;
+          if (!target) throw new Error('child fixture is not ready');
+          window.mcpPrimary.pauseAll();
+          if (where === 'frame') await target.only(index);
+          else {
+            window.mcpPrimaryFrame()?.pauseAll();
+            await target.only(index);
+          }
+          return where;
+        };
+        window.mcpPrimaryRemoveAll = () => {
+          window.mcpPrimary.removeAll();
+          window.mcpPrimaryFrame()?.removeAll();
+        };
+      }
+    </script>
+  </body>
+</html>

@@ -218,6 +218,59 @@ function primaryOfProbe(probe) {
   return f ? { frameId: f.frameId, element: f.elements[0] } : null;
 }
 
+/**
+ * All asynchronous row work shares one monotonic sequence allocator. Media
+ * snapshots/commands and tab-state reads have separate latest slots, so focus
+ * reconciliation cannot cancel an unrelated ping, while equal-millisecond
+ * operations still have a strict numeric order. identityVersion is the
+ * document generation; removal/document transitions invalidate both slots.
+ */
+function beginMediaOperation(rec) {
+  const generation = ++rec.sequence;
+  rec.mediaGeneration = generation;
+  return { rec, generation, identityVersion: rec.identityVersion, commandPending: !!rec.commandPending };
+}
+
+function beginTabOperation(rec) {
+  const generation = ++rec.sequence;
+  rec.tabGeneration = generation;
+  return { rec, generation, identityVersion: rec.identityVersion };
+}
+
+function mediaOperationCurrent(operation) {
+  const { rec, generation, identityVersion } = operation;
+  return (
+    rows.get(rec.tab.id) === rec &&
+    rec.identityVersion === identityVersion &&
+    rec.mediaGeneration === generation
+  );
+}
+
+function tabOperationCurrent(operation) {
+  const { rec, generation, identityVersion } = operation;
+  return (
+    rows.get(rec.tab.id) === rec &&
+    rec.identityVersion === identityVersion &&
+    rec.tabGeneration === generation
+  );
+}
+
+function playCommandCurrent(rec, operation) {
+  return (
+    rows.get(rec.tab.id) === rec &&
+    rec.identityVersion === operation.identityVersion &&
+    rec.commandPending === operation.generation
+  );
+}
+
+function invalidateOperations(rec) {
+  rec.mediaGeneration = ++rec.sequence;
+  rec.tabGeneration = ++rec.sequence;
+  rec.commandPending = 0;
+  rec.adapterJob = null;
+  rec.reprobeJob = null;
+}
+
 // --- cards ----------------------------------------------------------------------------
 
 function makeRow(tab) {
@@ -489,9 +542,13 @@ function makeRow(tab) {
     adapter: null,
     /** per-direction availability + the frame that owns it: {next, prev: {found, disabled, frameId}} */
     adapterState: null,
-    /** Monotonic identity/action tokens: late probes cannot restore an old document or track. */
+    /** Monotonic document/action/read/command tokens; wall time is never an ordering key. */
     identityVersion: 0,
     adapterAction: 0,
+    sequence: 0,
+    mediaGeneration: 0,
+    tabGeneration: 0,
+    adapterJob: null,
     reprobeJob: null,
     nodes: {
       li,
@@ -535,14 +592,10 @@ function makeRow(tab) {
       closeBtn,
     },
     ping: null,
+    playerMuted: null,
     presentMisses: 0,
-    // play-state ordering: when a command (play/pause) last landed on this
-    // tab. Probe and ping results captured before that instant are stale and
-    // must never flip self.mediaPlaying back — the phantom-playback guard.
-    commandAt: 0,
-    commandPending: false,
-    /** when this row's last explicit mute command was issued (stale reads lose) */
-    muteCommandAt: 0,
+    /** Numeric generation of the outstanding play command, or 0 when settled. */
+    commandPending: 0,
     dragging: false,
     volTimer: undefined,
     pendingVolume: null,
@@ -602,18 +655,22 @@ function wireCard(rec) {
         const wanted = rec.pendingVolume;
         rec.pendingVolume = null;
         void (async () => {
-          const applied = await exec(rec, pageSetVolume, { volume: wanted });
-          // adopt what actually landed immediately: a ping dispatched before
-          // the write must not drag the readout back to the pre-drag value
-          // for up to a second
+          // Optimistic slider state already lives in pendingVolume. This
+          // command supersedes every older media snapshot before it is sent.
+          const operation = beginMediaOperation(rec);
+          const applied = await exec(rec, pageSetVolume, { volume: wanted }, operation);
+          if (!mediaOperationCurrent(operation)) return;
+          // Adopt what actually landed immediately, but only inside the same
+          // generation as the element write. A newer read/command owns the UI.
           const p = applied?.acted ? primaryOfProbe(rec.probe)?.element : null;
           if (p && Number.isFinite(applied.volume)) {
             p.volume = applied.volume;
-            if (rows.get(rec.tab.id) === rec && !rec.dragging) updateRow(rec);
+            if (!rec.dragging) updateRow(rec);
           }
           // hosts with a private player API need the API channel too —
           // element writes alone don't move their UI
-          await syncSitePlayer(rec);
+          await syncSitePlayer(rec, operation);
+          if (!mediaOperationCurrent(operation)) return;
           // the site may have rounded or clamped the value; the ping is
           // what makes the readout the element's actual truth
           void pingNow(rec);
@@ -687,12 +744,7 @@ function togglePopover(rec, name) {
       // a row whose initial probe found no media (tab still loading,
       // discarded, transient failure) gets one more chance here instead of
       // showing the global fallback until the popup is reopened
-      const identityVersion = rec.identityVersion;
-      const adapterAction = rec.adapterAction;
-      void probeTab(rec).then((probe) => {
-        if (rec.probe || rows.get(rec.tab.id) !== rec || rec.identityVersion !== identityVersion || rec.adapterAction !== adapterAction) return;
-        applyProbe(rec, probe);
-      });
+      void refreshProbe(rec);
     }
     // the slider must show the CURRENT truth, never the snapshot from when
     // the popup (or the probe) was new: one fresh ping lands the page's live
@@ -941,6 +993,7 @@ chrome.runtime.onMessage.addListener((msg) => {
 function invalidateIdentity(rec) {
   rec.identityVersion++;
   rec.adapterAction++; // an action/probe from the old document must not land here
+  invalidateOperations(rec);
   rec.probe = null;
   rec.adapterState = null;
   rec.playerMuted = null;
@@ -972,7 +1025,7 @@ function applyTabState(rec, tab) {
   refreshChrome();
   // The old media title/artwork and probe frame targets cannot outrank a new
   // tab title or URL. Reconcile immediately, event-driven rather than polling.
-  if (identityChanged) void reprobe(rec);
+  if (identityChanged) void refreshProbe(rec);
 }
 
 /**
@@ -982,17 +1035,19 @@ function applyTabState(rec, tab) {
 let reconcileInFlight = null;
 function reconcileTabState() {
   if (reconcileInFlight) return reconcileInFlight;
-  const startedAt = Date.now();
   reconcileInFlight = Promise.allSettled(
     [...rows.values()].map(async (rec) => {
+      const operation = beginTabOperation(rec);
       try {
         const tab = await chrome.tabs.get(rec.tab.id);
-        // a mute command issued after this read began owns the row's state
-        if (rows.get(rec.tab.id) === rec && startedAt >= rec.muteCommandAt) {
-          applyTabState(rec, tab);
-          // Focus/return is also the adapter's revalidation point. Paused rows
-          // get fresh availability here without adding a paused-card ping loop.
-          if (rows.get(rec.tab.id) === rec && rec.adapter) await reprobe(rec);
+        // A mute/navigation/removal issued after this read owns the row. Guard
+        // after the await, then let any adapter re-probe own its own media token.
+        if (!tabOperationCurrent(operation)) return;
+        applyTabState(rec, tab);
+        // Focus/return is also the adapter's revalidation point. Paused rows
+        // get fresh availability here without adding a paused-card ping loop.
+        if (rows.get(rec.tab.id) === rec && rec.adapter) {
+          await refreshProbe(rec, { supersede: rec.identityVersion === operation.identityVersion });
         }
       } catch {
         // tab gone; tabs.onRemoved owns the cleanup
@@ -1266,69 +1321,77 @@ function siteSelectors(rec) {
   return rec.adapter ? { next: rec.adapter.nextSel, prev: rec.adapter.prevSel } : null;
 }
 
-/** One cheap pagePing on the primary frame; refreshes card readouts. */
+/** One cheap pagePing on the primary frame; refreshes card readouts atomically. */
 async function pingNow(rec) {
-  if (!rec?.probe) return null;
-  const startedAt = Date.now();
-  const identityVersion = rec.identityVersion;
-  const adapterAction = rec.adapterAction;
-  const primaryFrameId = rec.probe.primaryFrameId;
+  // A full reconciliation owns the snapshot until it settles. Suppressing new
+  // pings here prevents a routine 1 Hz tick from cancelling the one bounded
+  // all-frame probe it may itself have requested. Existing in-flight pings are
+  // already superseded by that probe's generation.
+  if (!rec?.probe || rec.reprobeJob || rec.adapterJob !== null) return null;
+  const operation = beginMediaOperation(rec);
+  const expected = primaryOfProbe(rec.probe);
+  if (!expected?.element) return null;
+  const primaryFrameId = expected.frameId;
+  const primaryElementId = expected.element.elementId;
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId: rec.tab.id, frameIds: [primaryFrameId] },
       func: pagePing,
       args: [siteSelectors(rec)],
     });
-    // the row may have been removed while the ping was in flight — a late
-    // result must never resurrect its card into the DOM
-    if (rows.get(rec.tab.id) !== rec || rec.identityVersion !== identityVersion || rec.adapterAction !== adapterAction) return null;
-    const state = results[0]?.result;
+    if (!mediaOperationCurrent(operation)) return null;
+    const envelope = results.find((r) => r.frameId === primaryFrameId) ?? results[0];
+    const state = envelope?.result;
     if (!state?.present) {
-      // the primary frame reports no media: a transient probe miss or the
-      // media vanished (an SPA replaced it). Count and re-probe once the
-      // misses look real — applyProbe(null) demotes the row to truthful
-      // paused state. Command-staleness rules apply as everywhere else.
-      if (startedAt >= rec.commandAt && !rec.commandPending) {
+      // The primary frame reports no media: count transient misses exactly as
+      // before, then use the single guarded full-probe wrapper.
+      if (!operation.commandPending && !rec.commandPending) {
         rec.presentMisses = (rec.presentMisses ?? 0) + 1;
         if (rec.presentMisses >= PRESENT_MISS_REPROBE) {
           rec.presentMisses = 0;
-          void probeTab(rec).then((probe) => {
-            if (rows.get(rec.tab.id) !== rec || rec.identityVersion !== identityVersion || rec.adapterAction !== adapterAction) return;
-            applyProbe(rec, probe);
-            refreshChrome();
-          });
+          void refreshProbe(rec);
         }
       }
       return null;
     }
-    rec.presentMisses = 0;
-    // fold fresh state into the probe record so updateRow() — the single
-    // render path — always writes the newest known values
-    const p = primaryOfProbe(rec.probe);
-    if (p?.element) {
-      p.element.playing = state.playing;
-      p.element.currentTime = state.currentTime;
-      p.element.duration = state.duration;
-      p.element.volume = state.volume;
-      p.element.muted = !!state.muted;
-      p.element.rate = state.rate;
+
+    const frameMoved = envelope?.frameId !== expected.frameId;
+    const identityMoved = state.elementId !== primaryElementId;
+    const playbackMoved = state.playing !== expected.element.playing;
+    if (frameMoved || identityMoved || playbackMoved) {
+      // Never fold B's ping into A. A movement signal gets exactly one bounded
+      // all-frame reconciliation; ordinary identical state remains one-frame.
+      await refreshProbe(rec);
+      return null;
     }
-    // private players own their mute model: read it from the player itself
-    // so the "Player audio" row follows the site even when its UI builds
-    // update the element lazily (or reassert their state on activation)
+
+    // Read private-player state into a local. No part of the element snapshot
+    // above is committed before this await and the final generation guard.
+    let playerState = null;
     if (rec.adapter?.readState) {
-      const ps = await execMain(rec, rec.adapter.readState, {});
-      if (
-        rows.get(rec.tab.id) === rec &&
-        rec.identityVersion === identityVersion &&
-        rec.adapterAction === adapterAction &&
-        ps
-      ) {
-        // a page without the player surface: the element is the truth
-        rec.playerMuted = typeof ps.muted === 'boolean' ? ps.muted : null;
-      }
+      playerState = await execMain(rec, rec.adapter.readState, {}, operation);
+      if (!mediaOperationCurrent(operation)) return null;
     }
-    if (rows.get(rec.tab.id) !== rec || rec.identityVersion !== identityVersion || rec.adapterAction !== adapterAction) return null;
+    if (!mediaOperationCurrent(operation)) return null;
+
+    // From here to updateRow there is no async boundary: element data, player
+    // mute, adapter availability, playback and PiP commit as one transaction.
+    const p = primaryOfProbe(rec.probe);
+    if (!p?.element || p.frameId !== primaryFrameId || p.element.elementId !== primaryElementId) {
+      await refreshProbe(rec);
+      return null;
+    }
+    p.element.playing = state.playing;
+    p.element.currentTime = state.currentTime;
+    p.element.duration = state.duration;
+    p.element.volume = state.volume;
+    p.element.muted = !!state.muted;
+    p.element.rate = state.rate;
+    rec.presentMisses = 0;
+    if (playerState) {
+      // a page without the player surface: the element is the truth
+      rec.playerMuted = typeof playerState.muted === 'boolean' ? playerState.muted : null;
+    }
     if (state.siteButtons && rec.adapter) {
       // pagePing reads only the primary media frame. It may refresh that
       // frame's own capability, but must never overwrite another frame's
@@ -1342,10 +1405,9 @@ async function pingNow(rec) {
       }
       rec.adapterState = nextState;
     }
-    // a ping captured before the newest command landed — or while a command
-    // is still in flight — is stale: the command's play state outranks it
-    // (element readouts are still good either way)
-    if (startedAt >= rec.commandAt && !rec.commandPending) {
+    // A read initiated while a play command was pending can refresh element
+    // fields but cannot disprove that command's optimistic play/PiP state.
+    if (!operation.commandPending && !rec.commandPending) {
       rec.mediaPlaying = state.playing;
       rec.pip = !!state.pip;
     }
@@ -1382,9 +1444,9 @@ function stopPing(rec) {
  * nowhere else.
  */
 async function pauseViaCommand(rec) {
+  const operation = beginMediaOperation(rec);
+  rec.commandPending = operation.generation;
   rec.mediaPlaying = false;
-  rec.commandAt = Date.now();
-  rec.commandPending = true;
   updateRow(rec);
   try {
     // all frames: media can live in embeds outside the primary frame
@@ -1395,7 +1457,12 @@ async function pauseViaCommand(rec) {
   } catch {
     // tab gone; onRemoved cleans up
   } finally {
-    rec.commandPending = false;
+    // Only this command may clear its own pending generation. A later play
+    // command remains optimistic even if this older response settled last.
+    if (playCommandCurrent(rec, operation)) {
+      rec.commandPending = 0;
+      updateRow(rec);
+    }
   }
 }
 
@@ -1416,10 +1483,10 @@ async function muteAll() {
     [...rows.values()]
       .filter((r) => !!r.tab.mutedInfo?.muted !== target)
       .map(async (r) => {
+        const operation = beginTabOperation(r);
         try {
-          r.muteCommandAt = Date.now();
           const updated = await chrome.tabs.update(r.tab.id, { muted: target });
-          if (updated) applyTabState(r, updated);
+          if (tabOperationCurrent(operation) && updated) applyTabState(r, updated);
         } catch {
           // tab gone; onRemoved cleans up
         }
@@ -1450,16 +1517,17 @@ function updateTargetReadout() {
   targetEl.classList.toggle('set', !!rec);
 }
 
-/** executeScript helper targeting the primary frame. */
-async function exec(rec, func, args) {
+/** Owned executeScript helper targeting the resolved primary frame. */
+async function exec(rec, func, args, operation = null) {
   if (!rec?.probe) return null;
+  const owned = operation ?? beginMediaOperation(rec);
+  const target = targetFor(rec);
   try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId: rec.tab.id, frameIds: [rec.probe.primaryFrameId] },
-      func,
-      args: [args],
-    });
-    return results[0]?.result ?? null;
+    const results = await chrome.scripting.executeScript({ target, func, args: [args] });
+    // A command may have landed remotely, but its old result must not be used
+    // to mutate a newer snapshot or frame target in this popup.
+    if (!mediaOperationCurrent(owned)) return null;
+    return results.find((r) => r.frameId === target.frameIds?.[0])?.result ?? results[0]?.result ?? null;
   } catch {
     return null;
   }
@@ -1481,6 +1549,9 @@ function removeRow(tabId) {
   const rec = rows.get(tabId);
   if (!rec) return;
   pendingPageSpeed.delete(tabId);
+  // Invalidate every read/command before clearing the snapshot. Their guards
+  // also require the row to remain installed, so no response can resurrect it.
+  invalidateIdentity(rec);
   rec.probe = null; // no last-sync ping on removal — dead rows stay dead
   stopPing(rec);
   if (rec.volTimer !== undefined) {
@@ -1516,27 +1587,32 @@ async function togglePlay(rec, { exclusive } = {}) {
     await playExclusive(rec);
     return;
   }
+  const operation = beginMediaOperation(rec);
+  rec.commandPending = operation.generation;
   rec.mediaPlaying = rec.playing ? false : true;
-  rec.commandAt = Date.now(); // in-flight pings/probes are stale from here
-  rec.commandPending = true;
   updateRow(rec);
   reorder();
   try {
     const results = await chrome.scripting.executeScript({ target: targetFor(rec), func: pageToggle });
     const acted = results[0]?.result?.acted === true;
-    if (!acted && rows.get(rec.tab.id) === rec) {
+    if (!acted && playCommandCurrent(rec, operation)) {
       // nothing toggled: the optimistic flip was wrong (the media vanished
       // or the tab turned uninjectable) — fall back to the known truth
       rec.mediaPlaying = null;
       updateRow(rec);
     }
   } catch {
-    // uninjectable tab (chrome://, sandboxed frame): the command never landed,
-    // so fall back to the truth we know instead of the optimistic guess
-    rec.mediaPlaying = null;
-    updateRow(rec);
+    // Only the command that still owns play may retract its optimistic state;
+    // an older response cannot roll back a newer command or document.
+    if (playCommandCurrent(rec, operation)) {
+      rec.mediaPlaying = null;
+      updateRow(rec);
+    }
   } finally {
-    rec.commandPending = false;
+    if (playCommandCurrent(rec, operation)) {
+      rec.commandPending = 0;
+      updateRow(rec);
+    }
   }
 }
 
@@ -1548,26 +1624,27 @@ async function togglePlay(rec, { exclusive } = {}) {
  */
 async function playExclusive(rec) {
   let played = false;
-  rec.commandPending = true;
+  const operation = beginMediaOperation(rec);
+  rec.commandPending = operation.generation;
   try {
     const results = await chrome.scripting.executeScript({
       target: targetFor(rec),
       func: pagePlay,
     });
-    played = results[0]?.result?.acted === true;
+    played = playCommandCurrent(rec, operation) && results[0]?.result?.acted === true;
   } catch {
     played = false; // uninjectable tab; the world stays as it was
   } finally {
-    rec.commandPending = false;
+    if (playCommandCurrent(rec, operation)) rec.commandPending = 0;
   }
-  if (!played) return;
+  if (!played || rows.get(rec.tab.id) !== rec || rec.identityVersion !== operation.identityVersion) return;
   rec.mediaPlaying = true;
-  rec.commandAt = Date.now();
   updateRow(rec);
   const jobs = [...rows.values()]
     .filter((r) => r !== rec && r.playing)
     .map((other) => pauseViaCommand(other));
   await Promise.allSettled(jobs);
+  if (rows.get(rec.tab.id) !== rec || rec.identityVersion !== operation.identityVersion) return;
   refreshChrome();
   reorder();
 }
@@ -1586,46 +1663,50 @@ async function runAdapter(rec, direction) {
     return;
   }
   const tabId = rec.tab.id;
-  const identityVersion = rec.identityVersion;
   const action = ++rec.adapterAction;
+  const operation = beginMediaOperation(rec);
+  rec.adapterJob = operation.generation;
   const current = () =>
-    rows.get(tabId) === rec && rec.identityVersion === identityVersion && rec.adapterAction === action;
+    mediaOperationCurrent(operation) &&
+    rec.adapterAction === action &&
+    rec.adapterJob === operation.generation;
 
-  // Do not leave the pre-click capability actionable while execution and the
-  // mandatory reconciliation are in flight. Independent directions keep their
-  // own state and frame ownership.
-  rec.adapterState = { ...(rec.adapterState ?? {}), [direction]: null };
-  updateRow(rec);
-  let outcome = null;
   try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [capability.frameId] },
-      func: rec.adapter.transport,
-      args: [{ selector }],
-    });
-    outcome = results[0]?.result ?? null;
-  } catch {
-    // A rejected injection is an unavailable/unknown action, not a click.
-    outcome = null;
+    // Do not leave the pre-click capability actionable while execution and the
+    // mandatory reconciliation are in flight. Independent directions keep
+    // their own state and frame ownership (plan 022 semantics stay unchanged).
+    rec.adapterState = { ...(rec.adapterState ?? {}), [direction]: null };
+    updateRow(rec);
+    let outcome = null;
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId, frameIds: [capability.frameId] },
+        func: rec.adapter.transport,
+        args: [{ selector }],
+      });
+      outcome = results[0]?.result ?? null;
+    } catch {
+      // A rejected injection is an unavailable/unknown action, not a click.
+      outcome = null;
+    }
+    if (!current()) return;
+
+    rec.adapterState = {
+      ...(rec.adapterState ?? {}),
+      [direction]:
+        outcome?.acted === false
+          ? { found: outcome.found === true, disabled: true, frameId: capability.frameId }
+          : null,
+    };
+    updateRow(rec);
+
+    // The transport action and generic snapshot generations compose: this one
+    // guarded full probe now owns identity/frame reconciliation, while a newer
+    // action or navigation can still supersede the whole transaction.
+    await refreshProbe(rec);
+  } finally {
+    if (rec.adapterJob === operation.generation) rec.adapterJob = null;
   }
-  if (!current()) return;
-
-  rec.adapterState = {
-    ...(rec.adapterState ?? {}),
-    [direction]:
-      outcome?.acted === false
-        ? { found: outcome.found === true, disabled: true, frameId: capability.frameId }
-        : null,
-  };
-  updateRow(rec);
-
-  // A DOM click says nothing about remote track completion. After success,
-  // false, or rejection, exactly one full probe refreshes title, artwork,
-  // media/frame identity, times, and both directions' button state.
-  const probe = await probeTab(rec);
-  if (!current()) return;
-  applyProbe(rec, probe);
-  refreshChrome();
 }
 
 async function muteTab(rec) {
@@ -1634,17 +1715,21 @@ async function muteTab(rec) {
   // snapshot (the tab strip, a keyboard command or another context can mute
   // it), and a toggle computed from a stale icon would issue the wrong
   // command. One authoritative read, one update — never a repeated mute.
+  const read = beginTabOperation(rec);
   let tab;
   try {
     tab = await chrome.tabs.get(rec.tab.id);
   } catch {
     return; // tab gone
   }
+  if (!tabOperationCurrent(read)) return;
   const muted = !tab.mutedInfo?.muted;
-  rec.muteCommandAt = Date.now();
+  const command = beginTabOperation(rec);
   try {
     const updated = await chrome.tabs.update(rec.tab.id, { muted });
-    applyTabState(rec, updated ?? { ...tab, mutedInfo: { muted, reason: 'extension' } });
+    if (tabOperationCurrent(command)) {
+      applyTabState(rec, updated ?? { ...tab, mutedInfo: { muted, reason: 'extension' } });
+    }
   } catch {
     // the command did not land: fall back to the browser's truth
     void reconcileTabState();
@@ -1660,6 +1745,7 @@ async function muteTab(rec) {
  */
 async function togglePlayerMute(rec) {
   if (!rec?.probe) return;
+  const operation = beginMediaOperation(rec);
   const element = primaryOfProbe(rec.probe)?.element;
   if (!element) return;
   // toggle from the player's truth when one is known: a player build that
@@ -1675,34 +1761,40 @@ async function togglePlayerMute(rec) {
   }
   updateRow(rec);
   if (viaApi) {
-    const res = await execMain(rec, rec.adapter.setMuted, { muted: target });
+    const res = await execMain(rec, rec.adapter.setMuted, { muted: target }, operation);
+    if (!mediaOperationCurrent(operation)) return;
     if (res?.found && typeof res.muted === 'boolean') {
       // the player accepted (or refused) the command itself — adopt its answer
       rec.playerMuted = res.muted;
     } else {
       // the player surface vanished mid-command: fall back to the element
       rec.playerMuted = null;
-      await exec(rec, pageSetMuted, { muted: target });
+      await exec(rec, pageSetMuted, { muted: target }, operation);
+      if (!mediaOperationCurrent(operation)) return;
     }
     // align whatever the player did across its model and the element
-    await syncSitePlayer(rec);
+    await syncSitePlayer(rec, operation);
+    if (!mediaOperationCurrent(operation)) return;
   } else {
-    await exec(rec, pageSetMuted, { muted: target });
+    await exec(rec, pageSetMuted, { muted: target }, operation);
+    if (!mediaOperationCurrent(operation)) return;
   }
   setTimeout(() => void pingNow(rec), 120);
 }
 
 /** MAIN-world injection into the primary frame (page-JS player APIs). */
-async function execMain(rec, func, args) {
+async function execMain(rec, func, args, operation) {
   if (!rec?.probe || typeof func !== 'function') return null;
+  const target = targetFor(rec);
   try {
     const results = await chrome.scripting.executeScript({
-      target: { tabId: rec.tab.id, frameIds: [rec.probe.primaryFrameId] },
+      target,
       world: 'MAIN',
       func,
       args: [args],
     });
-    return results[0]?.result ?? null;
+    if (!mediaOperationCurrent(operation)) return null;
+    return results.find((r) => r.frameId === target.frameIds?.[0])?.result ?? results[0]?.result ?? null;
   } catch {
     return null;
   }
@@ -1714,15 +1806,17 @@ async function execMain(rec, func, args) {
  * player API (adapter capability) get this MAIN-world call; it feature-
  * detects, writes only what differs, and never throws into the popup.
  */
-async function syncSitePlayer(rec) {
+async function syncSitePlayer(rec, operation) {
   if (!rec?.probe || !rec.adapter?.syncPlayer) return null;
+  const target = targetFor(rec);
   try {
     const results = await chrome.scripting.executeScript({
-      target: { tabId: rec.tab.id, frameIds: [rec.probe.primaryFrameId] },
+      target,
       world: 'MAIN',
       func: rec.adapter.syncPlayer,
     });
-    return results[0]?.result ?? null;
+    if (!mediaOperationCurrent(operation)) return null;
+    return results.find((r) => r.frameId === target.frameIds?.[0])?.result ?? results[0]?.result ?? null;
   } catch {
     return null;
   }
@@ -1777,8 +1871,9 @@ function renderTheme() {
 
 // --- probe ------------------------------------------------------------------------
 
-/** Land a probe result on a record: primary truth + pip state, then render. */
-function applyProbe(rec, probe) {
+/** Land a current probe result: primary truth + adapter/player state, then render. */
+function applyProbe(rec, probe, operation) {
+  if (!mediaOperationCurrent(operation)) return false;
   rec.probe = probe;
   // a new probe means a new document/media view: the previous player-state
   // read must not leak into this one
@@ -1789,19 +1884,19 @@ function applyProbe(rec, probe) {
   // empty probe leaves unknown/checking state, which is also disabled.
   rec.adapterState = rec.adapter ? probe?.siteButtons ?? null : null;
   const primary = probe ? primaryOfProbe(probe) : null;
-  // A probe captured before the newest command landed is stale: the command's
-  // optimistic play state (rec.mediaPlaying) outranks it. Element data and pip
-  // stay valid either way; a null probe leaves no element truth at all.
-  const stale = !!probe && probe.at < rec.commandAt;
-  if (!stale) rec.mediaPlaying = probe ? (primary?.element.playing ?? null) : null;
-  rec.pip = probe
-    ? !!probe.frames.find((f) => f.frameId === rec.probe.primaryFrameId)?.pip
-    : false;
+  // As with pings, a probe initiated while play was still pending refreshes
+  // element truth without disproving the command's optimistic play/PiP state.
+  if (!operation.commandPending && !rec.commandPending) {
+    rec.mediaPlaying = probe ? (primary?.element.playing ?? null) : null;
+    rec.pip = probe
+      ? !!probe.frames.find((f) => f.frameId === rec.probe.primaryFrameId)?.pip
+      : false;
+  }
   updateRow(rec);
+  return true;
 }
 
 async function probeTab(rec) {
-  const startedAt = Date.now();
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId: rec.tab.id, allFrames: true },
@@ -1845,41 +1940,49 @@ async function probeTab(rec) {
       elementCount,
       artwork: frames.map((f) => f.artwork).find(Boolean) ?? null,
       siteButtons,
-      at: startedAt,
     };
   } catch {
     return null; // discarded tab, chrome:// page, sandboxed frame
   }
 }
 
-/** One generation-guarded full reconciliation; duplicate event triggers share it. */
-function reprobe(rec) {
-  if (!rec) return Promise.resolve(null);
+/**
+ * The only full-probe/apply entry point. Duplicate triggers share a current
+ * job; rec.probe is assigned only after the response passes row, document,
+ * adapter-action and latest-media guards at its final async boundary.
+ */
+function refreshProbe(rec, { supersede = false } = {}) {
+  if (!rec || rows.get(rec.tab.id) !== rec) {
+    return Promise.resolve({ applied: false, probe: null });
+  }
   const identityVersion = rec.identityVersion;
   const adapterAction = rec.adapterAction;
   if (
+    !supersede &&
     rec.reprobeJob?.identityVersion === identityVersion &&
-    rec.reprobeJob.adapterAction === adapterAction
+    rec.reprobeJob.adapterAction === adapterAction &&
+    rec.reprobeJob.generation === rec.mediaGeneration
   ) {
     return rec.reprobeJob.promise;
   }
-  const job = { identityVersion, adapterAction, promise: null };
-  job.promise = probeTab(rec)
-    .then((probe) => {
-      if (
-        rows.get(rec.tab.id) !== rec ||
-        rec.identityVersion !== identityVersion ||
-        rec.adapterAction !== adapterAction
-      ) {
-        return null;
-      }
-      applyProbe(rec, probe);
-      refreshChrome();
-      return probe;
-    })
-    .finally(() => {
-      if (rec.reprobeJob === job) rec.reprobeJob = null;
-    });
+  const operation = beginMediaOperation(rec);
+  const job = {
+    identityVersion,
+    adapterAction,
+    generation: operation.generation,
+    promise: null,
+  };
+  job.promise = (async () => {
+    const probe = await probeTab(rec);
+    if (!mediaOperationCurrent(operation) || rec.adapterAction !== adapterAction) {
+      return { applied: false, probe: null };
+    }
+    if (!applyProbe(rec, probe, operation)) return { applied: false, probe: null };
+    refreshChrome();
+    return { applied: true, probe };
+  })().finally(() => {
+    if (rec.reprobeJob === job) rec.reprobeJob = null;
+  });
   rec.reprobeJob = job;
   return job.promise;
 }
@@ -1913,7 +2016,7 @@ const documentTransition = (tabId, url) => {
   invalidateIdentity(rec);
   updateRow(rec);
   refreshChrome();
-  void reprobe(rec);
+  void refreshProbe(rec);
 };
 chrome.webNavigation.onCommitted.addListener((info) => {
   if (info.frameId === 0) documentTransition(info.tabId, info.url);
@@ -2002,10 +2105,8 @@ document.addEventListener('keydown', (e) => {
 async function adoptTab(tab) {
   const rec = makeRow(tab);
   reorder();
-  const identityVersion = rec.identityVersion;
-  const probe = await probeTab(rec);
-  if (rows.get(tab.id) !== rec || rec.identityVersion !== identityVersion) return;
-  applyProbe(rec, probe);
+  const { applied } = await refreshProbe(rec);
+  if (!applied) return;
   refreshChrome();
 }
 
@@ -2172,16 +2273,14 @@ async function init() {
   // without media (uninjectable pages, paused-live edge cases).
   await Promise.all(
     [...rows.values()].map(async (rec) => {
-      const identityVersion = rec.identityVersion;
-      const probe = await probeTab(rec);
-      if (rows.get(rec.tab.id) !== rec || rec.identityVersion !== identityVersion) return;
+      const { applied, probe } = await refreshProbe(rec);
+      if (!applied) return;
       const keepWithoutMedia = rec.tab.audible || rec.tab.id === pinnedTabId;
       if (!probe && !keepWithoutMedia) {
         removeRow(rec.tab.id);
         void pruneRecent(rec.tab.id);
         return;
       }
-      applyProbe(rec, probe);
       refreshChrome();
     }),
   );

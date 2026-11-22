@@ -2770,6 +2770,147 @@ async function main() {
       bad('cross-frame / silent-tab section completed', e.message);
     }
 
+    // --- current-primary movement in real Chrome -------------------------------
+    // A finite, generated local video avoids all network media. The row must
+    // re-resolve both frame and element identity, then send every control to B.
+    try {
+      await evalIn(
+        cdp, swSession,
+        `chrome.storage.local.set({ settings: { autoPauseOnOpen: false, badge: true, recentTabs: true } })`,
+        true,
+        'configure current-primary fixture settings',
+      );
+      const primaryTarget = await cdp.send('Target.createTarget', {
+        url: `http://127.0.0.1:${SERVE_PORT}/test/primary-switch.html`,
+      });
+      const primarySession = (await cdp.send('Target.attachToTarget', { targetId: primaryTarget.targetId, flatten: true })).sessionId;
+      await waitSync(() =>
+        evalIn(
+          cdp, primarySession,
+          `!!window.mcpPrimary && mcpPrimary.els.length === 2 && mcpPrimary.els.every(el => Number.isFinite(el.duration) && el.duration >= 2)`,
+        ),
+      );
+      await waitSync(() =>
+        evalIn(
+          cdp, primarySession,
+          `!!window.mcpPrimaryFrame?.() && mcpPrimaryFrame().els[0] && Number.isFinite(mcpPrimaryFrame().els[0].duration) && mcpPrimaryFrame().els[0].duration >= 2`,
+        ),
+      );
+      const primaryTabId = await evalIn(
+        cdp, swSession,
+        `chrome.tabs.query({url:'http://127.0.0.1:8080/test/primary-switch.html'}).then(t => t[0]?.id)`,
+        true,
+        'find current-primary fixture tab',
+      );
+      await seedRecent(primaryTabId);
+      await evalIn(cdp, primarySession, `mcpPrimary.only(0)`, true);
+      const primaryPopup = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
+      const primaryPopupSession = (await cdp.send('Target.attachToTarget', { targetId: primaryPopup.targetId, flatten: true })).sessionId;
+      const primaryRow = (title, inner = 'true') =>
+        `(function(){ const r=[...document.querySelectorAll('.row')].find(x => x.querySelector('.t-title').textContent === ${JSON.stringify(title)}); return r ? (${inner}) : null; })()`;
+      await waitSync(() => evalIn(cdp, primaryPopupSession, primaryRow('Top A')));
+      await evalIn(cdp, primaryPopupSession, primaryRow('Top A', `r.querySelector('.vol-btn').click()`));
+
+      // Same-frame A→B: title, time/rate and controls must leave A together.
+      await evalIn(cdp, primarySession, `mcpPrimarySwitch('top', 1)`, true);
+      const sameSwitch = await waitSync(() =>
+        evalIn(
+          cdp, primaryPopupSession,
+          primaryRow('Top B', `r.querySelector('.rate-readout').textContent === '1.25×' && parseFloat(r.querySelector('.pos').max) >= 2 ? { rate: r.querySelector('.rate-readout').textContent, position: r.querySelector('.pos-readout').textContent } : null`),
+        ),
+      ).catch(() => null);
+      sameSwitch
+        ? ok('current-primary real Chrome: same-frame A→B re-resolves B readouts')
+        : bad('current-primary real Chrome: same-frame A→B re-resolves B readouts', JSON.stringify(await evalIn(cdp, primaryPopupSession, `[...document.querySelectorAll('.row')].map(r => ({ title: r.querySelector('.t-title').textContent, rate: r.querySelector('.rate-readout').textContent, position: r.querySelector('.pos-readout').textContent }))`)));
+
+      await evalIn(cdp, primaryPopupSession, primaryRow('Top B', `(() => { const v=r.querySelector('.vol'); v.value='0.35'; v.dispatchEvent(new Event('input',{bubbles:true})); v.dispatchEvent(new Event('change',{bubbles:true})); })()`));
+      const bVolume = await waitSync(() =>
+        evalIn(cdp, primarySession, `Math.abs(mcpPrimary.els[1].volume - 0.35) < 0.001 && Math.abs(mcpPrimary.els[0].volume - 0.2) < 0.001 ? { b: mcpPrimary.els[1].volume, a: mcpPrimary.els[0].volume } : null`),
+      ).catch(() => null);
+      bVolume
+        ? ok('current-primary real Chrome: volume lands on same-frame B, not A')
+        : bad('current-primary real Chrome: volume lands on same-frame B, not A', JSON.stringify(await evalIn(cdp, primarySession, `mcpPrimary.els.map(el => el.volume)`)));
+
+      await evalIn(cdp, primaryPopupSession, primaryRow('Top B', `(() => { const p=r.querySelector('.pos'); p.value=String(Math.min(2, parseFloat(p.max))); p.dispatchEvent(new Event('input',{bubbles:true})); p.dispatchEvent(new Event('change',{bubbles:true})); })()`));
+      const bSeek = await waitSync(() =>
+        evalIn(cdp, primarySession, `Math.abs(mcpPrimary.els[1].currentTime - 2) < 0.75 && mcpPrimary.els[0].currentTime < 1 ? { b: mcpPrimary.els[1].currentTime, a: mcpPrimary.els[0].currentTime } : null`),
+      ).catch(() => null);
+      bSeek
+        ? ok('current-primary real Chrome: seek lands on same-frame B, not A')
+        : bad('current-primary real Chrome: seek lands on same-frame B, not A', JSON.stringify(await evalIn(cdp, primarySession, `mcpPrimary.els.map(el => el.currentTime)`)));
+
+      await evalGesture(cdp, primaryPopupSession, primaryRow('Top B', `r.querySelector('.pip').click()`));
+      const bPip = await waitSync(() =>
+        evalIn(cdp, primarySession, `document.pictureInPictureElement === mcpPrimary.els[1] ? mcpPrimary.els[1].title : null`),
+      ).catch(() => null);
+      bPip === 'Top B'
+        ? ok('current-primary real Chrome: PiP lands on same-frame B, not A')
+        : bad('current-primary real Chrome: PiP lands on same-frame B, not A', JSON.stringify(await evalIn(cdp, primarySession, `({ pip: document.pictureInPictureElement?.title ?? null, supported: document.pictureInPictureEnabled })`)));
+      await evalGesture(cdp, primaryPopupSession, primaryRow('Top B', `r.querySelector('.pip').click()`));
+      await waitSync(() => evalIn(cdp, primarySession, `document.pictureInPictureElement === null`));
+
+      // Cross-frame B→C: the old top-frame ping discovers paused media, one
+      // full probe finds the playing child, and subsequent commands use its frame.
+      await evalIn(cdp, primarySession, `mcpPrimarySwitch('frame', 0)`, true);
+      const crossSwitch = await waitSync(() =>
+        evalIn(
+          cdp, primaryPopupSession,
+          primaryRow('Frame C', `r.querySelector('.rate-readout').textContent === '1.50×' && parseFloat(r.querySelector('.pos').max) >= 2 ? { rate: r.querySelector('.rate-readout').textContent, position: r.querySelector('.pos-readout').textContent } : null`),
+        ),
+      ).catch(() => null);
+      crossSwitch
+        ? ok('current-primary real Chrome: cross-frame B→C re-resolves child-frame readouts')
+        : bad('current-primary real Chrome: cross-frame B→C re-resolves child-frame readouts', JSON.stringify(await evalIn(cdp, primaryPopupSession, `[...document.querySelectorAll('.row')].map(r => ({ title: r.querySelector('.t-title').textContent, rate: r.querySelector('.rate-readout').textContent, position: r.querySelector('.pos-readout').textContent }))`)));
+
+      await evalIn(cdp, primaryPopupSession, primaryRow('Frame C', `(() => { const v=r.querySelector('.vol'); v.value='0.45'; v.dispatchEvent(new Event('input',{bubbles:true})); v.dispatchEvent(new Event('change',{bubbles:true})); })()`));
+      const cVolume = await waitSync(() =>
+        evalIn(cdp, primarySession, `Math.abs(mcpPrimaryFrame().els[0].volume - 0.45) < 0.001 && Math.abs(mcpPrimary.els[1].volume - 0.35) < 0.001 ? { c: mcpPrimaryFrame().els[0].volume, b: mcpPrimary.els[1].volume } : null`),
+      ).catch(() => null);
+      cVolume
+        ? ok('current-primary real Chrome: volume lands on cross-frame B (C), not old A (B)')
+        : bad('current-primary real Chrome: volume lands on cross-frame B (C), not old A (B)', JSON.stringify(await evalIn(cdp, primarySession, `({ top: mcpPrimary.els.map(el => el.volume), frame: mcpPrimaryFrame().els.map(el => el.volume) })`)));
+
+      await evalIn(cdp, primaryPopupSession, primaryRow('Frame C', `(() => { const p=r.querySelector('.pos'); p.value=String(Math.min(2, parseFloat(p.max))); p.dispatchEvent(new Event('input',{bubbles:true})); p.dispatchEvent(new Event('change',{bubbles:true})); })()`));
+      const cSeek = await waitSync(() =>
+        evalIn(cdp, primarySession, `Math.abs(mcpPrimaryFrame().els[0].currentTime - 2) < 0.75 && mcpPrimary.els[1].currentTime < 3.5 ? { c: mcpPrimaryFrame().els[0].currentTime, b: mcpPrimary.els[1].currentTime } : null`),
+      ).catch(() => null);
+      cSeek
+        ? ok('current-primary real Chrome: seek lands on cross-frame B (C), not old A (B)')
+        : bad('current-primary real Chrome: seek lands on cross-frame B (C), not old A (B)', JSON.stringify(await evalIn(cdp, primarySession, `({ top: mcpPrimary.els.map(el => el.currentTime), frame: mcpPrimaryFrame().els.map(el => el.currentTime) })`)));
+
+      await evalGesture(cdp, primaryPopupSession, primaryRow('Frame C', `r.querySelector('.pip').click()`));
+      const cPip = await waitSync(() =>
+        evalIn(cdp, primarySession, `mcpPrimaryFrame().els[0].ownerDocument.pictureInPictureElement === mcpPrimaryFrame().els[0] ? mcpPrimaryFrame().els[0].title : null`),
+      ).catch(() => null);
+      cPip === 'Frame C'
+        ? ok('current-primary real Chrome: PiP lands on cross-frame B (C)')
+        : bad('current-primary real Chrome: PiP lands on cross-frame B (C)', JSON.stringify(await evalIn(cdp, primarySession, `({ topPip: document.pictureInPictureElement?.title ?? null, framePip: mcpPrimaryFrame().els[0].ownerDocument.pictureInPictureElement?.title ?? null })`)));
+
+      // A replacement node in the same collector slot has a new WeakMap
+      // identity even though it starts playing before the old ping returns.
+      await evalIn(cdp, primarySession, `mcpPrimaryFrame().replace(0, { title: 'Frame D replacement', rate: 1.75 })`, true);
+      const replacement = await waitSync(() =>
+        evalIn(cdp, primaryPopupSession, primaryRow('Frame D replacement', `r.querySelector('.rate-readout').textContent === '1.75×' ? { rate: r.querySelector('.rate-readout').textContent } : null`)),
+      ).catch(() => null);
+      replacement
+        ? ok('current-primary real Chrome: replacement at the same index follows the new element')
+        : bad('current-primary real Chrome: replacement at the same index follows the new element', JSON.stringify(await evalIn(cdp, primaryPopupSession, `[...document.querySelectorAll('.row')].map(r => ({ title: r.querySelector('.t-title').textContent, rate: r.querySelector('.rate-readout').textContent }))`)));
+
+      await evalIn(cdp, primarySession, `mcpPrimaryRemoveAll()`);
+      const noMedia = await waitFor(() =>
+        evalIn(cdp, primaryPopupSession, `document.querySelector('.row .pos').disabled && document.querySelector('.row .pos-readout').textContent === '—' ? 'no media' : null`),
+        10000,
+      ).catch(() => null);
+      noMedia
+        ? ok('current-primary real Chrome: all media removed reconciles to a truthful empty snapshot')
+        : bad('current-primary real Chrome: all media removed reconciles to a truthful empty snapshot', JSON.stringify(await evalIn(cdp, primaryPopupSession, `({ disabled: document.querySelector('.row .pos')?.disabled, position: document.querySelector('.row .pos-readout')?.textContent })`)));
+
+      await cdp.send('Target.closeTarget', { targetId: primaryPopup.targetId });
+      await cdp.send('Target.closeTarget', { targetId: primaryTarget.targetId });
+    } catch (e) {
+      bad('current-primary real Chrome section completed', e.message);
+    }
+
     // summary
     const failed = results.filter((r) => !r.pass).length;
     console.log(`\n${results.length - failed}/${results.length} e2e assertions passed`);
