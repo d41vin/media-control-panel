@@ -145,12 +145,35 @@ async function main() {
     });
     const cdp = new Cdp(ws);
 
-    const sw = await waitFor(async () => {
+    let loadedId;
+    try {
+      loadedId = await ensureExtension((method, params) => cdp.send(method, params), EXT);
+    } catch (error) {
+      throw new Error(`capture setup [load unpacked extension]: ${error.message}`);
+    }
+    const expectedWorkerUrl = loadedId ? `chrome-extension://${loadedId}/background.js` : null;
+    let sw;
+    try {
+      sw = await waitFor(async () => {
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        return targetInfos.find((t) => t.type === 'service_worker' &&
+          (expectedWorkerUrl ? t.url === expectedWorkerUrl : t.url.endsWith('/background.js')));
+      }, 30000);
+    } catch (error) {
       const { targetInfos } = await cdp.send('Target.getTargets');
-      return targetInfos.find((t) => t.type === 'service_worker' && t.url.endsWith('/background.js'));
-    }, 30000);
-    const extId = new URL(sw.url).host;
-    const swSession = (await cdp.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true })).sessionId;
+      const targets = targetInfos.slice(0, 12).map((t) => `${t.type} | ${t.url}`).join('\n  ');
+      throw new Error(
+        `capture setup [extension worker discovery${expectedWorkerUrl ? `: ${expectedWorkerUrl}` : ''}]: ${error.message}; targets:\n  ${targets}`,
+      );
+    }
+    const extId = loadedId ?? new URL(sw.url).host;
+    console.log(`extension loaded: ${extId}; worker: ${sw.url}`);
+    let swSession;
+    try {
+      swSession = (await cdp.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true })).sessionId;
+    } catch (error) {
+      throw new Error(`capture setup [attach extension worker ${sw.url}]: ${error.message}`);
+    }
 
     // media fixture, quiet, playing — this is the VIEWED tab
     const media = await cdp.send('Target.createTarget', {
@@ -160,7 +183,17 @@ async function main() {
     await waitFor(() => evalIn(cdp, mediaSession, `!!document.querySelector('audio')`));
     await evalIn(cdp, mediaSession, `(() => { const a = document.querySelector('audio'); a.volume = 0.15; return a.play().then(() => 'played').catch(e => 'blocked: ' + e.name); })()`, true);
     await sleep(400);
-    const mediaTabId = await evalIn(cdp, swSession, `chrome.tabs.query({url:'http://127.0.0.1:8080/*'}).then(t => t[0].id)`, true);
+    const mediaTabId = await evalIn(
+      cdp,
+      swSession,
+      `chrome.tabs.query({url:'http://127.0.0.1:8080/*'}).then((tabs) => {
+         if (!tabs[0] || typeof tabs[0].id !== 'number') {
+           throw new Error('capture setup [media tab query]: no matching tab with an id (matches=' + tabs.length + ')');
+         }
+         return tabs[0].id;
+       })`,
+      true,
+    );
     console.log(`media tab: ${mediaTabId} (viewed, playing)`);
 
     // open the REAL action popup (openPopup needs a focused window)
