@@ -1785,6 +1785,106 @@ async function main() {
       : bad('slider increments: volume 0–100 % in 5 % steps, boost 100–600 % in 10 % steps', JSON.stringify(sliderSteps));
     await evalIn(cdp, popupSession2, `document.activeElement.blur()`); // release dragGuard
 
+    // One real-Chrome parity case: an actually unloaded audio element has a
+    // disabled seek UI, refuses both low-level writes, and owns no card-arrow
+    // shortcut. This is a fresh tab/popup so the rest of the suite is untouched.
+    {
+      const unknownTarget = await cdp.send('Target.createTarget', {
+        url: `http://127.0.0.1:${SERVE_PORT}/test/media-audio.html?keyboard-unknown=1`,
+      });
+      const unknownSession = (await cdp.send('Target.attachToTarget', { targetId: unknownTarget.targetId, flatten: true })).sessionId;
+      await waitFor(() => evalIn(cdp, unknownSession, `!!document.querySelector('audio')`));
+      await evalIn(
+        cdp,
+        unknownSession,
+        `(() => {
+          document.title = 'Keyboard unknown duration parity';
+          const a = document.querySelector('audio');
+          a.pause();
+          a.removeAttribute('src');
+          a.load();
+        })()`,
+      );
+      await waitFor(() =>
+        evalIn(cdp, unknownSession, `(() => { const a = document.querySelector('audio'); return Number.isNaN(a.duration) && a.readyState === 0; })()`),
+      );
+      const unknownTabId = await evalIn(
+        cdp,
+        swSession,
+        `chrome.tabs.query({url:'http://127.0.0.1:8080/*'}).then(ts => ts.find(t => (t.url || '').includes('keyboard-unknown=1'))?.id)`,
+        true,
+      );
+      await seedRecent(unknownTabId);
+      const unknownPopup = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
+      const unknownPopupSession = (await cdp.send('Target.attachToTarget', { targetId: unknownPopup.targetId, flatten: true })).sessionId;
+      await waitFor(() =>
+        evalIn(
+          cdp,
+          unknownPopupSession,
+          `(() => {
+            const r = [...document.querySelectorAll('.row')].find(x => x.querySelector('.t-title').textContent === 'Keyboard unknown duration parity');
+            return r && !r.querySelector('.rate-dec').disabled && r.querySelector('.pos-readout').textContent === '—';
+          })()`,
+        ),
+      );
+      await evalIn(
+        cdp,
+        unknownPopupSession,
+        `[...document.querySelectorAll('.row')].find(r => r.querySelector('.t-title').textContent === 'Keyboard unknown duration parity').querySelector('.play').focus()`,
+      );
+      for (const [key, vk] of [['ArrowLeft', 37], ['ArrowRight', 39]]) {
+        for (const type of ['keyDown', 'keyUp']) {
+          await cdp.send(
+            'Input.dispatchKeyEvent',
+            { type, key, code: key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk },
+            unknownPopupSession,
+          );
+        }
+      }
+      await sleep(180);
+      const lowLevel = await evalIn(
+        cdp,
+        unknownPopupSession,
+        `(async () => {
+          const { pageSeekBy, pageSeekTo } = await import('./lib/page.js');
+          const call = async (func, args) => (await chrome.scripting.executeScript({
+            target: { tabId: ${unknownTabId}, frameIds: [0] }, func, args: [args],
+          }))[0]?.result;
+          return { by: await call(pageSeekBy, { seconds: 10 }), to: await call(pageSeekTo, { time: 30 }) };
+        })()`,
+        true,
+      );
+      const parity = await evalIn(
+        cdp,
+        unknownPopupSession,
+        `(() => {
+          const r = [...document.querySelectorAll('.row')].find(x => x.querySelector('.t-title').textContent === 'Keyboard unknown duration parity');
+          return {
+            posDisabled: r.querySelector('.pos').disabled,
+            backDisabled: r.querySelector('.back10').disabled,
+            forwardDisabled: r.querySelector('.fwd10').disabled,
+            readout: r.querySelector('.pos-readout').textContent,
+            live: r.querySelector('.card-timeline').classList.contains('live'),
+          };
+        })()`,
+      );
+      parity.time = await evalIn(cdp, unknownSession, `document.querySelector('audio').currentTime`);
+      parity.by = lowLevel?.by;
+      parity.to = lowLevel?.to;
+      await cdp.send('Target.closeTarget', { targetId: unknownPopup.targetId });
+      await cdp.send('Target.closeTarget', { targetId: unknownTarget.targetId });
+      await evalIn(
+        cdp,
+        swSession,
+        `chrome.storage.session.get('recent').then(s => chrome.storage.session.set({ recent: (s.recent ?? []).filter(id => id !== ${unknownTabId}) }))`,
+        true,
+      );
+      parity.posDisabled && parity.backDisabled && parity.forwardDisabled && parity.readout === '—' && !parity.live &&
+      parity.time === 0 && parity.by?.acted === false && parity.to?.acted === false
+        ? ok('real Chrome parity: unloaded metadata disables slider, ±10 and focused-card arrows without a write')
+        : bad('real Chrome parity: unloaded metadata disables slider, ±10 and focused-card arrows without a write', JSON.stringify(parity));
+    }
+
     } catch (e) {
       bad('exclusive / seek / volume / global / mute / two-way-sync / adapters / keyboard section completed', e.message);
     }

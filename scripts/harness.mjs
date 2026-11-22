@@ -888,6 +888,138 @@ async function main() {
            record('steadySingleFramePing', steady, quietCalls);
          }
 
+         // Focused-card arrows share the seek controls' LIVE/loading
+         // boundaries. The finite fixture has a stale paused LIVE element
+         // before its playing primary, proving the guard follows primaryOfProbe.
+         {
+           const { pageSeekBy, pageSeekTo } = await import('../extension/lib/page.js');
+           const addKeyboard = async (title, duration, { readyState = 4, staleLive = false } = {}) => {
+             const current = { tag: 'VIDEO', playing: staleLive, title, time: 20, duration: 200, readyState, volume: 0.2, rate: 1 };
+             const elements = staleLive
+               ? [{ tag: 'VIDEO', playing: false, title: 'Keyboard stale LIVE', time: 5, duration: Infinity, volume: 0.2, rate: 1 }, current]
+               : [{ ...current, duration }];
+             const tab = chrome._mock.addTab({
+               title,
+               url: 'https://example.com/' + title.toLowerCase().replace(/\s+/g, '-'),
+               muted: true,
+               elements,
+             });
+             chrome._mock.fireUpdated(tab.id, { audible: true });
+             const seekable = Number.isFinite(duration) && duration >= 0;
+             await until(() => {
+               const candidate = rowFor(title);
+               return candidate && !candidate.querySelector('.rate-dec').disabled &&
+                 candidate.querySelector('.back10').disabled === !seekable ? candidate : null;
+             }, title + ' probe');
+             return { tab, row: rowFor(title), el: tab._elements.at(-1), stale: staleLive ? tab._elements[0] : null };
+           };
+           const inject = async (tab, func, args) => {
+             const results = await chrome.scripting.executeScript({
+               target: { tabId: tab.id, frameIds: [0] }, func, args: [args],
+             });
+             return results[0]?.result;
+           };
+           const press = (row, key) => {
+             row.querySelector('.play').focus();
+             const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+             document.dispatchEvent(event);
+             return event.defaultPrevented;
+           };
+           const seekCallCount = (tab) => chrome._mock.scriptingCalls.filter((call) =>
+             call.target.tabId === tab.id && (call.func === 'pageSeekBy' || call.func === 'pageSeekTo')).length;
+
+           const live = await addKeyboard('Keyboard LIVE', Infinity);
+           const liveCalls = seekCallCount(live.tab);
+           const liveKeys = [press(live.row, 'ArrowLeft'), press(live.row, 'ArrowRight')];
+           record('keyboardLiveRefused', live.el.currentTime === 20 && seekCallCount(live.tab) === liveCalls &&
+             liveKeys.every((prevented) => !prevented) && live.row.querySelector('.back10').disabled &&
+             live.row.querySelector('.fwd10').disabled && live.row.querySelector('.card-timeline').classList.contains('live'),
+             { time: live.el.currentTime, prevented: liveKeys, calls: seekCallCount(live.tab) - liveCalls });
+           const liveResults = [
+             await inject(live.tab, pageSeekBy, { seconds: -10 }),
+             await inject(live.tab, pageSeekBy, { seconds: 10 }),
+             await inject(live.tab, pageSeekTo, { time: 30 }),
+           ];
+           record('pageLiveRefused', liveResults.every((result) => result?.acted === false) && live.el.currentTime === 20,
+             { results: liveResults, time: live.el.currentTime });
+
+           const unknown = await addKeyboard('Keyboard metadata unloaded', NaN, { readyState: 0 });
+           const unknownCalls = seekCallCount(unknown.tab);
+           const unknownKeys = [press(unknown.row, 'ArrowLeft'), press(unknown.row, 'ArrowRight')];
+           record('keyboardUnknownRefused', unknown.el.currentTime === 20 && seekCallCount(unknown.tab) === unknownCalls &&
+             unknownKeys.every((prevented) => !prevented) && unknown.row.querySelector('.pos').disabled &&
+             unknown.row.querySelector('.back10').disabled && unknown.row.querySelector('.fwd10').disabled &&
+             unknown.row.querySelector('.pos-readout').textContent === '—' &&
+             !unknown.row.querySelector('.card-timeline').classList.contains('live'),
+             { time: unknown.el.currentTime, prevented: unknownKeys, calls: seekCallCount(unknown.tab) - unknownCalls,
+               readout: unknown.row.querySelector('.pos-readout').textContent });
+           const unknownResults = [];
+           for (const duration of [NaN, null, -1]) {
+             unknown.el.duration = duration;
+             for (const [func, args] of [[pageSeekBy, { seconds: -10 }], [pageSeekBy, { seconds: 10 }], [pageSeekTo, { time: 30 }]]) {
+               const result = await inject(unknown.tab, func, args);
+               unknownResults.push({ duration: String(duration), func: func.name, acted: result?.acted });
+             }
+           }
+           record('pageUnknownRefused', unknownResults.every((result) => result.acted === false) && unknown.el.currentTime === 20,
+             { results: unknownResults, time: unknown.el.currentTime });
+
+           const finite = await addKeyboard('Keyboard finite primary', 200, { staleLive: true });
+           finite.el.currentTime = 20;
+           const finiteCalls = seekCallCount(finite.tab);
+           const finiteKeys = [press(finite.row, 'ArrowRight'), press(finite.row, 'ArrowLeft')];
+           const finiteKeyboardCalls = chrome._mock.scriptingCalls.filter((call) =>
+             call.target.tabId === finite.tab.id && call.func === 'pageSeekBy').slice(-2);
+           record('keyboardFinitePrimary', finite.el.currentTime === 20 && finite.stale.currentTime === 5 &&
+             finiteKeys.every(Boolean) && finiteKeyboardCalls.length === 2 &&
+             finiteKeyboardCalls.every((call, index) => call.args[0].seconds === (index === 0 ? 10 : -10) &&
+               JSON.stringify(call.target.frameIds) === '[0]' && !call.target.allFrames),
+             { time: finite.el.currentTime, staleTime: finite.stale.currentTime, prevented: finiteKeys,
+               calls: finiteKeyboardCalls, added: seekCallCount(finite.tab) - finiteCalls });
+
+           finite.stale.isConnected = false;
+           finite.el.pause();
+           const injectFinite = async (func, args) => {
+             finite.el.play();
+             const result = await inject(finite.tab, func, args);
+             finite.el.pause();
+             return result;
+           };
+           const finiteByForward = await injectFinite(pageSeekBy, { seconds: 10 });
+           const finiteByBack = await injectFinite(pageSeekBy, { seconds: -10 });
+           const finiteTo = await injectFinite(pageSeekTo, { time: 45 });
+           record('finiteSeekCommands', finiteByForward?.acted === true && finiteByBack?.acted === true && finiteTo?.acted === true &&
+             finite.el.currentTime === 45 && finite.stale.currentTime === 5,
+             { byForward: finiteByForward, byBack: finiteByBack, to: finiteTo,
+               time: finite.el.currentTime, staleTime: finite.stale.currentTime });
+
+           finite.el.currentTime = 20;
+           const slider = finite.row.querySelector('.pos');
+           slider.focus();
+           const sliderCalls = seekCallCount(finite.tab);
+           const sliderKeys = ['ArrowLeft', 'ArrowRight'].map((key) => {
+             const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+             document.dispatchEvent(event);
+             return event.defaultPrevented;
+           });
+           record('sliderOwnsArrows', document.activeElement === slider && finite.el.currentTime === 20 &&
+             seekCallCount(finite.tab) === sliderCalls && sliderKeys.every((prevented) => !prevented),
+             { focused: document.activeElement.className, time: finite.el.currentTime,
+               calls: seekCallCount(finite.tab) - sliderCalls, prevented: sliderKeys });
+
+           let rejectedWrites = 0;
+           Object.defineProperty(finite.el, 'currentTime', {
+             configurable: true,
+             get: () => 20,
+             set: () => { rejectedWrites++; throw new Error('fixture rejected currentTime write'); },
+           });
+           const invalidBy = await inject(finite.tab, pageSeekBy, { seconds: 10 });
+           const invalidTo = await inject(finite.tab, pageSeekTo, { time: 30 });
+           record('invalidNativeWritesRefused', invalidBy?.acted === false && invalidTo?.acted === false &&
+             finite.el.currentTime === 20 && rejectedWrites === 2,
+             { by: invalidBy, to: invalidTo, rejectedWrites, time: finite.el.currentTime });
+         }
+
          // 8/9. Replacement at the same collector index is still a new media
          // identity. Removing all media follows the established miss threshold
          // and produces one truthful no-media reconciliation.
@@ -919,7 +1051,10 @@ async function main() {
       'oldPingNewPingVolume', 'oldPingNewPingAdapter', 'delayedMainAfterQuickMute',
       'sameMillisecondCommand', 'oldProbeAfterNavigation', 'sameFrameAtoB',
       'sameFrameControlsOnB', 'crossFrameAtoB', 'crossFrameControlsOnB',
-      'steadySingleFramePing', 'elementReplacement', 'noMediaReprobe',
+      'steadySingleFramePing', 'keyboardLiveRefused', 'pageLiveRefused',
+      'keyboardUnknownRefused', 'pageUnknownRefused', 'keyboardFinitePrimary',
+      'finiteSeekCommands', 'sliderOwnsArrows', 'invalidNativeWritesRefused',
+      'elementReplacement', 'noMediaReprobe',
     ];
     const racesOk = races?.cases && expectedRaces.every((name) => races.cases[name] === true);
     if (!racesOk) {
@@ -928,6 +1063,7 @@ async function main() {
     } else {
       console.log('  ok  popup deferred races: old ping/probe/MAIN responses lose, same-ms commands win, adapter reconciliation composes');
       console.log('  ok  popup current primary: same/cross-frame A→B, replacement/no-media, volume/seek/PiP on B, single-frame steady ping');
+      console.log('  ok  popup keyboard seek boundaries: LIVE/unknown refuse, finite primary ±10 works, sliders own arrows, invalid writes refuse');
     }
 
     // let any async fallout surface

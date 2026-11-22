@@ -2094,7 +2094,8 @@ document.addEventListener('keydown', (e) => {
     focusPlay(recs[recs.length - 1]);
   } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !onInput && idx !== -1) {
     const rec = recs[idx];
-    if (rec.probe) {
+    const element = primaryOfProbe(rec.probe)?.element;
+    if (element && Number.isFinite(element.duration) && element.duration >= 0) {
       e.preventDefault();
       void exec(rec, pageSeekBy, { seconds: e.key === 'ArrowRight' ? 10 : -10 });
       setTimeout(() => void pingNow(rec), 120);

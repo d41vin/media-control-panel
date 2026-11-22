@@ -327,7 +327,7 @@ export function pagePause() {
   return { paused: playing.length };
 }
 
-/** Seek the primary element. Clamped; refused on live streams. */
+/** Seek the primary element. Clamped; refused on live/unknown-duration media. */
 export function pageSeekTo({ time }) {
   const els = (() => {
     // root worklist: every open shadow root is another root to search, so
@@ -353,10 +353,10 @@ export function pageSeekTo({ time }) {
     return found;
   })();
   const el = els.find((m) => !m.paused && !m.ended) || els[0];
-  if (!el || el.duration === Infinity) return { acted: false };
-  // duration can be -1/NaN before metadata loads — seek unclamped rather
-  // than compute a negative currentTime (which throws)
-  const max = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
+  // NaN/null/negative sentinels mean metadata is unavailable; Infinity is LIVE.
+  // Zero remains a finite duration and retains the previous unclamped behavior.
+  if (!el || !Number.isFinite(el.duration) || el.duration < 0) return { acted: false };
+  const max = el.duration > 0 ? el.duration : Infinity;
   try {
     el.currentTime = Math.min(Math.max(0, time), max);
   } catch {
@@ -390,8 +390,8 @@ export function pageSeekBy({ seconds }) {
     return found;
   })();
   const el = els.find((m) => !m.paused && !m.ended) || els[0];
-  if (!el) return { acted: false };
-  const max = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
+  if (!el || !Number.isFinite(el.duration) || el.duration < 0) return { acted: false };
+  const max = el.duration > 0 ? el.duration : Infinity;
   try {
     el.currentTime = Math.min(Math.max(0, el.currentTime + seconds), max);
   } catch {
