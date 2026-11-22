@@ -24,6 +24,7 @@
       ? '../extension/lib/'
       : '../lib/';
     const { fmtSpeed } = await import(extBase + 'speed.js');
+    const { installSpeedManager } = await import(extBase + 'manager.js');
     const { pageProbe } = await import(extBase + 'page.js');
     const { adapterFor } = await import(extBase + 'adapters.js');
 
@@ -1361,6 +1362,93 @@
           .slice(tab1FrameInstalls)
           .map((c) => c.target),
       )}`);
+
+    // A held frame install captures A, then a newer page command chooses B.
+    // Storage proves B was dispatched before the old injection is released;
+    // the manager must finish on B rather than accepting the older rev.
+    delete window.__mcpSpeed;
+    const raceTab = mock.addTab({
+      title: 'Ordered frame install target',
+      url: 'https://frames.example/watch',
+      frames: [
+        { frameId: 0, elements: [{ tag: 'VIDEO', playing: true, time: 0, duration: 300 }] },
+        { frameId: 3, elements: [{ tag: 'VIDEO', playing: true, time: 0, duration: 300 }] },
+      ],
+    });
+    const raceId = raceTab.id;
+    const raceTop = raceTab._frames.get(0)._elements[0];
+    await until(() => mock.scriptingCalls.some(
+      (c) => c.func === 'installSpeedManager' && c.target.tabId === raceId && c.args?.[0]?.rate === 2,
+    ));
+    mock.fireCommitted(raceId, 'https://frames.example/watch', 'doc-race-top');
+    mock.fireMessage({ type: 'mcp-speed-page', tabId: raceId, rate: 1.5 });
+    await until(async () =>
+      (await chrome.storage.session.get('speedOverrides')).speedOverrides?.[raceId]?.rate === 1.5 &&
+      Math.abs(raceTop.playbackRate - 1.5) < 1e-9,
+    );
+    const revAfterFrameA = await curRev(raceId);
+    const deferredAtA = mock.deferNextExecuteScript(raceId, 'installSpeedManager');
+    mock.fireFrameCommitted(raceId, 3, 'https://embed.example/a', 'doc-race-frame-a');
+    await until(() => (mock._deferLog ?? []).some((entry) => entry.tabId === raceId));
+    const heldFrameA = [...mock.scriptingCalls].reverse().find(
+      (c) => c.func === 'installSpeedManager' && c.target.tabId === raceId,
+    );
+    assert('the held subframe injection captured the older page policy',
+      heldFrameA?.target.frameIds?.[0] === 3 &&
+        heldFrameA.args?.[0]?.rate === 1.5 && heldFrameA.args?.[0]?.rev === revAfterFrameA,
+      `held=${JSON.stringify(heldFrameA)}`);
+    mock.fireMessage({ type: 'mcp-speed-page', tabId: raceId, rate: 2.75 });
+    await until(async () => {
+      const state = await chrome.storage.session.get(['speedOverrides', 'speedRevs']);
+      return state.speedOverrides?.[raceId]?.rate === 2.75 &&
+        state.speedRevs?.[raceId] > revAfterFrameA;
+    });
+    deferredAtA.release();
+    const staleFrameSettled = await until(() =>
+      Math.abs(raceTop.playbackRate - 2.75) < 1e-9 &&
+      window.__mcpSpeed?.expected === 2.75 && window.__mcpSpeed?.rev > revAfterFrameA,
+    );
+    assert('a delayed subframe install cannot roll back a newer page-speed command',
+      staleFrameSettled === true,
+      `rate=${raceTop.playbackRate} manager=${JSON.stringify({ expected: window.__mcpSpeed?.expected, rev: window.__mcpSpeed?.rev })}`);
+
+    // Same-rev global changes need queue ordering, not a global rev bump. Hold
+    // a frame install at 2×, fan out 3×, then release it: 3× must stay final.
+    mock.fireMessage({ type: 'mcp-speed-reset', tabId: raceId });
+    await until(async () =>
+      !((await chrome.storage.session.get('speedOverrides')).speedOverrides?.[raceId]) &&
+      Math.abs(raceTop.playbackRate - 2) < 1e-9,
+    );
+    const revBeforeSameRevGlobal = await curRev(raceId);
+    const deferredGlobal = mock.deferNextExecuteScript(raceId, 'installSpeedManager');
+    mock.fireFrameCommitted(raceId, 3, 'https://embed.example/global-old', 'doc-race-global-old');
+    await until(() => (mock._deferLog ?? []).filter((entry) => entry.tabId === raceId).length >= 2);
+    await chrome.storage.local.set({ speed: 3 });
+    await new Promise((r) => setTimeout(r, 100)); // let an unqueued fan-out expose the old race
+    deferredGlobal.release();
+    const sameRevSettled = await until(() =>
+      Math.abs(raceTop.playbackRate - 3) < 1e-9 && window.__mcpSpeed?.expected === 3,
+    );
+    assert('same-rev global fan-out is ordered after the held frame install',
+      sameRevSettled === true && (await curRev(raceId)) === revBeforeSameRevGlobal,
+      `rate=${raceTop.playbackRate} rev=${await curRev(raceId)} expectedRev=${revBeforeSameRevGlobal}`);
+
+    // The frame queue must own only the frame-scoped attempt. Its transient
+    // fallback schedules (never recursively awaits) the whole-tab raw queue.
+    const callsBeforeFrameFallback = mock.scriptingCalls.length;
+    mock.failNextExecuteScript(raceId, 'temporary frame injection failure');
+    mock.fireFrameCommitted(raceId, 3, 'https://embed.example/fallback', 'doc-race-fallback');
+    const frameFallback = await until(() =>
+      mock.scriptingCalls.slice(callsBeforeFrameFallback).some(
+        (c) => c.func === 'installSpeedManager' && c.target.tabId === raceId && c.target.allFrames === true,
+      ),
+    );
+    assert('transient frame-injection fallback reaches the whole-tab queue without deadlock',
+      frameFallback === true,
+      `calls=${JSON.stringify(mock.scriptingCalls.slice(callsBeforeFrameFallback).map((c) => c.target))}`);
+
+    await chrome.tabs.remove(raceId);
+    delete window.__mcpSpeed;
     await chrome.storage.local.set({ speed: 1 });
     await until(async () => ((await chrome.storage.session.get('speedManaged')).speedManaged ?? []).length === 0);
 
@@ -1405,6 +1493,47 @@
       `fan-out passes during the burst=${burstPasses}`);
     await chrome.storage.local.set({ speed: 1 });
     await until(async () => ((await chrome.storage.session.get('speedManaged')).speedManaged ?? []).length === 0);
+
+    // Direct serialized-manager checks isolate the existing-manager guard from
+    // background queue ordering. Lower revs are ignored; equal/newer revs stay
+    // idempotent updates and return the resulting current expectation.
+    const directTab = mock.addTab({
+      title: 'Manager revision guard target',
+      url: 'https://manager.example/watch',
+      elements: [{ tag: 'VIDEO', playing: true, time: 0, duration: 300 }],
+    });
+    delete window.__mcpSpeed;
+    const directElement = directTab._elements[0];
+    await chrome.scripting.executeScript({
+      target: { tabId: directTab.id, frameIds: [0] },
+      func: installSpeedManager,
+      args: [{ rate: 2, adoptForeign: false, rev: 5 }],
+    });
+    const staleManagerResult = (await chrome.scripting.executeScript({
+      target: { tabId: directTab.id, frameIds: [0] },
+      func: installSpeedManager,
+      args: [{ rate: 1.25, adoptForeign: false, rev: 4 }],
+    }))[0].result;
+    assert('an existing manager rejects a lower-rev installation without applying it',
+      staleManagerResult?.expected === 2 && window.__mcpSpeed?.rev === 5 &&
+        Math.abs(directElement.playbackRate - 2) < 1e-9,
+      `result=${JSON.stringify(staleManagerResult)} rate=${directElement.playbackRate} managerRev=${window.__mcpSpeed?.rev}`);
+    const equalManagerResult = (await chrome.scripting.executeScript({
+      target: { tabId: directTab.id, frameIds: [0] },
+      func: installSpeedManager,
+      args: [{ rate: 2.5, adoptForeign: false, rev: 5 }],
+    }))[0].result;
+    const newerManagerResult = (await chrome.scripting.executeScript({
+      target: { tabId: directTab.id, frameIds: [0] },
+      func: installSpeedManager,
+      args: [{ rate: 2.75, adoptForeign: false, rev: 6 }],
+    }))[0].result;
+    assert('equal and newer manager installations remain idempotent live-policy updates',
+      equalManagerResult?.expected === 2.5 && newerManagerResult?.expected === 2.75 &&
+        window.__mcpSpeed?.rev === 6 && Math.abs(directElement.playbackRate - 2.75) < 1e-9,
+      `equal=${JSON.stringify(equalManagerResult)} newer=${JSON.stringify(newerManagerResult)} rate=${directElement.playbackRate}`);
+    await chrome.tabs.sendMessage(directTab.id, { type: 'mcp-speed-disconnect' });
+    await chrome.tabs.remove(directTab.id);
 
     // --- report ------------------------------------------------------------------
     for (const { name, ok, detail } of results) {
