@@ -37,6 +37,10 @@ const bad = (name, detail) => {
   results.push({ name, pass: false, detail });
   console.log(`FAIL  ${name}  — ${detail}`);
 };
+const skip = (name, reason) => {
+  results.push({ name, skip: true, reason });
+  console.log(`SKIP  ${name}  — ${reason}`);
+};
 const note = (msg) => console.log(`  ..  ${msg}`);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -273,6 +277,7 @@ async function main() {
     if (!AUDIBLE_OK) {
       note('tab audibility not reported in this environment — audible-event assertions will be gated');
     }
+    const audibleSkipReason = `Chrome did not report tab audibility for playing local media; this is an environment gate, not a passing audible-event result. Release check: ${HEADED ? 'repeat with working browser audibility/manual badge checks' : 'npm run e2e:headed'}.`;
     // The recent list is a real popup detection path: seeding the media tab
     // keeps detection working even without audible events (the popup probes
     // candidates and keeps only tabs that really hold media).
@@ -432,15 +437,16 @@ async function main() {
       await waitFor(() => evalIn(cdp, popupSession, `document.querySelectorAll('.row').length === 2`));
       ok('second media tab adopted while the popup is open');
     } else {
-      // no audible events in this environment: seed the recent list and
-      // reload — the popup's candidate model must still find the tab
+      skip('second media tab adopted while the popup is open', audibleSkipReason);
+      // Fallback only: seed the recent list and reload. This still asserts
+      // probe-driven discovery, but is not equivalent to live audible adoption.
       const media2TabId = await evalIn(
         cdp, swSession, `chrome.tabs.query({url:'http://127.0.0.1:8080/*'}).then(t => t.map(x => x.id))`, true,
       );
       for (const id of media2TabId ?? []) await seedRecent(id);
       await evalIn(cdp, popupSession, `location.reload()`);
       await waitFor(() => evalIn(cdp, popupSession, `document.querySelectorAll('.row').length === 2`));
-      note('second media tab adopted via reload (live audible-event adoption needs audibility reporting)');
+      ok('second media tab discovered via recent-list reload (fallback; live audible adoption skipped)');
     }
 
     await evalIn(
@@ -710,7 +716,9 @@ async function main() {
       await evalIn(cdp, popupSession, `location.reload()`);
     }
     await waitFor(() => evalIn(cdp, popupSession, `document.querySelectorAll('.row').length === 2`));
-    ok('both media tabs listed (two rows)');
+    ok(AUDIBLE_OK
+      ? 'both media tabs listed (two rows)'
+      : 'both media tabs listed after recent-list reload (fallback; live audible adoption not claimed)');
 
     // B: page override via its card stepper
     await evalIn(cdp, popupSession, `${row(1)}.querySelector('.rate-inc').click()`);
@@ -911,7 +919,8 @@ async function main() {
       await waitFor(() => evalIn(cdp, swSession, `chrome.action.getBadgeText({}).then(t => t === '')`));
       ok('badge clears when nothing plays');
     } else {
-      note('badge assertions skipped: tab audibility not reported here (badge logic is tabs.query({audible}) — covered when audibility works)');
+      skip('badge shows playing-tab count (1)', audibleSkipReason);
+      skip('badge clears when nothing plays', audibleSkipReason);
     }
 
     // --- pin target (overflow menu) ------------------------------------------------
@@ -2148,11 +2157,20 @@ async function main() {
         errDocClosed
           ? ok('failed capture releases the offscreen document (no lingering pipeline doc)')
           : bad('failed capture releases the offscreen document (no lingering pipeline doc)', 'offscreen document survived a failed startup');
-        note(
-          HEADED
-            ? 'real capture was refused even headed on this build — manual checklist item (CHECKLIST #59d)'
-            : 'real capture/audibility could not be exercised in headless — run `npm run e2e:headed` for the active-boost assertions, or the manual checklist',
-        );
+        const captureSkipReason = HEADED
+          ? 'the browser refused real tab capture; active-pipeline coverage remains unexecuted. Release check: npm run verify-capture and manual CHECKLIST #59d.'
+          : 'headless capture/audibility did not establish an active pipeline; active-pipeline coverage remains unexecuted. Release check: npm run e2e:headed, npm run verify-capture, or manual CHECKLIST #59d.';
+        for (const name of [
+          'boost capture established — chip shows 250% truthfully',
+          'offscreen audio document created for the boost pipeline',
+          'boost session state is truthful (active)',
+          'gain slider updates the running pipeline (no duplicate offscreen doc)',
+          'popup close leaves the active boost running (offscreen owns it)',
+          'reopened popup restores the active boost state from session',
+          'reset to 100% releases capture + offscreen document',
+        ]) {
+          skip(name, captureSkipReason);
+        }
       } else {
         bad('boost reaches a truthful terminal state (active or error)', `outcome=${boostOutcome}`);
       }
@@ -2242,7 +2260,13 @@ async function main() {
 
     await cdp.send('Target.closeTarget', { targetId: settingsPopup.targetId });
     await evalIn(cdp, mediaSession, `document.querySelectorAll('audio')[0].play()`);
-    await waitFor(() => evalIn(cdp, swSession, `chrome.action.getBadgeText({}).then(t => t === '1')`));
+    if (AUDIBLE_OK) {
+      await waitFor(() => evalIn(cdp, swSession, `chrome.action.getBadgeText({}).then(t => t === '1')`));
+    } else {
+      // Badge state is environmental here, but auto-pause is fully computable:
+      // keep its candidate discoverable and execute the playback assertion.
+      await seedRecent(mediaTabId);
+    }
     const popup3 = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
     const popupSession3 = (await cdp.send('Target.attachToTarget', { targetId: popup3.targetId, flatten: true })).sessionId;
     await waitFor(() => evalIn(cdp, mediaSession, `document.querySelectorAll('audio')[0].paused`));
@@ -2293,7 +2317,8 @@ async function main() {
       await waitFor(() => evalIn(cdp, swSession, `chrome.action.getBadgeText({}).then(t => t === '1')`));
       ok('badge toggle on restores the badge');
     } else {
-      note('badge-toggle assertions skipped: tab audibility not reported here');
+      skip('badge toggle off clears the badge immediately', audibleSkipReason);
+      skip('badge toggle on restores the badge', audibleSkipReason);
     }
     await cdp.send('Target.closeTarget', { targetId: audibleTab.targetId });
 
@@ -3276,9 +3301,24 @@ async function main() {
       bad('current-primary real Chrome section completed', e.message);
     }
 
-    // summary
-    const failed = results.filter((r) => !r.pass).length;
-    console.log(`\n${results.length - failed}/${results.length} e2e assertions passed`);
+    // summary: environmental skips are never passes and never make the exit
+    // nonzero by themselves. Enumerate them again here so a shortened log
+    // cannot make reduced coverage look equivalent to a complete run.
+    const passed = results.filter((r) => r.pass === true).length;
+    const failed = results.filter((r) => r.pass === false).length;
+    const skipped = results.filter((r) => r.skip === true);
+    console.log(`\nE2E summary: PASS=${passed} FAIL=${failed} SKIP=${skipped.length} TOTAL=${results.length}`);
+    if (skipped.length) {
+      console.log('REDUCED COVERAGE — the following named checks were not executed:');
+      for (const r of skipped) console.log(`  SKIP ${r.name} — ${r.reason}`);
+    } else {
+      console.log('All recorded E2E checks executed without environmental skips.');
+    }
+    if (!HEADED) console.log('RELEASE CHECK NOT EXECUTED: npm run e2e:headed (headed audible/capture acceptance).');
+    if (skipped.some((r) => r.name.includes('boost') || r.name.includes('offscreen') || r.name.includes('capture'))) {
+      console.log('RELEASE CHECK NOT EXECUTED: active capture/audibility acceptance — npm run verify-capture and manual CHECKLIST #59d.');
+    }
+    console.log('MANUAL CHECK NOT EXECUTED: test/media-page.html remote MP4/MP3 and YouTube-embed interoperability, including the pending plan-033 live frame observation.');
     if (failed) process.exitCode = 1;
   } catch (err) {
     console.error('E2E setup failure:', err.message);
