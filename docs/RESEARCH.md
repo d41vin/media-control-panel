@@ -2,49 +2,37 @@
 
 Findings that shaped the v2.0 architecture. Sources listed at the bottom.
 
-## Current state (2026-11-04) — read this first
+## Current state (2026-11-23) — read this first
 
-The dated sections below are the research log as it was written; where they
-mention Edge, an old assertion count, "YouTube's volume UI cannot be
-synchronized", the seek bar's interpolation, or **boost being cleared on
-navigation**, they describe that point in time and are superseded by this
-summary (boost is a TAB setting that survives navigation — see DESIGN.md B2
-and the manual-test-fixes addendum).
+The dated sections below are **historical observations**, not current release
+verification. Their browser versions, assertion totals and superseded behavior
+(including navigation-cancels-boost and media-tab-only manager coverage) must
+not be read as current results. Current behavior is normative in DESIGN.md;
+current execution status and historical evidence are separated in README.md
+and REVIEW-STATUS.txt.
 
-- **Browsers.** Google Chrome is the primary browser and the browser the
-  extension is used in. Microsoft Edge is an optional secondary target for
-  compatibility checks. `scripts/browser.mjs` selects Chrome by default
-  (autodetected from its install path) and `MCP_BROWSER=edge` forces Edge;
-  every test run prints the executable and its file version.
-- **Loading the unpacked extension for tests.** Branded Chrome 137+ ignores
-  `--load-extension` (and the `DisableLoadExtensionCommandLineSwitch`
-  workaround). The Chrome path is the DevTools `Extensions` domain: launch
-  with `--enable-unsafe-extension-debugging` and call
-  `Extensions.loadUnpacked` over the browser-level CDP connection. Edge keeps
-  its separate command-line flags. Every rig uses an isolated temporary
-  profile — never the user's normal browser profile.
-- **Tests and last results.** `npm test` (static) and `npm run harness`
-  (headless mock pages: real `background.js` + `popup.js` against an in-memory
-  `chrome.*` mock) need no extension install; `npm run e2e` loads the unpacked
-  extension in real Chrome and drives the popup as an extension page;
-  `npm run youtube-check` drives real youtube.com in a headed window. Last
-  verified in **Google Chrome 156.0.8078.76 (2026-11-04)**: `npm test` passed,
-  harness passed (100 background assertions + 12 restart scenarios + popup
-  mock), `npm run e2e` 132/132, `npm run youtube-check` 13/13 (mute matrix against real
-  youtube.com, actual playback at 2× / 2.5× / 4× / 8× / 16×).
-- **Synchronization model.** Generic pages are controlled at the media-element
-  level; standard `volumechange`/`ratechange` events carry changes both ways.
-  YouTube's first-party player owns its UI state, so the adapter uses
-  feature-detected **internal** `#movie_player` methods (speed, volume, mute)
-  — these are not the official YouTube IFrame Player API, are undocumented and
-  may change; without them the element fallback applies. Spotify and
-  SoundCloud expose no reliable public player API, so their native UI is not
-  synchronized. Tab audio mute (browser tab API) and player audio mute (the
-  site player) are independent throughout.
-- **Screenshots** are captured from the real action popup
-  (`chrome.action.openPopup()` in a headed Chrome window) over CDP. The bubble's
-  outer frame/shadow is browser-owned and is not part of the capture; CSS
-  styles only the popup content.
+- Only `npm test` is rerun for this final documentation pass. Post-integration
+  harness, E2E/headed, real-YouTube, capture, screenshot, Edge and manual runs
+  are unexecuted. No current browser assertion total is inferred from old runs.
+- The harness's background command/speed/boost, fresh-module restart/cold-race,
+  and popup groups are separate; the E2E script additionally contains real
+  service-worker stop/wake checks. Defining those checks does not mean they ran.
+- `youtube-check.mjs` asserts element/player/popup mute state, actual element
+  rates and the popup's rate readout. Its playlist control checks may explicitly
+  SKIP. It does **not** assert visual speed-menu or volume-indicator sync;
+  those remain manual. Spotify/SoundCloud live behavior is also unverified.
+- Boost is a tab setting across navigation. Reset/stop cancels pending startup;
+  navigation does not. Active-policy speed managers cover every open injectable
+  tab plus previously managed tabs, not just detected media tabs.
+- Per-tab revisions advance for override set/clear and every replacement
+  top-level document (exactly once, even without an override). Global fan-out
+  does not advance them; queue ordering preserves native choices (plan 025).
+- Plan 033's [frame-origin adapter spike](FRAME_ORIGIN_ADAPTER_SPIKE.md) leaves
+  runtime unchanged and is PENDING one operator's embedded-YouTube observation;
+  support is neither claimed nor proven infeasible. Plan 034's
+  [host-speed design](HOST-SPEED-PROFILE-SPIKE.md) remains proposal-only.
+- Screenshots use the real action popup's content surface, not its browser-owned
+  frame. The historical screenshot tooling failure was not shown to be fixed.
 
 ## The pivot: side panel → action popup
 
@@ -238,7 +226,7 @@ coalesced event that reads a page-changed rate must not consume it), and the
 background keeps a **last-applied rate + window** per tab so a report echoing
 what we just wrote is ignored even if it slips past the manager.
 
-**Enforcement lifecycle.** The policy is enforced by a page-level manager
+**Enforcement lifecycle (historical; superseded by the current all-injectable-tab rule above).** The policy is enforced by a page-level manager
 (`lib/manager.js`) injected with `chrome.scripting.executeScript({allFrames})`
 — in the ISOLATED world, so it can message the worker. It is **conditional**:
 injected only into media candidate tabs while global ≠ 1.00× or an override
@@ -577,14 +565,14 @@ resolved `tabs.update` Tab, and a focus/visibility return re-reads the listed
 tabs once (event-driven, not a poll). The regression suite samples browser
 state and UI for 3 s and fails on any `muted: false` event.
 
-**Boost is a tab setting.** Navigation handlers no longer stop the pipeline;
+**Boost is a tab setting (historical correction; current rule in DESIGN.md B2).** Navigation handlers no longer stop the pipeline;
 Chrome's tab capture continues across SPA transitions, reloads and
 cross-origin navigation, so only an explicit reset, tab close or stream end
 stops it. The request-id cancellation machinery stays for explicit stops.
 This also removed the “navigation during startup cancels” behavior: an
 in-flight start now lands after the navigation and activates.
 
-**Site volume indicators.** The popup writes `HTMLMediaElement.volume`; the
+**Site volume indicators (historical 2026-11-02 observation; current sync is manual).** The popup writes `HTMLMediaElement.volume`; the
 browser fires the standard `volumechange` event. A local fixture whose site
 indicator listens only to that event follows the popup slider, proving the
 standard path needs no adapter. YouTube's first-party player keeps a private
@@ -593,9 +581,9 @@ volume model; it is synchronized through the player's INTERNAL methods
 `getPlaybackRate/setPlaybackRate`) — NOT the official YouTube IFrame Player
 API, undocumented and subject to change. The adapter feature-detects those
 methods and no-ops safely without them; the element write and popup readout
-remain the truthful fallback. Verified on the environment's current
-youtube.com build by `npm run youtube-check` (volume indicator + mute matrix
-+ actual playback 2×–16×).
+remain the truthful fallback. The historical `youtube-check` run asserted mute
+state and actual playback rates; it did not assert visual volume-indicator
+synchronization. Current site UI verification remains manual (#45b/#45c).
 
 **Adapters.** Site-button availability now treats hidden and `aria-hidden`
 buttons as unavailable in addition to `disabled`/`aria-disabled`. YouTube

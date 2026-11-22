@@ -7,16 +7,18 @@ tab audio, seek, per-tab volume, Picture-in-Picture, and a keyboard command
 surface. Built as pure HTML/CSS/JS: no framework, no build step, no webfonts,
 nothing to compile.
 
-**Release status.** v2.1, last verified in **Google Chrome 156.0.8078.76** on
-2026-11-04 (results under [Testing](#testing)). Chrome is the primary browser;
-Microsoft Edge is supported as an optional secondary target for compatibility
-checks (`MCP_BROWSER=edge` in the test rigs).
+**Implementation status.** v2.1 plus the integrated corrections through plan
+036. Only `npm test` is rerun for this final documentation pass; current browser
+suites and manual acceptance are unexecuted (see [Testing](#testing) and
+[REVIEW-STATUS.txt](REVIEW-STATUS.txt)). Chrome is the primary target; Edge is
+an optional secondary target (`MCP_BROWSER=edge`), not currently verified.
 
-Everything is local: no accounts, no analytics, and audio boost processing
-never leaves the device. The only network requests are the image loads the
-popup renders from page-provided sources — the page's mediaSession artwork
-and the tab's favicon — and those go to the page's own hosts. Persistent
-state is the pinned target and the recently-playing list
+There are no accounts, analytics or application upload endpoints. Audio boost
+processing is on-device and never leaves it. Separately, the popup loads
+page-provided mediaSession artwork and tab favicons from HTTP(S)/data URLs
+without a same-origin restriction, so page-chosen or cross-origin image hosts
+may receive those ordinary image requests. Persistent state is the pinned
+target and the recently-playing list
 (`chrome.storage.session`, cleared when the browser closes), preferences
 (including Appearance) and the global speed (`chrome.storage.local`),
 per-page speed overrides (`chrome.storage.session`, cleared on navigation or
@@ -139,10 +141,11 @@ not part of the image.
   restart or a vanished pipeline). Every capture start carries a per-tab
   **request id** checked after every asynchronous stage (offscreen creation,
   stream-id fetch, forwarding, `getUserMedia`, AudioContext init, graph
-  build): a stop, reset or restart cancels all of them, a late stream is
-  dropped (tracks stopped, no graph, no result), and stops carry the request
-  id so a delayed stop from an older request can never tear down a restarted
-  pipeline. An **end-to-end startup deadline** (12 s, armed when the request
+  build): reset/stop cancels a pending request, while navigation deliberately
+  does not cancel it; a late cancelled stream is dropped (tracks stopped, no
+  graph, no result), and request-scoped stops cannot tear down a restarted
+  pipeline. The worker prepares the offscreen consumer before obtaining the
+  short-lived, single-use stream ID. An **end-to-end startup deadline** (12 s, armed when the request
   begins) converges a hung capture to a truthful error. Failure paths release
   everything: tracks, partial nodes, an unused AudioContext, pending state,
   and the offscreen document itself when no pipeline remains (the error state
@@ -197,30 +200,27 @@ The browser-based commands below require **Node.js 22+** (they use Node's global
   that injected functions stay serialization-safe).
 - `npm run serve-check` — verifies the loopback fixture server's Host validation, fixture-only
   file exposure, documented imports, and MIME/content behavior; refuses an occupied test port.
-- `npm run harness` — runs three mock pages in headless Chrome (Edge via `MCP_BROWSER=edge`): the
-  background command/speed/boost page (100 assertions), a fresh-worker cold-start/restart page
-  (12 assertions: a cold boost event must not wipe another tab's pipeline; restart reconciliation
-  both ways), and the popup smoke page. Covers: commands, badge, speed-policy coordination
-  including policy revisions, documentId
-  scoping for SPA/reload/hash transitions and frame-aware report provenance, silent-
-  tab coverage, tabs created after the global speed is set, player-initialization
-  1.00× writes re-stamped instead of adopted, `defaultPlaybackRate` stamping/teardown,
-  managed tabs, and the boost state machine — real offscreen document logic against
-  deferred `getUserMedia`/AudioContext/offscreen-create stubs, covering pending-gain
-  updates, delayed-operation cancellation at every startup stage, the full-startup
-  deadline, stale request ids, restarts, failure cleanup, navigation persistence and
-  tab-close cleanup) plus a popup pass that checks all three appearance options,
-  the 5 %/10 % slider steps, a 3.3 s quick-mute stability window, the volume popover's two
-  independent audio truths, and the player-API sync wiring.
-- `npm run youtube-check` — real-site verification on youtube.com in a headed Chrome window with
-  the extension loaded (needs internet; Edge via `MCP_BROWSER=edge`): the full mute matrix
-  (extension/native, active/background, activation, popup reopen), tab-vs-player independence,
-  and actual playback at 2× / 2.5× / 4× / 8× / 16× (the media element's real rate, not the site
-  menu's cap).
+- `npm run harness` — runs separate mock groups in headless Chrome (Edge via
+  `MCP_BROWSER=edge`): the background command/speed/boost page, three
+  fresh-module restart/cold-race pages (five cold-race assertions plus four
+  live-document and three absent-document restart assertions), and popup mock
+  groups. They cover command/speed/boost state, document/revision/frame lifetime,
+  delayed startup cancellation, restart reconciliation, adapter metadata/state,
+  popup races and UI behavior. This describes source coverage, not a current run
+  or a combined assertion total; fresh-module restart mocks are not real workers.
+- `npm run youtube-check` — real-site script on youtube.com in headed Chrome
+  (needs internet; Edge via `MCP_BROWSER=edge`): asserts element/player/popup
+  mute state across extension/native, active/background and activation paths;
+  tab-vs-player independence; actual element rates at 2× / 2.5× / 4× / 8× / 16×;
+  and the popup's applied-rate readout. A labelled playlist scenario checks real
+  Previous/Next identity and disabled-state reconciliation where setup permits,
+  with explicit SKIP outcomes. It records diagnostic volume/menu state but does
+  **not** assert YouTube's visual volume indicator or speed-menu synchronization;
+  those are manual checks #45b/#45c.
 - `npm run e2e` — launches real Google Chrome (via CDP; branded Chrome 137+ ignores
   `--load-extension`, so the unpacked extension is loaded through the DevTools `Extensions` domain
   after connect; Edge via `MCP_BROWSER=edge`), opens the popup as an extension page,
-  and drives 132 end-to-end assertions: detection, titles, play/pause/resume, exclusive playback,
+  and drives the end-to-end matrix: detection, titles, play/pause/resume, exclusive playback,
   seek, volume, the global and per-page speed policy, mute (browser state and icon sampled over
   3 s, with an unmute-event check), global actions, badge, pin, boost plumbing and gating,
   override persistence, adapters (host selection plus hidden/aria-disabled/disabled/absent site
@@ -257,45 +257,53 @@ checking both standard system locations and per-user installs under `%LOCALAPPDA
 For a custom install, set `MCP_BROWSER_PATH` to an existing `chrome.exe` or `msedge.exe`;
 it must match `MCP_BROWSER` when that is set, or its filename selects the family otherwise.
 
-**Last verified: Google Chrome 156.0.8078.76, 2026-11-04.**
+### Current verification status — 2026-11-23
 
-| Command | What it runs | Result |
-|---|---|---|
-| `npm test` | static checks, no browser | passed |
-| `npm run harness` | headless mock pages (background logic + popup smoke) | passed — 100 background assertions + 12 restart scenarios + popup mock |
-| `npm run e2e` | full end-to-end suite in real Chrome | 132/132 |
-| `npm run e2e:headed` | the same suite in a headed Chrome window (audio live) — the capture-adjacent active-boost assertions run only if this build grants capture to the CDP-opened popup; otherwise it records the refusal and continues | runs; capture grant is a manual check (CHECKLIST #59d) |
-| `npm run youtube-check` | real youtube.com in a headed Chrome window | 13/13 |
-| `npm run verify-capture` | headed probe of the capture API's activeTab behavior | records the browser's refusal (toolbar-click check remains manual) |
+| Command / layer | Current status after integration |
+|---|---|
+| `npm test` | **Passed** at integrated commit `090974e` and again after this documentation/comment reconciliation (2026-11-23) |
+| `npm run harness` | **Unexecuted.** Background command/speed/boost, restart/cold-race (5 cold-race + 4 live-document + 3 absent-document assertions), and popup groups are distinct; no current combined total is claimed |
+| `npm run e2e` | **Unexecuted**, including real service-worker stop/wake recovery |
+| `npm run e2e:headed` | **Unexecuted**; toolbar capture grant remains manual (#59d) |
+| `npm run youtube-check` | **Unexecuted.** Only the script's mute/player/rate/readout assertions and explicit playlist SKIP behavior are described above; menu/indicator sync stays manual |
+| `npm run verify-capture` | **Unexecuted**; toolbar grant, audibility and audio quality stay manual |
+| `npm run serve-check` | **Unexecuted** in this documentation-only pass |
+| Edge, manual checks and screenshots | **Unexecuted/unverified**; screenshot tooling is not claimed repaired |
 
-The mock harness, the e2e suite and the real-site check cover different things:
-the harness runs the real `background.js` and `popup.js` against an in-memory
-`chrome.*` mock (no real browser extension, no network); the e2e suite loads the
-unpacked extension in real Chrome and drives the popup as an extension page; the
-YouTube check loads the extension in a headed window and verifies real-site mute,
-volume and speed behavior against youtube.com itself. The screenshot generator is
-separate again (real action popup, content-only capture).
+Historical evidence, not current release verification: independent E2E runs
+reported 134/134 for plans 022 and 036 using Chrome 157.0.8103.79. One older
+post-plan-023 run reached 134/135 then timed out awaiting primary-fixture
+duration readiness before its MIME adjustment and was never rerun. An older
+real-YouTube baseline reported 13/13 plus one explicit playlist SKIP; the older
+capture probe refused for missing `activeTab`/Chrome-page messaging. The
+screenshot rig historically failed with `Cannot read properties of undefined
+(reading 'session')`. See REVIEW-STATUS.txt for independently sourced historical
+browser metadata; no current executable/version pairing is claimed.
+
+The harness runs real `background.js`/`popup.js` against `chrome.*` mocks (no
+installed extension or live-site proof). E2E loads the unpacked extension and
+uses an extension-page popup. The YouTube script checks actual site/player state
+only where asserted; it does not automate visual menu/volume-indicator or
+hearing checks. Screenshot generation is a separate real-action-popup rig.
 
 ## Why it's light
 
-While the popup is closed the extension is a handful of sleeping event
-listeners (badge +
-keyboard commands), plus — only when a speed policy needs enforcing — event-driven
-page managers inside media tabs. There are still **no persistent content scripts in
-the manifest**; the speed manager is injected on demand (`chrome.scripting`) into
-media tabs **only while global speed ≠ 1.00× or a page override exists**, uses
-`ratechange`/`play` plus load-lifecycle listeners and a debounced
-MutationObserver (no polling), and removes itself when no policy needs
-enforcing. At factory defaults (global 1.00×, no overrides) the idle footprint
-is exactly what it was before: a sleeping worker.
-The offscreen audio document for boost exists **only while at least one boost is
-active** and is torn down when the last one resets.
+While the popup is closed the extension has sleeping event listeners (badge +
+keyboard commands), plus event-driven page managers while a speed policy needs
+enforcing. There are **no persistent manifest content scripts**; active-policy
+managers are injected (`chrome.scripting`) across **every open injectable tab
+plus previously managed tabs**, not only detected media tabs, so silent pages and
+tabs no longer listed receive policy/teardown. Managers use media/load listeners
+and mutation-scoped observation rather than polling, and disconnect when no
+policy remains. At factory defaults nothing is injected or polled; the offscreen
+audio document is torn down when no boost/pending reservation needs it.
 
-Detection uses `tabs.query` (audible/muted need no permission), control is
-on-demand `chrome.scripting.executeScript` only when you click something, and the
-cards' 1-second refresh runs only while a card's media is **playing**. Total
-unpacked size is about 192 KB including icons — measure with `du -sb extension`
-(the whole repository, docs, screenshots and test fixtures included, is under 2 MB).
+Detection uses `tabs.query`; control injection is on demand. While the popup is
+open, cards normally ping once per second only while media is **playing**, but
+the **volume popover also pings paused media while it is open** to keep native
+volume/mute state current. Total unpacked size is about 192 KB including icons —
+measure with `du -sb extension` (the whole repository, docs, screenshots and test
+fixtures included, is under 2 MB).
 
 Permissions, exactly:
 
@@ -407,8 +415,9 @@ is built the way it is.
   extension calls the first-party player's **internal** methods (`#movie_player`, the same
   method names the IFrame API uses). These are **not** the official YouTube IFrame Player API,
   are undocumented and may change; when they are absent the element write still applies and the
-  popup readout stays the truthful source. Verified: the volume indicator follows on the
-  environment's current youtube.com build (see `npm run youtube-check`).
+  popup readout stays the truthful source. Visual YouTube volume-indicator and
+  speed-menu synchronization remains manual (#45b/#45c); `youtube-check` does
+  not assert those indicators, and its current run is unexecuted.
 - Boost gain is per-tab and multiplicative with element volume and tab mute: muting the tab
   mutes the boosted output too. High boost levels may distort; a limiter tames but does not
   eliminate it.

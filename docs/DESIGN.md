@@ -33,13 +33,18 @@ native player choices, see R5).
 
 ### The policy revision (rev)
 
-One monotonic counter. The background bumps it on **every policy mutation**:
-global speed change, override set (popup command or adopted native report),
-override cleared (reset / committed navigation / tab removal).
+One monotonic counter **per tab**. An override set (popup command or adopted
+native report) or clear (reset or tab removal) advances that tab's revision.
+Every replacement top-level committed document also advances it exactly once,
+whether or not an override existed; deleting that document's override does not
+add a second increment. Same-document history/hash transitions do not increment.
+Ordinary global-speed fan-out deliberately does not increment revisions: syncs
+re-read live state in their serialized queue, so a native choice made while an
+apply is queued can still be adopted (plan 025).
 
 Every manager injection and every `mcp-speed-apply` carries the rev current
 when it was dispatched; every `mcp-speed-report` carries the rev the manager
-was last given. The manager ignores applies older than its own rev; the
+was last given. The manager ignores older installations and applies; the
 background drops reports whose rev is not current.
 
 - **R1 (staleness is structural, not timed).** A report is honored iff
@@ -74,8 +79,11 @@ build's floor is 116) plus the URL; `onHistoryStateUpdated` and
 - **R2.** An override is cleared when the tab's committed *document* changes —
   identity is the `documentId`, not the URL. A hard reload of the same URL
   produces a new document and clears the override; URL comparison is only the
-  fallback for entries recorded before a commit was seen. SPA `pushState` and
-  hash changes fire no `onCommitted`, so they never clear it.
+  fallback for entries recorded before a commit was seen. Every replacement
+  document invalidates prior reports with exactly one revision increment even
+  when it has no override; override deletion joins that same increment. SPA
+  `pushState` and hash changes fire no `onCommitted`, so they neither clear the
+  override nor increment the revision.
 - **R3.** A same-document transition keeps the override and re-syncs
   enforcement, so media the SPA creates next receives the current policy.
 
@@ -145,9 +153,11 @@ injected or polled. Disconnected everywhere when no policy remains.
   at run time; a queued stale sync can never write an older rate over a newer
   choice. Applies carry the rev and the manager drops older ones, so two
   applies can never land out of order.
-- **R7.** A command bumps the rev before its effects are dispatched: a reset
-  or navigation-clear cannot be undone by an in-flight report from the
-  superseded policy.
+- **R7.** An override command bumps its tab rev before effects are dispatched;
+  replacement-document invalidation likewise precedes report acceptance. A reset
+  or navigation-clear therefore cannot be undone by an in-flight report. Global
+  changes instead retain each tab rev and rely on the serialized live-state sync
+  queue, deliberately permitting a queued native choice to win (plan 025).
 
 ### Reset to global
 
@@ -262,8 +272,8 @@ them. The volume popover names both, side by side, each row its own toggle:
     updates the element lazily; `null` (no player surface) falls back to the
     element. The syncPlayer mute branch re-asserts the player's model
     through its own API (`p.mute()/p.unMute()`); on builds that re-push
-    their model onto the element this aligns it (the verified behavior —
-    the real-site mute matrix passes through this path); on builds that
+    their model onto the element this aligns it (the path the real-site script
+    asserts when executed; its current run remains unexecuted); on builds that
     ignore the call the alignment is best-effort and the documented Y1
     element fallback applies.
 - **Y2 (when syncs fire).** After every speed apply on an adapter-host tab

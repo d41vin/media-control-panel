@@ -118,20 +118,20 @@ async function refreshSettings() {
 // are cached here for cheap synchronous checks; storage stays the truth and
 // storage events keep the caches fresh.
 //
-// Ordering is structural, not timed: a single policy revision (`speedRev`,
-// session-persisted) is bumped on every policy mutation, and every apply and
-// report carries the revision it belongs to (see DESIGN.md, invariants R1–R7).
-// Stale reports — sent under a superseded policy — are dropped by revision
-// comparison instead of a wall-clock echo window.
+// Ordering is structural, not timed: each tab has a session-persisted revision
+// (`speedRevs`). Override set/clear and every replacement top-level document
+// advance it exactly once, even when navigation has no override to clear;
+// ordinary global fan-out does not. Applies/reports carry that tab's revision,
+// so queued global applies can still honor native choices (DESIGN.md R1–R7).
 
 let globalSpeed = SPEED_DEFAULT;
 let overrides = {}; // tabId -> { url, rate, at }
-// Per-tab policy revision: bumped when THIS tab's policy mutates in a way
-// that must invalidate its in-flight reports — an override set (adopted or
-// commanded) or cleared (reset, committed navigation, tab removal). Global
-// speed changes do NOT bump: they are ordinary applies that re-read live
-// state, and a native choice made while such an apply is queued must still
-// be honored (DESIGN.md R1/R7). Applies and reports carry the tab's rev.
+// Per-tab revision: an override set/clear advances it. Every replacement
+// top-level document advances it once even without an override; navigation
+// override deletion joins that increment. Tab removal clears an override under
+// the same rule, then removes revision bookkeeping. Global fan-out does NOT
+// bump: same-rev queued applies re-read live state so a native choice is still
+// honored. Applies/reports carry the tab's rev (DESIGN.md R1/R7).
 let tabRevs = {}; // tabId -> int
 // The tab's last COMMITTED top-level document, as webNavigation.onCommitted
 // reports it: a unique documentId (Chrome 106+, min version 116 here) plus
@@ -579,12 +579,13 @@ async function runSpeedEverywherePass() {
 // capture API):
 //
 //   popup click (user gesture — gestures propagate through extension
-//   messaging) -> 'mcp-boost-start' -> THIS WORKER calls
-//   tabCapture.getMediaStreamId({targetTabId}) [only the docs-blessed
-//   service-worker -> offscreen consumer path is used] -> ensures the
-//   offscreen document -> forwards 'mcp-boost-offscreen-start' (the
-//   offscreen document ignores everything else, so the popup's original
-//   broadcast can never reach it as a second start with the same stream id).
+//   messaging) -> 'mcp-boost-start' -> THIS WORKER ensures the offscreen
+//   consumer exists -> calls tabCapture.getMediaStreamId({targetTabId})
+//   [the docs-blessed service-worker -> offscreen consumer path] -> forwards
+//   'mcp-boost-offscreen-start'. Preparing the consumer BEFORE obtaining the
+//   short-lived, single-use ID leaves no slow setup between fetch and forwarding.
+//   Offscreen commands have a different type, so the popup broadcast cannot
+//   start a second attempt with the same ID.
 //
 // Per-tab startup serialization: while a tab's start is in flight, further
 // starts for that tab are dropped (their desired gain re-applied on success),
@@ -604,11 +605,11 @@ async function runSpeedEverywherePass() {
 let boosts = {}; // tabId -> { gain, state: 'pending' | 'active' | 'error', error? }
 const boostStartsInFlight = new Set(); // tabIds with a capture start pending
 const pendingDesiredGain = new Map(); // tabId -> gain requested mid-start
-// Per-tab capture REQUEST ID. Every async step of a start (stream id fetch,
-// offscreen forward) re-checks that its request still owns the tab, and every
-// result carries it — so a stop, navigation, reset or restart reliably
-// cancels an in-flight capture: a resolved stream is dropped, a late result
-// is ignored, and nothing can resurrect a stopped boost.
+// Per-tab capture REQUEST ID. Every async start stage re-checks ownership and
+// every result carries it. Reset/stop (including tab close, timeout or failure)
+// cancels that request: a late stream/result cannot resurrect it or tear down a
+// replacement. Navigation is deliberately NOT cancellation; pending startup
+// continues because capture belongs to the tab, not its document.
 let boostReqSeq = 0;
 const boostReqs = new Map(); // tabId -> request id of the current request
 

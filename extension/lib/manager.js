@@ -10,9 +10,11 @@
 //
 // The rate model (mirrors lib/speed.js precedence rules):
 //   - `expected` is the rate this page should be at (override, else global).
-//     `rev` is the policy revision the background assigned (see DESIGN.md):
-//     it advances on every policy mutation, and both applies and reports
-//     carry it, so stale messages from a superseded policy can never land.
+//     `rev` is this tab's policy revision (see DESIGN.md): override set/clear
+//     and each replacement top-level document advance it, with one navigation
+//     increment even when no override exists. Global-speed fan-out deliberately
+//     does not increment it, preserving native choices during queued applies.
+//     Applies/reports carry it and stale installations are rejected.
 //   - Writing the policy sets BOTH `playbackRate` and `defaultPlaybackRate`.
 //     The media load algorithm resets `playbackRate` to `defaultPlaybackRate`
 //     whenever a source (re)loads, so stamped elements survive src swaps and

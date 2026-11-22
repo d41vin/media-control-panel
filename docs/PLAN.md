@@ -5,11 +5,11 @@ Controls behavior, Swiss design — pure HTML/CSS/JS, no build step, no
 frameworks, minimal idle resource use. See RESEARCH.md for why and DESIGN.md
 for the look.
 
-**Status: v2.0 and v2.1 shipped; the project is finished for now.** The final
-release (player-owned mute synchronization, 16× speed range, Chrome-first
-verification) is documented in README.md and DESIGN.md and was last verified in
-Google Chrome 156.0.8078.76 on 2026-11-04. Build order below was followed;
-deviations and additions are recorded in git history.
+**Status: v2.1 plus the integrated correction plans through 036.** Current
+implementation and verification status are in README.md and REVIEW-STATUS.txt;
+only `npm test` has been rerun for this documentation pass. Browser suites and
+manual acceptance remain unexecuted after integration, not release-verified.
+Build order below is historical; deviations and additions are in git history.
 
 ## Architecture
 
@@ -48,9 +48,10 @@ Data flow:
   background, which owns the policy: it injects/updates/removes the page
   managers (`lib/manager.js`) so the policy holds while the popup is closed.
   Page-originated `ratechange` reports flow back through the worker.
-- **Boost** — popup (user gesture) → `tabCapture.getMediaStreamId` →
-  background ensures the offscreen document → offscreen Web Audio graph;
-  session state is the truth.
+- **Boost** — popup request → background worker ensures the offscreen consumer
+  exists → worker obtains `tabCapture.getMediaStreamId` → forwards the ID to
+  the offscreen Web Audio graph; session state is the truth. The consumer is
+  prepared before the short-lived, single-use stream ID is requested.
 - **Badge** — worker listens to tab events, early-exits unless
   audible/muted/removal changed, updates count only on change.
 - **Pin target** — one tab stored in `chrome.storage.session`; keyboard
@@ -86,7 +87,7 @@ Shipped since the v2.0 release (tracked in git history):
 6. ~~Tab volume boost 100–600 %~~ — shipped (v2.1): tabCapture + offscreen
    Web Audio gain, per-tab, released at reset, truthful state. See
    RESEARCH.md for the documented API flow and permissions.
-7. ~~Speed reliability audit + corrective pass~~ — shipped (2026-10-31): the
+7. ~~Speed reliability audit + corrective pass~~ — historical implementation note (2026-10-31): the
    page manager anchors itself for true idempotent re-injection, the state
    model is normative (DESIGN.md R1–R7) with per-tab policy revisions, SPA vs
    committed navigation is split via `webNavigation`, enforcement stamps
@@ -124,8 +125,12 @@ extension to be complete:
   the idle cost).
 - Boost limiter tuning / optional compressor presets for music vs speech.
 - Remembering speed per hostname (opt-in; speed is currently per-page
-  override, session-scoped). See the unimplemented
-  [host speed profile design spike](HOST-SPEED-PROFILE-SPIKE.md).
+  override, session-scoped). The [host speed profile design spike](HOST-SPEED-PROFILE-SPIKE.md)
+  is proposal-only (plan 034), not implemented or approved.
+- Frame-origin-selected embedded YouTube adapters: the
+  [plan-033 spike](FRAME_ORIGIN_ADAPTER_SPIKE.md) leaves runtime unchanged and
+  is PENDING operator live acceptance. Embedded transport/private-player support
+  is unknown, neither supported nor proven infeasible; generic embed control remains.
 
 ## Known limitations (by design or platform)
 
@@ -147,8 +152,10 @@ extension to be complete:
   be granted by automation, so `npm run verify-capture` records the browser's
   refusal instead; start a boost from a real toolbar invocation to confirm
   capture on a normal desktop (CHECKLIST #59d).
-- Audio quality by ear: boost loudness/distortion/leakage (CHECKLIST #53) and
-  the YouTube menu/indicator sync (#45b, #45c).
+- Audio quality by ear: boost loudness/distortion/leakage (CHECKLIST #53), real
+  Previous/Next track identity and metadata (#15), unknown/LIVE seeking (#7),
+  and the YouTube menu/indicator sync (#45b, #45c). Spotify/SoundCloud live
+  behavior is manual/unverified; embedded YouTube plan-033 acceptance is pending.
 
 ## Build order (one conventional commit each)
 

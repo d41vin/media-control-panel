@@ -1,12 +1,11 @@
 # Manual verification checklist
 
-How to test every feature by hand and what to expect. The automated layers
-(`npm test`, `npm run harness`, `npm run e2e`, `npm run youtube-check`) cover
-most of this — this checklist is the human pass on real Chrome with real
-sites, and it is the only place where **actual audibility** can be judged.
-Chrome is the primary verified browser: the automated layers were last run in
-Google Chrome **156.0.8078.76** on 2026-11-04. Edge remains available as an
-optional secondary browser (`MCP_BROWSER=edge`).
+How to test every feature by hand and what to expect. Automated scripts cover
+only their stated assertions; this human pass checks real Chrome, real sites,
+browser-owned UI and **actual audibility**. After the integrated changes through
+plan 036, harness/E2E/headed/YouTube/capture/Edge and these manual checks remain
+**unexecuted**. Historical results are not current acceptance. Chrome is the
+primary target; Edge is optional (`MCP_BROWSER=edge`) and currently unverified.
 
 **Setup:** `chrome://extensions` → Developer mode → **Load unpacked** → select
 `extension/`. After every code update click **Reload** on the extension card
@@ -23,19 +22,19 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 | 4 | Playing state | Pause the video in the tab; reopen the popup | Card shows play icon, no equalizer, lighter title; sorts below playing cards |
 | 5 | Card play/pause | Click the card's play/pause button | The tab's video starts/stops; card icon flips |
 | 6 | Exclusive playback | Two tabs playing → `Alt+click` play on one card | The clicked tab plays, the other pauses; nothing changes if the clicked card has no playable media |
-| 7 | Seek | Drag the position slider | Video jumps; readout matches the page player |
+| 7 | Seek / duration boundaries | Drag the position slider on finite loaded media; then test media whose duration is still unknown and a LIVE stream, including focused-card arrow keys | Loaded finite media jumps and matches the page player. Unknown duration shows `—` with seek, ±10 s and keyboard seeking truthfully disabled until finite metadata arrives (never falsely labelled LIVE). Actual LIVE (`duration === Infinity`) shows the red LIVE tag and disables the same seek controls |
 | 8 | ±10 s | Click `−10S` / `+10S` | Page skips 10 s back/forward |
 | 9 | Volume popover | Click the speaker icon, drag the slider | Element volume follows in 5 % steps; popover readout matches the value; closing and reopening shows the real value (a fresh read, no stale snapshot); a site that listens to `volumechange` (fixture `test/volume-sync.html`) moves its own indicator |
 | 9b | Two audio truths | Open the volume popover and look at the two state rows | `TAB AUDIO` shows the browser tab mute, `PLAYER AUDIO` shows the page player's own mute — they can disagree; each row toggles only its own state (the player row writes the element, never the tab) |
 | 9c | Native player mute recognized | Mute the player on the site itself (its own button) | The popover's `PLAYER AUDIO` row flips to `Muted` (accent) within a second while the card is open; `TAB AUDIO` stays `Unmuted` |
 | 9d | Player mute survives the site | On YouTube, click `PLAYER AUDIO` once to mute, then switch away and back to the tab; wait a few seconds | It stays muted (the player's own API is the mute channel — the site cannot reassert it back to unmuted). Unmute from the popover restores sound even after the site muted itself first |
-| 9e | Real-site mute matrix | `npm run youtube-check` (needs internet) | `13/13 real-site checks passed`: extension mute/unmute on the active and backgrounded tab, native mute reflected in the popover, extension unmute overriding a native mute, tab mute independence, and actual playback at 2× / 2.5× / 4× / 8× / 16× |
+| 9e | Real-site automated scope | `npm run youtube-check` (needs internet) | When actually run, its output asserts extension/native player mute and popup state on active/background/activation paths, tab mute independence, element rates at 2× / 2.5× / 4× / 8× / 16× and the popup rate readout. Playlist checks may explicitly SKIP setup. It does not assert the visual speed menu or volume indicator; verify #45b/#45c by hand. Current run: unexecuted |
 | 10 | LIVE | Open a live stream | Seek slider replaced by red `LIVE` tag; ±10 s disabled |
 | 11 | Multi-element | Fixture page (`npm run serve` → `localhost:8080/test/media-page.html`) | Site line shows `· ×N`; controls target the playing element |
 | 12 | Switch tab | Click a card title (or the menu's `Switch to tab`) | Jumps to that tab and focuses its window |
 | 13 | Close tab | Menu → `Close tab` | Tab closes; card disappears; badge updates |
 | 14 | PiP | Click `PIP` on a video card | Floating video window; button accent while active; click again to return. No PiP button on audio-only cards |
-| 15 | Track adapters | Open YouTube / Spotify / SoundCloud | `⏮` `⏭` flank the timeline on that card only; `⏭`/`⏮` skip tracks. On the first playlist video YouTube hides its prev button and the popup's `⏮` is disabled (hidden/aria-disabled/disabled all count) |
+| 15 | Track adapters | Manually open a playable YouTube / Spotify / SoundCloud queue; click Next, then Previous | Each click must change the actual track identity and then return it—not merely click. Card title, artwork and position/duration must refresh to the new track; Previous/Next availability must follow the site's exposed state. On YouTube's first playlist video, hidden/aria-disabled/disabled Previous makes the popup's Previous disabled. Spotify/SoundCloud live behavior is **manual/unverified**; mock mappings are not live proof |
 | 16 | Tab mute | Click the speaker icon in the card head | Tab silenced **without pausing**; struck-speaker badge appears; hold for 3+ s — it stays muted, the icon stays struck, and the tab strip agrees. Unmute restores . The popover's `TAB AUDIO` row shows and toggles the same state |
 | 17 | Mute tabs / Unmute tabs | Two tabs playing → `MUTE TABS` | Browser tab audio muted in both; label flips to `UNMUTE TABS`; click restores. The players' own mute state is untouched |
 | 18 | Pause all | `PAUSE ALL` | Every playing tab pauses, embeds included |
@@ -50,7 +49,7 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 | 27 | Recently playing | Pause everything, close and reopen the popup | Paused media tabs stay listed (resumable) |
 | 28 | Empty state | Nothing playing | Big `0`, "NOTHING PLAYING" |
 | 29 | Appearance | Settings → Appearance: click System, Light, Dark | The whole popup repaints immediately (cards, popovers, switches, disabled controls); System is the default; the choice survives close/reopen. No theme-coloured gap around the square browser frame |
-| 30 | Cross-origin embed | Fixture page | YouTube iframe player counted and controlled |
+| 30 | Cross-origin embed / plan 033 | Open the fixture's real cross-origin YouTube embed manually when network and consent permit; follow docs/FRAME_ORIGIN_ADAPTER_SPIKE.md's smallest observation | Generic iframe media may be counted/controlled. Record that embedded document's frameId+documentId/getFrame URL, actual Previous/Next eligible/hidden/disabled states and feature-detected private methods. Runtime adapter selection is unchanged and **PENDING operator acceptance**: neither supported nor proven infeasible; absent surfaces stay disabled/element-only. Do not infer support from top-level YouTube or local mocks |
 | 31 | Settings panel | Click the gear in the header | Panel opens: Appearance + three toggles + "stored on this device only"; `Esc` closes it |
 | 32 | Auto-pause on open | Enable the toggle, play media in a tab, reopen the popup | Every playing tab pauses as the list appears; badge drops accordingly |
 | 33 | Badge toggle | Play media, toggle the badge off / on | Badge disappears and reappears immediately, without reopening the popup |
@@ -112,10 +111,11 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 | 58 | Popup close | Close the popup while boosted | Boost keeps working (offscreen owns it); reopen shows the active state truthfully |
 | 59 | Navigation keeps the boost | Start a boost, then navigate the boosted tab: a link, SPA pushState, hash change, hard reload, or a different site | Boost keeps working and the chip stays active — capture is tab-level and does not restart. Only Reset to 100 %, tab close, or the stream ending stops it |
 | 59b | Repeated use | Boost → adjust several times → reset to 100 % → boost again | Exactly one capture pipeline at a time; reset releases it fully; the restart starts a fresh capture cleanly (`npm run verify-capture` exercises this with real clicks) |
-| 59c | Cancel while starting | Drag the slider above 100 %, then immediately reset to 100 % and/or navigate the tab; repeat a few times | No orphaned capture, no audio leak, the recording indicator disappears, and a following boost start works — the UI never sticks on "starting" |
+| 59c | Reset/stop while starting | Drag above 100 %, then immediately Reset to 100 %; repeat normally, then start again | Reset/stop cancels that pending request: no orphaned capture/leak/indicator, no stuck "starting", and the following start works. No delayed Promise or asynchronous fault injection is required for this acceptance pass |
+| 59g | Navigation while starting | Start above 100 % and immediately follow a real link or reload without resetting | Navigation does **not** cancel startup: the same tab's capture becomes/stays active and boosted, through full, same-document and cross-origin navigation; Reset still stops it. Distinguish this from #59c |
 | 59d | Toolbar invocation grants capture | Click the real toolbar icon and start boost on the viewed tab | Capture starts under the declared `activeTab` grant (this exact path — a real toolbar click — is the one automation cannot perform; `npm run verify-capture` records the programmatic refusal otherwise) |
-| 59e | Startup deadline | Start boost on a tab whose capture hangs (e.g. a page that refuses capture slowly) | After ~12 s the chip shows a truthful error; no recording indicator lingers; a retry works |
-| 59f | Failure cleanup | Force a failed boost attempt, watch for a few seconds | The browser recording indicator disappears; the offscreen document is released (the popup never claims active) |
+| 59e | Startup deadline (only if encountered) | If a real capture start hangs or fails slowly, observe it; no fault injection is required for the normal acceptance pass | After ~12 s the chip shows a truthful error; no recording indicator lingers; a retry works |
+| 59f | Failure cleanup (only if encountered) | If capture refuses/fails naturally, watch for a few seconds | The browser recording indicator disappears; the offscreen document is released (the popup never claims active) |
 | 60 | Tab close | Close a boosted tab | Boost state clears; nothing lingers |
 | 61 | Failure truth | Open the popup programmatically or on a page without the invocation grant | Popover shows the browser's capture error; chip never fakes "active" (also exercised by `npm run verify-capture`) |
 | 62 | Two boosts | Boost a tab, switch to another media tab, boost it too | Each tab's audio scales independently; exactly one offscreen document serves both |
