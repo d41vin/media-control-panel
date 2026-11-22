@@ -104,7 +104,8 @@ export function installSpeedManager(init) {
   const PLAYER_SYNC_WINDOW_MS = 750;
   const playerSynced = (el) => {
     const at = Number(el.getAttribute?.('data-mcp-player-sync'));
-    return Number.isFinite(at) && performance.now() - at < PLAYER_SYNC_WINDOW_MS;
+    const age = performance.now() - at;
+    return Number.isFinite(at) && age >= 0 && age < PLAYER_SYNC_WINDOW_MS;
   };
 
   const collect = () => {

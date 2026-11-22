@@ -138,7 +138,7 @@ function ytSyncPlayer() {
         // arriving within its window as THIS sync's own echoes, not page
         // choices (a dragging build would otherwise collapse the request to
         // the clamp value via an adopted override)
-        el.setAttribute('data-mcp-player-sync', String(Date.now()));
+        el.setAttribute('data-mcp-player-sync', String(performance.now()));
         p.setPlaybackRate(want);
         // the player's menu may refuse the value; the media element's actual
         // playback is what matters, so put it back if the call dragged it

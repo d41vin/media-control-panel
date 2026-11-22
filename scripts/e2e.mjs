@@ -1592,6 +1592,91 @@ async function main() {
         ? ok('clamp loop converges: no report/apply oscillation after the sync')
         : bad('clamp loop converges: no report/apply oscillation after the sync',
             `settled=${JSON.stringify(evsSettled)} quiet=${JSON.stringify(evsQuiet)}`);
+
+      // 3c) the clamp's marker must expire on the manager's own clock. The
+      //     2.2 s wait before the sync exhausted R4 settling; the 0.7 + 1.5 s
+      //     convergence waits above also put this native choice beyond the
+      //     independent 750 ms player-sync window. It must become an R5 page
+      //     override instead of being re-stamped as another clamp echo.
+      await evalIn(cdp, psSession, `document.querySelector('[data-ps-rate="1.75"]').click()`);
+      const delayedNative = await waitFor(async () => {
+        const [state, shown, override] = await Promise.all([
+          evalIn(cdp, psSession, `mcpPS.state()`, true),
+          evalIn(cdp, popupSession2, `(${psRow}).querySelector('.rate-readout').textContent`),
+          evalIn(
+            cdp,
+            swSession,
+            `chrome.storage.session.get('speedOverrides').then((x) => x.speedOverrides?.[${psTabId}] ?? null)`,
+            true,
+          ),
+        ]);
+        return Math.abs(state?.rate - 1.75) < 0.01 &&
+          Math.abs(state?.apiRate - 1.75) < 0.01 &&
+          shown === '1.75×' && Math.abs(override?.rate - 1.75) < 1e-9;
+      }, 15000).catch(() => null);
+      delayedNative
+        ? ok('native choice after the clamp window is adopted as the page override (1.75×)')
+        : bad(
+            'native choice after the clamp window is adopted as the page override (1.75×)',
+            JSON.stringify(await Promise.all([
+              evalIn(cdp, psSession, `mcpPS.state()`, true),
+              evalIn(cdp, popupSession2, `(${psRow}).querySelector('.rate-readout').textContent`),
+              evalIn(cdp, swSession, `chrome.storage.session.get('speedOverrides').then((x) => x.speedOverrides ?? {})`, true),
+            ])),
+          );
+      const evsAfterNative = await evalIn(cdp, psSession, `mcpPS.events()`, true);
+      await sleep(1500);
+      const evsAfterNativeQuiet = await evalIn(cdp, psSession, `mcpPS.events()`, true);
+      evsAfterNative.ratechange === evsAfterNativeQuiet.ratechange &&
+      evsAfterNative.volumechange === evsAfterNativeQuiet.volumechange
+        ? ok('delayed native choice converges without report/apply oscillation')
+        : bad('delayed native choice converges without report/apply oscillation',
+            `settled=${JSON.stringify(evsAfterNative)} quiet=${JSON.stringify(evsAfterNativeQuiet)}`);
+
+      // Only a finite, nonnegative age inside the 750 ms window is an echo.
+      // Exercise the other marker boundaries through real native ratechanges;
+      // each accepted report must replace this tab's stored page override.
+      for (const test of [
+        { marker: 'absent', rate: 1.5 },
+        { marker: 'malformed', rate: 0.5 },
+        { marker: 'future', rate: 2 },
+        { marker: 'expired', rate: 1 },
+      ]) {
+        const markerSetup = {
+          absent: `mcpPS.el.removeAttribute('data-mcp-player-sync')`,
+          malformed: `mcpPS.el.setAttribute('data-mcp-player-sync', 'not-a-time')`,
+          future: `mcpPS.el.setAttribute('data-mcp-player-sync', String(performance.now() + 60000))`,
+          expired: `mcpPS.el.setAttribute('data-mcp-player-sync', String(performance.now() - 1000))`,
+        }[test.marker];
+        await evalIn(
+          cdp,
+          psSession,
+          `${markerSetup}; document.querySelector('[data-ps-rate="${test.rate}"]').click()`,
+        );
+        const adopted = await waitFor(async () => {
+          const [state, override] = await Promise.all([
+            evalIn(cdp, psSession, `mcpPS.state()`, true),
+            evalIn(
+              cdp,
+              swSession,
+              `chrome.storage.session.get('speedOverrides').then((x) => x.speedOverrides?.[${psTabId}] ?? null)`,
+              true,
+            ),
+          ]);
+          return Math.abs(state?.rate - test.rate) < 0.01 &&
+            Math.abs(state?.apiRate - test.rate) < 0.01 &&
+            Math.abs(override?.rate - test.rate) < 1e-9;
+        }).catch(() => null);
+        const label = `${test.marker} player-sync marker does not suppress a native choice (${test.rate.toFixed(2)}×)`;
+        if (adopted) ok(label);
+        else {
+          const [state, overrides] = await Promise.all([
+            evalIn(cdp, psSession, `mcpPS.state()`, true),
+            evalIn(cdp, swSession, `chrome.storage.session.get('speedOverrides').then((x) => x.speedOverrides ?? {})`, true),
+          ]);
+          bad(label, `state=${JSON.stringify(state)} ov=${JSON.stringify(overrides)}`);
+        }
+      }
       await evalIn(cdp, psSession, `window.mcpSetDragAsync(false)`);
       // clean slate for the keyboard/boost sections
       await evalIn(cdp, popupSession2, `document.getElementById('gspeed-reset').click()`);
