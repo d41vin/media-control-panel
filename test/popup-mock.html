@@ -148,8 +148,14 @@
     const chrome = installMockChrome({ sessionSeed: { recent: [3] } });
     const mock = chrome._mock;
 
-    const adapterMode = new URLSearchParams(location.search).has('adapters');
-    if (adapterMode) {
+    const params = new URLSearchParams(location.search);
+    const adapterMode = params.has('adapters');
+    const raceMode = params.has('races');
+    if (raceMode) {
+      // Named race scenarios create their own isolated tabs through the mock.
+      // Keeping this page empty avoids unrelated 1 Hz pings and makes every
+      // delayed response deterministic; default fixtures remain immediate.
+    } else if (adapterMode) {
       const mappings = [
         {
           key: 'YouTube',

@@ -678,6 +678,258 @@ async function main() {
       console.log('  ok  popup adapters: non-primary frame ownership, acted:false, rejection and navigation reconciliation');
     }
 
+    // --- deferred popup races + current-primary movement ----------------------
+    const rp = await cdp.send('Target.createTarget', {
+      url: `http://127.0.0.1:${SERVE_PORT}/test/popup-mock.html?races=1`,
+    });
+    const rpSession = (await cdp.send('Target.attachToTarget', { targetId: rp.targetId, flatten: true })).sessionId;
+    await cdp.send('Runtime.enable', {}, rpSession);
+    await waitFor(() => evalIn(cdp, rpSession, `!!chrome._mock`), 15000);
+    const races = await evalIn(
+      cdp,
+      rpSession,
+      `(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const until = async (fn, label, ms = 5000) => {
+           const end = Date.now() + ms;
+           let last;
+           while (Date.now() < end) {
+             last = fn();
+             if (last) return last;
+             await sleep(20);
+           }
+           throw new Error(label + ': last=' + JSON.stringify(last));
+         };
+         const settle = async (fn, ms = 3000) => {
+           try { return !!(await until(fn, 'settle', ms)); } catch { return false; }
+         };
+         const rows = () => [...document.querySelectorAll('.row')];
+         const rowFor = (title) => rows().find((r) => r.querySelector('.t-title').textContent.includes(title));
+         const out = { cases: {}, evidence: {} };
+         window.__raceOut = out;
+         const record = (name, pass, evidence) => {
+           out.cases[name] = pass === true;
+           out.evidence[name] = evidence;
+         };
+         const add = async (def) => {
+           const tab = chrome._mock.addTab({ muted: true, ...def });
+           chrome._mock.fireUpdated(tab.id, { audible: true });
+           const displayTitle = def.elements?.[0]?.title ?? def.frames?.[0]?.elements?.[0]?.title ?? def.title;
+           await until(() => {
+             const row = rowFor(displayTitle);
+             return row && !row.querySelector('.pos').disabled ? row : null;
+           }, def.title + ' ready');
+           return { tab, row: rowFor(displayTitle) };
+         };
+         const media = (title, extra = {}) => ({
+           tag: 'VIDEO', playing: false, title, time: 10, duration: 100, volume: 0.2, rate: 1, ...extra,
+         });
+         await sleep(50); // popup init installs its event listeners on the empty page
+
+         // 1. An older element ping must not restore its captured volume after
+         // a newer ping has already landed.
+         {
+           const { tab, row } = await add({ title: 'Race stale volume', url: 'https://example.com/stale-volume',
+             elements: [media('Stale volume A')] });
+           const gate = chrome._mock.deferNextExecuteScript(tab.id, 'pagePing', { frameIds: [0] });
+           row.querySelector('.vol-btn').click();
+           await gate.started;
+           tab._elements[0].volume = 0.75;
+           row.querySelector('.vol-btn').click(); // close: final ping is newer and immediate
+           await until(() => row.querySelector('.vol-btn').title === 'Volume 75%', 'new volume ping');
+           gate.release();
+           await sleep(20);
+           const title = row.querySelector('.vol-btn').title;
+           record('oldPingNewPingVolume', title === 'Volume 75%', { afterRelease: title, expected: 'Volume 75%' });
+         }
+
+         // 2. Adapter availability is part of the same ordered snapshot; an
+         // older ping must not re-enable a control hidden before a newer ping.
+         {
+           const { tab, row } = await add({ title: 'Race adapter ping', url: 'https://open.spotify.com/track/race',
+             elements: [media('Adapter A')], siteButtons: { '[data-testid="control-button-skip-forward"]': { key: 'raceNext' } } });
+           const gate = chrome._mock.deferNextExecuteScript(tab.id, 'pagePing', { frameIds: [0] });
+           row.querySelector('.vol-btn').click();
+           await gate.started;
+           const specs = tab._frames.get(0)._buttonSpecs.get('[data-testid="control-button-skip-forward"]');
+           specs[0].hidden = true;
+           row.querySelector('.vol-btn').click();
+           await until(() => row.querySelector('.next').disabled && row.querySelector('.next').title === 'No next track', 'new adapter ping');
+           gate.release();
+           await sleep(20);
+           const next = { disabled: row.querySelector('.next').disabled, title: row.querySelector('.next').title };
+           record('oldPingNewPingAdapter', next.disabled && next.title === 'No next track', next);
+         }
+
+         // 3. Hold private-player MAIN state while a quick player-mute command
+         // lands. Releasing the old read must not restore unmuted state.
+         {
+           const { tab, row } = await add({ title: 'Race delayed MAIN', url: 'https://www.youtube.com/watch?v=race-main',
+             elements: [media('MAIN A')], player: { muted: false, volume: 20, rate: 1 } });
+           const gate = chrome._mock.deferNextExecuteScript(tab.id, 'ytPlayerState', { world: 'MAIN', frameIds: [0] });
+           row.querySelector('.vol-btn').click();
+           await gate.started;
+           row.querySelector('.player-audio').click();
+           await until(() => tab._frames.get(0)._player.muted && row.querySelector('.player-audio .vs-value').textContent === 'Muted', 'quick mute optimistic/API result');
+           const beforeRelease = row.querySelector('.player-audio .vs-value').textContent;
+           gate.release();
+           await sleep(20);
+           const afterRelease = row.querySelector('.player-audio .vs-value').textContent;
+           record('delayedMainAfterQuickMute', beforeRelease === 'Muted' && afterRelease === 'Muted' && tab._frames.get(0)._player.muted,
+             { beforeRelease, afterRelease, playerMuted: tab._frames.get(0)._player.muted });
+         }
+
+         // 4. Force identical wall-clock timestamps. Numeric operation order,
+         // not >= millisecond comparisons, must keep the newer mute command.
+         {
+           const { tab, row } = await add({ title: 'Race same millisecond', url: 'https://example.com/same-ms',
+             elements: [media('Same-ms A')] });
+           const realNow = Date.now;
+           try {
+             Date.now = () => 1700000000000;
+             const gate = chrome._mock.deferNextExecuteScript(tab.id, 'pagePing', { frameIds: [0] });
+             row.querySelector('.vol-btn').click();
+             await gate.started;
+             row.querySelector('.player-audio').click();
+             await until(() => tab._elements[0].muted && row.querySelector('.player-audio .vs-value').textContent === 'Muted', 'same-ms command');
+             gate.release();
+             await sleep(20);
+             const ui = row.querySelector('.player-audio .vs-value').textContent;
+             record('sameMillisecondCommand', tab._elements[0].muted && ui === 'Muted', { elementMuted: tab._elements[0].muted, ui });
+           } finally {
+             Date.now = realNow;
+           }
+         }
+
+         // 5. A full probe captured for an old document resolves after both a
+         // newer navigation and its newer probe; neither identity nor adapter
+         // availability may roll back.
+         {
+           const { tab, row } = await add({ title: 'Race navigation old', url: 'https://www.youtube.com/watch?v=nav-old',
+             elements: [media('Navigation old')], siteButtons: { '.ytp-next-button': { key: 'oldNext' } } });
+           const gate = chrome._mock.deferNextExecuteScript(tab.id, 'pageProbe');
+           chrome._mock.fireHistoryState(tab.id, 'https://www.youtube.com/watch?v=nav-old-read');
+           await gate.started;
+           chrome._mock.fireCommitted(tab.id, 'https://www.youtube.com/watch?v=nav-new', 'race-new-document');
+           const newUrl = tab.url;
+           tab.title = 'Race navigation new';
+           const frame = tab._frames.get(0);
+           frame.title = tab.title;
+           frame._elements[0].title = 'Navigation new';
+           frame._buttonSpecs.clear();
+           chrome._mock.fireUpdated(tab.id, { url: newUrl, title: tab.title });
+           await until(() => rowFor('Navigation new')?.querySelector('.next').title === 'This site has no next-track control', 'new navigation probe');
+           gate.release();
+           await sleep(20);
+           const current = rowFor('Navigation new');
+           const state = current ? { title: current.querySelector('.t-title').textContent,
+             next: current.querySelector('.next').title, url: tab.url } : null;
+           record('oldProbeAfterNavigation', !!current && state.next === 'This site has no next-track control' && tab.url.includes('nav-new'), state);
+         }
+
+         // 6/7. A paused frame-local A -> playing B switches both identity and
+         // every readout. Then B pauses while C starts in another frame; one
+         // bounded all-frame probe must move frame ownership too. Volume, seek
+         // and PiP commands are asserted on the newly resolved element.
+         {
+           const { tab, row } = await add({ title: 'Race media switch', url: 'https://example.com/media-switch',
+             frames: [
+               { frameId: 0, title: 'Race media switch', elements: [media('A media'), media('B media', { time: 20, duration: 200, volume: 0.4, rate: 1.25 })] },
+               { frameId: 1, title: 'Race media switch', elements: [media('C media', { time: 30, duration: 300, volume: 0.6, rate: 1.5 })] },
+             ] });
+           row.querySelector('.vol-btn').click();
+           await sleep(30);
+           const [a, b] = tab._frames.get(0)._elements;
+           const c = tab._frames.get(1)._elements[0];
+           const probeBefore = chrome._mock.scriptingCalls.filter((call) => call.func === 'pageProbe' && call.target.tabId === tab.id).length;
+           a.pause(); b.play(); chrome._mock.fireUpdated(tab.id, { audible: true });
+           const sameFrame = await settle(() => row.querySelector('.t-title').textContent === 'B media' &&
+             row.querySelector('.pos-readout').textContent.endsWith('/ 3:20') && row.querySelector('.rate-readout').textContent === '1.25×');
+           const sameProbeCount = chrome._mock.scriptingCalls.filter((call) => call.func === 'pageProbe' && call.target.tabId === tab.id).length - probeBefore;
+           record('sameFrameAtoB', sameFrame && sameProbeCount === 1,
+             { title: row.querySelector('.t-title').textContent, position: row.querySelector('.pos-readout').textContent,
+               rate: row.querySelector('.rate-readout').textContent, probes: sameProbeCount });
+
+           const vol = row.querySelector('.vol');
+           vol.value = '0.35'; vol.dispatchEvent(new Event('input', { bubbles: true })); vol.dispatchEvent(new Event('change', { bubbles: true }));
+           await sleep(140);
+           const pos = row.querySelector('.pos');
+           pos.value = '30'; pos.dispatchEvent(new Event('input', { bubbles: true })); pos.dispatchEvent(new Event('change', { bubbles: true }));
+           row.querySelector('.pip').click();
+           await sleep(40);
+           record('sameFrameControlsOnB', Math.abs(b.volume - 0.35) < 0.001 && Math.abs(a.volume - 0.2) < 0.001 &&
+             b.currentTime === 30 && a.currentTime === 10 && b._pip === true && !a._pip,
+             { a: { volume: a.volume, time: a.currentTime, pip: !!a._pip }, b: { volume: b.volume, time: b.currentTime, pip: !!b._pip } });
+
+           const crossBefore = chrome._mock.scriptingCalls.filter((call) => call.func === 'pageProbe' && call.target.tabId === tab.id).length;
+           b.pause(); await c.play(); chrome._mock.fireUpdated(tab.id, { audible: true });
+           const crossFrame = await settle(() => row.querySelector('.t-title').textContent === 'C media' &&
+             row.querySelector('.pos-readout').textContent.endsWith('/ 5:00') && row.querySelector('.rate-readout').textContent === '1.50×');
+           const crossProbeCount = chrome._mock.scriptingCalls.filter((call) => call.func === 'pageProbe' && call.target.tabId === tab.id).length - crossBefore;
+           record('crossFrameAtoB', crossFrame && crossProbeCount === 1,
+             { title: row.querySelector('.t-title').textContent, position: row.querySelector('.pos-readout').textContent,
+               rate: row.querySelector('.rate-readout').textContent, probes: crossProbeCount });
+
+           vol.value = '0.45'; vol.dispatchEvent(new Event('input', { bubbles: true })); vol.dispatchEvent(new Event('change', { bubbles: true }));
+           await sleep(140);
+           pos.value = '40'; pos.dispatchEvent(new Event('input', { bubbles: true })); pos.dispatchEvent(new Event('change', { bubbles: true }));
+           row.querySelector('.pip').click();
+           await sleep(40);
+           record('crossFrameControlsOnB', Math.abs(c.volume - 0.45) < 0.001 && Math.abs(b.volume - 0.35) < 0.001 &&
+             c.currentTime === 40 && b.currentTime === 30 && c._pip === true,
+             { b: { volume: b.volume, time: b.currentTime }, c: { volume: c.volume, time: c.currentTime, pip: !!c._pip } });
+
+           const quietBefore = chrome._mock.scriptingCalls.length;
+           await sleep(1250);
+           const quietCalls = chrome._mock.scriptingCalls.slice(quietBefore).filter((call) => call.target.tabId === tab.id);
+           const steady = quietCalls.filter((call) => call.func === 'pageProbe').length === 0 &&
+             quietCalls.filter((call) => call.func === 'pagePing').length >= 1 &&
+             quietCalls.filter((call) => call.func === 'pagePing').every((call) => JSON.stringify(call.target.frameIds) === '[1]' && !call.target.allFrames);
+           record('steadySingleFramePing', steady, quietCalls);
+         }
+
+         // 8/9. Replacement at the same collector index is still a new media
+         // identity. Removing all media follows the established miss threshold
+         // and produces one truthful no-media reconciliation.
+         {
+           const { tab, row } = await add({ title: 'Race replacement', url: 'https://example.com/replacement',
+             elements: [media('Original A')] });
+           row.querySelector('.vol-btn').click();
+           await sleep(30);
+           const probesBefore = chrome._mock.scriptingCalls.filter((call) => call.func === 'pageProbe' && call.target.tabId === tab.id).length;
+           chrome._mock.replaceMedia(tab.id, 0, 0, media('Replacement B', { time: 60, duration: 240, volume: 0.5, rate: 1.75 }));
+           const replaced = await settle(() => row.querySelector('.t-title').textContent === 'Replacement B' &&
+             row.querySelector('.rate-readout').textContent === '1.75×');
+           const replacementProbes = chrome._mock.scriptingCalls.filter((call) => call.func === 'pageProbe' && call.target.tabId === tab.id).length - probesBefore;
+           record('elementReplacement', replaced && replacementProbes === 1,
+             { title: row.querySelector('.t-title').textContent, rate: row.querySelector('.rate-readout').textContent, probes: replacementProbes });
+           tab._frames.get(0)._elements.splice(0);
+           chrome._mock.fireUpdated(tab.id, { audible: false });
+           const noMedia = await settle(() => row.querySelector('.pos').disabled && row.querySelector('.pos-readout').textContent === '—' &&
+             row.querySelector('.t-title').textContent === 'Race replacement', 5500);
+           record('noMediaReprobe', noMedia, { title: row.querySelector('.t-title').textContent,
+             disabled: row.querySelector('.pos').disabled, position: row.querySelector('.pos-readout').textContent });
+         }
+         return out;
+       })().catch((error) => ({ ...(window.__raceOut ?? {}), error: String(error), stack: error.stack }))`,
+      true,
+      60000,
+    );
+    const expectedRaces = [
+      'oldPingNewPingVolume', 'oldPingNewPingAdapter', 'delayedMainAfterQuickMute',
+      'sameMillisecondCommand', 'oldProbeAfterNavigation', 'sameFrameAtoB',
+      'sameFrameControlsOnB', 'crossFrameAtoB', 'crossFrameControlsOnB',
+      'steadySingleFramePing', 'elementReplacement', 'noMediaReprobe',
+    ];
+    const racesOk = races?.cases && expectedRaces.every((name) => races.cases[name] === true);
+    if (!racesOk) {
+      failed = true;
+      console.error(`FAIL  popup deferred races/current primary: ${JSON.stringify(races)}`);
+    } else {
+      console.log('  ok  popup deferred races: old ping/probe/MAIN responses lose, same-ms commands win, adapter reconciliation composes');
+      console.log('  ok  popup current primary: same/cross-frame A→B, replacement/no-media, volume/seek/PiP on B, single-frame steady ping');
+    }
+
     // let any async fallout surface
     await sleep(800);
     const themeOk =

@@ -28,6 +28,13 @@ function fakeMedia(tag, props) {
     readyState: props.readyState ?? 4,
     isConnected: true,
     title: props.title ?? '',
+    _attributes: {},
+    setAttribute(name, value) {
+      this._attributes[name] = String(value);
+    },
+    getAttribute(name) {
+      return this._attributes[name] ?? null;
+    },
     // minimal EventTarget surface so injected listeners (speed manager) attach
     _listeners: {},
     addEventListener(type, fn) {
@@ -75,6 +82,7 @@ function fakeTab(def) {
       frameId: 0,
       elements: def.elements,
       siteButtons: def.siteButtons,
+      player: def.player,
       tracks: def.tracks,
       trackIndex: def.trackIndex,
       title: def.title,
@@ -110,6 +118,37 @@ function fakeTab(def) {
     const frame = {
       frameId,
       _elements: (frameDef.elements ?? []).map((e) => fakeMedia(e.tag, e)),
+      _player: frameDef.player
+        ? {
+            muted: !!frameDef.player.muted,
+            volume: frameDef.player.volume ?? 100,
+            rate: frameDef.player.rate ?? 1,
+            isMuted() {
+              return this.muted;
+            },
+            mute() {
+              this.muted = true;
+            },
+            unMute() {
+              this.muted = false;
+            },
+            getVolume() {
+              return this.volume;
+            },
+            setVolume(value) {
+              this.volume = value;
+            },
+            getPlaybackRate() {
+              return this.rate;
+            },
+            setPlaybackRate(value) {
+              this.rate = value;
+            },
+            querySelector() {
+              return frame._elements[0] ?? null;
+            },
+          }
+        : null,
       _siteButtons: frameDef.siteButtons ?? {},
       _clicks: {},
       _buttonSpecs: new Map(),
@@ -191,8 +230,8 @@ function fakeTab(def) {
       querySelector(sel) {
         return candidates(frame, sel)[0] ?? null;
       },
-      getElementById() {
-        return null;
+      getElementById(id) {
+        return id === 'movie_player' ? frame._player : null;
       },
       get pictureInPictureElement() {
         return els.find((el) => el._pip) ?? null;
@@ -444,12 +483,6 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
           (chrome._mock._failLog ??= []).push({ func: func?.name, msg: failOnce.message });
           throw new Error(failOnce.message);
         }
-        const deferOnce = chrome._mock._deferOnce;
-        if (deferOnce && deferOnce.tabId === target.tabId && deferOnce.func === func?.name) {
-          chrome._mock._deferOnce = null;
-          (chrome._mock._deferLog ??= []).push({ func: func?.name, tabId: target.tabId });
-          await deferOnce.promise;
-        }
         const before = tab.audible;
         const frameIds = target.allFrames ? [...tab._frames.keys()] : target.frameIds ?? [0];
         for (const frameId of frameIds) {
@@ -459,6 +492,24 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
           frameId,
           result: runIn(tab._docFor(frameId), tab._navigatorFor(frameId)),
         }));
+        // Capture the page result immediately, then optionally hold only its
+        // transport resolution. This models a real response arriving late:
+        // later calls can observe newer page state and settle first, while the
+        // held call still returns its original snapshot. No call is deferred
+        // unless a race scenario explicitly installs a matching gate.
+        const gateIndex = chrome._mock._deferGates.findIndex(
+          (gate) =>
+            gate.tabId === target.tabId &&
+            gate.func === func?.name &&
+            gate.world === (world ?? 'ISOLATED') &&
+            (!gate.frameIds || frameIds.length === gate.frameIds.length && frameIds.every((id, i) => id === gate.frameIds[i])),
+        );
+        if (gateIndex !== -1) {
+          const gate = chrome._mock._deferGates.splice(gateIndex, 1)[0];
+          (chrome._mock._deferLog ??= []).push({ func: func?.name, tabId: target.tabId, world: world ?? 'ISOLATED' });
+          gate.startedResolve({ target: { ...target }, result });
+          await gate.promise;
+        }
         // like real Chrome, where injected play/pause flips the tab's audible
         // state and that arrives as a tabs.onUpdated event
         if (tab.audible !== before) fireUpdated(target.tabId, { audible: tab.audible });
@@ -632,15 +683,25 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
       failNextExecuteScript(tabId, message) {
         this._failOnce = { tabId, message };
       },
-      /** Hold the next matching injection before execution (one shot). */
-      deferNextExecuteScript(tabId, func) {
+      /**
+       * Capture the next matching injection's result, then hold its response.
+       * Defaults remain synchronous/immediate; only the named race that owns a
+       * gate sees delayed completion. `started` resolves with the immutable
+       * transport snapshot so a test can deterministically reverse responses.
+       */
+      deferNextExecuteScript(tabId, func, { world = 'ISOLATED', frameIds = null } = {}) {
         let release;
+        let startedResolve;
         const promise = new Promise((r) => {
           release = r;
         });
-        this._deferOnce = { tabId, func, promise };
-        return { release: () => release() };
+        const started = new Promise((r) => {
+          startedResolve = r;
+        });
+        this._deferGates.push({ tabId, func, world, frameIds, promise, startedResolve });
+        return { started, release: () => release() };
       },
+      _deferGates: [],
       fireCommand(command) {
         for (const fn of commandHandlers) fn(command);
       },
@@ -650,6 +711,15 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
       badgeText() {
         const calls = chrome.action._calls.filter((c) => c.fn === 'setBadgeText');
         return calls.length ? calls[calls.length - 1].text : null;
+      },
+      /** Replace one frame-local element without changing its collector slot. */
+      replaceMedia(id, frameId, index, props) {
+        const frame = tabs.get(id)?._frames.get(frameId);
+        if (!frame || index < 0 || index > frame._elements.length) return null;
+        const replacement = fakeMedia(props.tag ?? 'VIDEO', props);
+        frame._elements[index] = replacement;
+        fireUpdated(id, { audible: tabs.get(id).audible });
+        return replacement;
       },
       /** Simulate a play/pause on a tab's primary element. */
       toggle(id) {
