@@ -84,16 +84,49 @@ async function evalIn(cdp, sessionId, expression, opts = {}) {
   }
   return r.result?.value;
 }
-async function waitFor(fn, ms = 20000, step = 250) {
+function bounded(value, max = 400) {
+  let text;
+  try {
+    text = typeof value === 'string' ? value : JSON.stringify(value) ?? String(value);
+  } catch {
+    text = String(value);
+  }
+  text = text.replace(/\s+/g, ' ').trim();
+  return `${text.slice(0, max)}${text.length > max ? '…' : ''}`;
+}
+
+async function bestEffort(fn) {
+  try {
+    return await fn();
+  } catch (error) {
+    return { diagnosticError: bounded(error?.message ?? error) };
+  }
+}
+
+async function waitFor(fn, ms = 20000, step = 250, stage = 'unspecified prerequisite', observe = null) {
   const t0 = Date.now();
+  let lastValue;
+  let lastError = null;
   for (;;) {
     try {
       const v = await fn();
+      lastValue = v;
+      lastError = null;
       if (v) return v;
-    } catch {
-      // keep polling
+    } catch (error) {
+      lastError = error;
     }
-    if (Date.now() - t0 > ms) throw new Error('waitFor: condition not met in time');
+    if (Date.now() - t0 > ms) {
+      const history = lastError
+        ? `last error: ${bounded(lastError?.message ?? lastError)}`
+        : `last value: ${bounded(lastValue)}`;
+      let observed = '';
+      if (observe) {
+        const state = await bestEffort(observe);
+        observed = `; observed state: ${bounded(state)}`;
+      }
+      throw new Error(`prerequisite [${stage}] timed out after ${ms}ms; ${history}${observed}`);
+    }
     await sleep(step);
   }
 }
@@ -127,6 +160,27 @@ const STATE_EXPR = `(() => {
 })()`;
 
 const state = (cdp, s) => evalIn(cdp, s, STATE_EXPR, { await: true });
+
+const prerequisiteState = (cdp, s) => evalIn(cdp, s, `(() => {
+  const v = document.querySelector('video');
+  const p = document.getElementById('movie_player');
+  return {
+    title: String(document.title || '').slice(0, 120),
+    origin: location.origin,
+    videoPresent: !!v,
+    video: v ? {
+      paused: v.paused,
+      readyState: v.readyState,
+      error: v.error ? { code: v.error.code, message: String(v.error.message || '').slice(0, 120) } : null,
+    } : null,
+    playerApi: {
+      present: !!p,
+      isMuted: typeof p?.isMuted === 'function',
+      getVolume: typeof p?.getVolume === 'function',
+      getPlaybackRate: typeof p?.getPlaybackRate === 'function',
+    },
+  };
+})()`);
 
 async function dumpState(cdp, s, tag) {
   const st = await state(cdp, s);
@@ -163,7 +217,7 @@ async function main() {
       const r = await fetch(`http://127.0.0.1:${PORT}/json/version`);
       const j = await r.json();
       return j.webSocketDebuggerUrl;
-    }, 30000);
+    }, 30000, 250, 'browser debugging websocket');
     ws = new WebSocket(wsUrl);
     await new Promise((res, rej) => {
       ws.addEventListener('open', res);
@@ -175,7 +229,10 @@ async function main() {
     const sw = await waitFor(async () => {
       const { targetInfos } = await cdp.send('Target.getTargets');
       return targetInfos.find((t) => t.type === 'service_worker' && t.url.endsWith('/background.js'));
-    }, 30000);
+    }, 30000, 250, 'extension service worker', async () => {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      return targetInfos.filter((t) => t.type === 'service_worker').slice(0, 8).map((t) => t.url);
+    });
     const swSession = (await cdp.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true })).sessionId;
     const extId = new URL(sw.url).host;
     console.log(`extension loaded: ${extId}`);
@@ -187,6 +244,9 @@ async function main() {
     const ytTabId = await waitFor(
       () => evalIn(cdp, swSession, `chrome.tabs.query({url:'https://www.youtube.com/*'}).then(t => t[0]?.id)`, { await: true }),
       30000,
+      250,
+      'YouTube tab ID',
+      () => prerequisiteState(cdp, ytSession),
     );
     // consent wall handling (EU): accept whatever the page asks once
     await waitFor(async () => {
@@ -205,8 +265,15 @@ async function main() {
         return false;
       }
       return t && t !== 'Before you continue to YouTube' && t !== 'YouTube';
-    }, 45000).catch(() => {});
-    await waitFor(() => evalIn(cdp, ytSession, `!!document.querySelector('video')`), 45000);
+    }, 45000, 250, 'YouTube consent and title readiness', () => prerequisiteState(cdp, ytSession))
+      .catch((error) => console.log(`  ${error.message}`));
+    await waitFor(
+      () => evalIn(cdp, ytSession, `!!document.querySelector('video')`),
+      45000,
+      250,
+      'YouTube video element presence',
+      () => prerequisiteState(cdp, ytSession),
+    );
     // start playback (ads may run first; the main player handles both)
     await evalIn(
       cdp, ytSession,
@@ -217,7 +284,13 @@ async function main() {
        })()`,
       { await: true, gesture: true },
     );
-    await waitFor(() => evalIn(cdp, ytSession, `document.querySelector('video') && !document.querySelector('video').paused`), 45000);
+    await waitFor(
+      () => evalIn(cdp, ytSession, `document.querySelector('video') && !document.querySelector('video').paused`),
+      45000,
+      250,
+      'YouTube video playback start',
+      () => prerequisiteState(cdp, ytSession),
+    );
     // let the player finish initializing (its own volume/mute write-back)
     await sleep(2500);
     const baseline = await dumpState(cdp, ytSession, 'baseline');
@@ -234,29 +307,46 @@ async function main() {
     const popupTabId = await waitFor(
       () => evalIn(cdp, swSession, `chrome.tabs.query({url:'chrome-extension://${extId}/popup.html'}).then(t => t[0]?.id)`, { await: true }),
       10000,
+      250,
+      'extension popup tab ID',
     );
     const rowExpr = `[...document.querySelectorAll('.row')].find((r) => r.querySelector('.t-site')?.textContent.includes('youtube'))`;
     try {
-      await waitFor(() => evalIn(cdp, popupSession, `!!(${rowExpr})`), 6000);
-    } catch {
-      await evalIn(cdp, popupSession, `location.reload()`);
-      await waitFor(() => evalIn(cdp, popupSession, `!!(${rowExpr})`), 20000);
-    }
-    try {
-      // nothing
+      try {
+        await waitFor(
+          () => evalIn(cdp, popupSession, `!!(${rowExpr})`),
+          6000,
+          250,
+          'popup YouTube row (initial)',
+        );
+      } catch (error) {
+        console.log(`  ${error.message}`);
+        await evalIn(cdp, popupSession, `location.reload()`);
+        await waitFor(
+          () => evalIn(cdp, popupSession, `!!(${rowExpr})`),
+          20000,
+          250,
+          'popup YouTube row (after reload)',
+        );
+      }
     } catch (e) {
-      console.log('  popup diagnostics:', JSON.stringify(await evalIn(
-        cdp, popupSession,
-        `({ rows: [...document.querySelectorAll('.row')].map((r) => r.querySelector('.t-site')?.textContent), body: document.body?.innerHTML.length })`,
-      )));
-      console.log('  sw diagnostics:', JSON.stringify(await evalIn(
-        cdp, swSession,
-        `Promise.all([chrome.tabs.query({}), chrome.storage.session.get('recent')]).then(([tabs, s]) => ({
-           tabs: tabs.map((t) => ({ id: t.id, url: (t.url || '').slice(0, 40), audible: t.audible, active: t.active })),
-           recent: s.recent ?? [],
-         }))`,
-        { await: true },
-      )));
+      const [popupDiagnostics, swDiagnostics] = await Promise.all([
+        bestEffort(() => evalIn(
+          cdp, popupSession,
+          `({ rows: [...document.querySelectorAll('.row')].slice(0, 12).map((r) => (r.querySelector('.t-site')?.textContent || '').slice(0, 80)), body: document.body?.innerHTML.length })`,
+        )),
+        bestEffort(() => evalIn(
+          cdp, swSession,
+          `Promise.all([chrome.tabs.query({}), chrome.storage.session.get('recent')]).then(([tabs, s]) => ({
+             tabs: tabs.slice(0, 12).map((t) => ({ id: t.id, origin: (() => { try { return new URL(t.url || '').origin; } catch { return null; } })(), audible: t.audible, active: t.active })),
+             recent: s.recent ?? [],
+           }))`,
+          { await: true },
+        )),
+      ]);
+      console.log('  popup diagnostics:', bounded(popupDiagnostics, 1200));
+      console.log('  sw diagnostics:', bounded(swDiagnostics, 1600));
+      console.log('  YouTube diagnostics:', bounded(await bestEffort(() => prerequisiteState(cdp, ytSession)), 1200));
       throw e;
     }
     await evalIn(cdp, popupSession, `(${rowExpr}).querySelector('.vol-btn').click()`);
@@ -374,7 +464,11 @@ async function main() {
       const applied = await waitFor(async () => {
         const st = await state(cdp, ytSession);
         return st && Math.abs(st.elRate - rate) < 0.01 ? st : null;
-      }, 12000).catch(() => null);
+      }, 12000, 250, `YouTube playback speed ${rate}×`, () => prerequisiteState(cdp, ytSession))
+        .catch((error) => {
+          console.log(`  ${error.message}`);
+          return null;
+        });
       const st = applied ?? (await state(cdp, ytSession));
       rateChecks.push({ rate, elRate: st?.elRate, apiRate: st?.api?.rate, uiRate: st?.uiRate });
       console.log(`  state[rate ${rate}]:`, JSON.stringify(st));
