@@ -27,6 +27,16 @@ const EXT = existsSync(join(ROOT, 'extension', 'manifest.json')) ? join(ROOT, 'e
 const EXT_URL = EXT === ROOT ? '' : '/extension';
 const PORT = 9223;
 const SERVE_PORT = 8080;
+// Routine fixture inventory, replacing the former remote media-page dependency:
+// - e2e-media.html: exact five-element count; deterministic first-audio primary;
+//   play/pause, 7/8 s seeks, long native-rate audio, live MediaStream, multi-tab.
+// - media-audio.html: independent tabs, unknown-duration and badge coverage.
+// - speed-suite.html: native adoption plus nested open-shadow media.
+// - frame-host.html / primary-switch.html: same-origin frame and primary moves.
+// Remote MP4/MP3 and cross-origin YouTube interoperability stay manual in
+// test/media-page.html; no local fixture claims the pending plan-033 live gate.
+const MEDIA_FIXTURE = '/test/e2e-media.html';
+const MEDIA_URL = `http://127.0.0.1:${SERVE_PORT}${MEDIA_FIXTURE}`;
 
 const results = [];
 const ok = (name) => {
@@ -145,7 +155,7 @@ async function main() {
     // phantom assertions — refuse to run instead
     await assertDebugPortFree(PORT);
     await waitFor(async () => {
-      const r = await fetch(`http://127.0.0.1:${SERVE_PORT}/test/media-page.html`);
+      const r = await fetch(MEDIA_URL);
       return r.ok;
     }, 8000);
 
@@ -235,11 +245,11 @@ async function main() {
 
     // media page
     const media = await cdp.send('Target.createTarget', {
-      url: `http://127.0.0.1:${SERVE_PORT}/test/media-page.html`,
+      url: MEDIA_URL,
     });
     const mediaSession = (await cdp.send('Target.attachToTarget', { targetId: media.targetId, flatten: true })).sessionId;
     await cdp.send('Runtime.enable', {}, mediaSession); // temporary diagnostics
-    await waitFor(() => evalIn(cdp, mediaSession, `!!document.querySelector('audio')`));
+    await waitFor(() => evalIn(cdp, mediaSession, `window.mcpE2E?.ready === true`), 15000);
     // pause the canvas live video BEFORE the popup's first probe: it is a
     // LIVE MediaStream element (duration Infinity) that the fixture autoplays
     // at load — left playing, it is always a playing element and the row's
@@ -267,7 +277,7 @@ async function main() {
     // Everything probe-driven works regardless; only the audible-event-driven
     // assertions (live adoption, badge) are gated on this.
     const mediaTabId = await evalIn(
-      cdp, swSession, `chrome.tabs.query({url:'http://127.0.0.1:8080/*'}).then(t => t[0]?.id)`, true,
+      cdp, swSession, `chrome.tabs.query({url:${JSON.stringify(MEDIA_URL)}}).then(t => t[0]?.id)`, true,
     );
     const AUDIBLE_OK =
       (await waitFor(
@@ -345,9 +355,9 @@ async function main() {
       popupSession,
       `document.querySelector('.row .t-site').textContent`,
     );
-    /×\d/.test(probeCount)
-      ? ok(`multi-element count shown (${probeCount.trim()})`)
-      : note(`element count "${probeCount.trim()}" (remote videos may not load — tolerant)`);
+    probeCount.includes('×5')
+      ? ok(`multi-element count shown exactly (${probeCount.trim()})`)
+      : bad('multi-element count shown exactly (five local media elements)', `site="${probeCount.trim()}"`);
 
     // card shows live position data without any expansion
     const posText = await waitFor(
@@ -362,20 +372,18 @@ async function main() {
       : bad('card shows position readout without expansion', 'pos-readout never filled');
 
     // --- play/pause ---------------------------------------------------------
-    // The local 10 s tone may have ended while the card/probe assertions ran
-    // (slower machines); pageToggle then resumes a different element and the
-    // assertion below would be testing the wrong media. Restart the
-    // deterministic local tone first — a real user click path, not a shortcut.
+    // Restart the generated long audio at a known position so the pause/play
+    // section cannot inherit an arbitrary position from detection/probing.
+    // This is a real media play path, not a mock of the page controller.
     const toneRestart = await evalIn(
       cdp,
       mediaSession,
       `(async () => {
          const a = document.querySelectorAll('audio')[0];
-         a.loop = true; // a 10 s tone must not end between the section's clicks
+         a.loop = true; // the primary audio must not end between this section's clicks
          // start at a non-zero position: pageToggle's resume tiers prefer an
          // element that "actually started" (currentTime > 0) — a fast run can
-         // pause before currentTime advances from 0, and the resume would
-         // then land on whichever remote video reached readyState ≥ 2 first
+         // otherwise pause before currentTime advances and select a local video
          a.currentTime = 0.5;
          // the canvas live video never ends; if it is playing, pageToggle
          // would pause-all on the "resume" click instead of resuming the
@@ -393,11 +401,9 @@ async function main() {
       evalIn(cdp, mediaSession, `![...document.querySelectorAll('video, audio')].some((m) => !m.paused && !m.ended)`),
     );
     ok('row play button pauses the page media');
-    // the resume click is the first popup→page interaction after the probes
-    // settle and the media page is still loading remote media — executeScript
-    // "fails intermittently on busy tabs" (the worker comment says the same),
-    // and under load the tone's own playback can stall at t=0 (renderer
-    // starvation) making pageToggle's tiers resume a loaded video instead.
+    // The resume click is the first popup→page interaction after the probes;
+    // under load executeScript can be delayed and playback can stall at t=0,
+    // making pageToggle's tiers resume another loaded local element instead.
     // The user-facing promise is "the page's media resumed" — assert that,
     // with up to three clicks; the assertion itself stays strict.
     let resumed = false;
@@ -428,10 +434,11 @@ async function main() {
     // shared, so a hard browser failure still fails the whole run).
     try {
     const media2 = await cdp.send('Target.createTarget', {
-      url: `http://127.0.0.1:${SERVE_PORT}/test/media-page.html`,
+      url: MEDIA_URL,
     });
     const media2Session = (await cdp.send('Target.attachToTarget', { targetId: media2.targetId, flatten: true })).sessionId;
-    await waitFor(() => evalIn(cdp, media2Session, `!!document.querySelector('audio')`), 15000);
+    await waitFor(() => evalIn(cdp, media2Session, `window.mcpE2E?.ready === true`), 15000);
+    await evalIn(cdp, media2Session, `document.getElementById('canvas-video').pause()`);
     await evalIn(cdp, media2Session, `document.querySelectorAll('audio')[0].play()`);
     if (AUDIBLE_OK) {
       await waitFor(() => evalIn(cdp, popupSession, `document.querySelectorAll('.row').length === 2`));
@@ -441,7 +448,7 @@ async function main() {
       // Fallback only: seed the recent list and reload. This still asserts
       // probe-driven discovery, but is not equivalent to live audible adoption.
       const media2TabId = await evalIn(
-        cdp, swSession, `chrome.tabs.query({url:'http://127.0.0.1:8080/*'}).then(t => t.map(x => x.id))`, true,
+        cdp, swSession, `chrome.tabs.query({url:${JSON.stringify(MEDIA_URL)}}).then(t => t.map(x => x.id))`, true,
       );
       for (const id of media2TabId ?? []) await seedRecent(id);
       await evalIn(cdp, popupSession, `location.reload()`);
@@ -529,9 +536,9 @@ async function main() {
       popupSession,
       `(() => { const p = document.querySelector('.pos'); p.value = '7'; p.dispatchEvent(new Event('input', {bubbles:true})); p.dispatchEvent(new Event('change', {bubbles:true})); })()`,
     );
-    // the row's readout is the element-agnostic truth: under load the
-    // primary element can be the tone or a loaded video — the seek lands
-    // wherever the probe's primary is, and the readout shows 0:07 either way
+    // The readout is the end-to-end position truth. The two local videos are
+    // shorter than seven seconds, so 0:07 also proves the selected primary is
+    // the long audio rather than an arbitrary loaded element.
     await waitFor(() =>
       evalIn(cdp, popupSession, `document.querySelector('.row .pos-readout').textContent.startsWith('0:07')`),
     );
@@ -562,10 +569,9 @@ async function main() {
     ok('volume popover slider reaches the page media');
     await evalIn(cdp, popupSession, `document.querySelector('.row .vol-btn').click()`);
 
-    // deterministic position + element-agnostic readout: the primary element
-    // can flip under load — the seek and the −10 s click both target the row's
-    // primary, so the READOUT is the consistent signal. The media-page tone is
-    // 10 s: seek to 8, back 10 clamps to 0.
+    // Deterministic position + readout: the seek and −10 s click both target
+    // the row's primary. The long local audio seeks to 8, then back 10 clamps
+    // to 0; the short local videos cannot satisfy the 0:08 intermediate state.
     await evalIn(
       cdp,
       popupSession,
@@ -707,7 +713,7 @@ async function main() {
     await cdp.send('Target.closeTarget', { targetId: freshTarget.targetId });
 
     // --- per-page overrides ----------------------------------------------------------
-    // Tab A = media-page (rows[0]), tab B = media-audio (rows[1]); both playing.
+    // Tab A = e2e-media (rows[0]), tab B = media-audio (rows[1]); both playing.
     if (!AUDIBLE_OK) {
       const media2bTabId = await evalIn(
         cdp, swSession, `chrome.tabs.query({url:'http://127.0.0.1:8080/test/media-audio.html'}).then(t => t[0]?.id)`, true,
@@ -827,7 +833,7 @@ async function main() {
     // proves whether any extension path unmuted the tab.
     const muteTabId = await evalIn(
       cdp, swSession,
-      `chrome.tabs.query({url:'http://127.0.0.1:8080/test/media-page.html'}).then(t => t[0].id)`, true,
+      `chrome.tabs.query({url:${JSON.stringify(MEDIA_URL)}}).then(t => t[0].id)`, true,
     );
     await evalIn(
       cdp, swSession,
@@ -927,7 +933,7 @@ async function main() {
     await evalIn(cdp, popupSession, `${row(0)}.querySelector('.menu-btn').click()`);
     await evalIn(cdp, popupSession, `${row(0)}.querySelector('.pin').click()`);
     const target = await evalIn(cdp, swSession, `chrome.storage.session.get('target').then(s => s.target)`, true);
-    const pinnedMediaTabId = await evalIn(cdp, swSession, `chrome.tabs.query({url:'http://127.0.0.1/*'}).then(t => t[0].id)`, true);
+    const pinnedMediaTabId = await evalIn(cdp, swSession, `chrome.tabs.query({url:${JSON.stringify(MEDIA_URL)}}).then(t => t[0].id)`, true);
     target === pinnedMediaTabId
       ? ok('pin writes the target tabId for the keyboard command')
       : bad('pin writes the target tabId for the keyboard command', `target=${target} media=${pinnedMediaTabId}`);
@@ -1017,8 +1023,9 @@ async function main() {
     // --- card speed reflects the real player when no policy is active (fix) ------------
     // Global is 1.00× with no override: the manager is inactive, so the card
     // must show the site's ACTUAL rate, and a step must build on that rate.
-    // The long remote mp3 is the observed element: the 10 s tone would end
-    // mid-assert, and the canvas video's MediaStream forces playbackRate 1.0.
+    // The second generated 180 s audio is the observed element; it remains
+    // finite and playing throughout native-rate adoption. The canvas video's
+    // MediaStream forces playbackRate 1.0 and stays paused for this section.
     await evalIn(
       cdp,
       mediaSession,
@@ -1037,7 +1044,7 @@ async function main() {
     // A lost its detection candidacy in the managed-tab test above (paused +
     // aged out of the recent list) — re-seed it so the popup lists the card
     const aTabIdAgain = await evalIn(
-      cdp, swSession, `chrome.tabs.query({url:'http://127.0.0.1:8080/*'}).then(t => t.find(x => (x.url || '').includes('media-page')).id)`, true,
+      cdp, swSession, `chrome.tabs.query({url:${JSON.stringify(MEDIA_URL)}}).then(t => t[0].id)`, true,
     );
     await evalIn(cdp, swSession, `chrome.storage.session.get('recent').then(s => chrome.storage.session.set({ recent: [...new Set([${aTabIdAgain}, ...(s.recent ?? [])])] }))`, true, 'restore media recent-list entry');
     await evalIn(cdp, popupSession2, `location.reload()`);
@@ -1111,7 +1118,7 @@ async function main() {
         popupSession2,
         `(async () => {
            const { ADAPTERS } = await import('./lib/adapters.js');
-           const tabId = (await chrome.tabs.query({ url: 'http://127.0.0.1:8080/test/media-page.html' }))[0]?.id;
+           const tabId = (await chrome.tabs.query({ url: ${JSON.stringify(MEDIA_URL)} }))[0]?.id;
            const results = await chrome.scripting.executeScript({
              target: { tabId, frameIds: [0] },
              func: ADAPTERS[${JSON.stringify(host)}].transport,
@@ -1134,7 +1141,7 @@ async function main() {
       popupSession2,
       `(async () => {
          const { ADAPTERS } = await import('./lib/adapters.js');
-         const tabId = (await chrome.tabs.query({ url: 'http://127.0.0.1:8080/test/media-page.html' }))[0]?.id;
+         const tabId = (await chrome.tabs.query({ url: ${JSON.stringify(MEDIA_URL)} }))[0]?.id;
          return chrome.scripting.executeScript({
            target: { tabId, frameIds: [0] },
            func: ADAPTERS.youtube.transport,
@@ -1998,7 +2005,7 @@ async function main() {
     await evalIn(
       cdp,
       swSession,
-      `chrome.tabs.query({url:'http://127.0.0.1:8080/test/media-page.html'}).then(t => chrome.tabs.update(t[0].id, {active: true}))`,
+      `chrome.tabs.query({url:${JSON.stringify(MEDIA_URL)}}).then(t => chrome.tabs.update(t[0].id, {active: true}))`,
       true,
     );
     await evalIn(cdp, popupSession2, `location.reload()`);

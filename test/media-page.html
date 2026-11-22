@@ -16,6 +16,13 @@
       <code>http://localhost:8080/test/media-page.html</code>, then click the Media Control toolbar
       icon. Every player below should appear as its own row (the YouTube embed via its iframe).
     </p>
+    <p>
+      <strong>Manual/interoperability fixture.</strong> This page intentionally retains
+      third-party MP4/MP3 media and the cross-origin YouTube embed, including the
+      pending live frame-origin adapter observation. Routine E2E uses the fully
+      local <code>e2e-media.html</code> fixture instead and does not claim embedded-
+      YouTube coverage from local stand-ins.
+    </p>
 
     <h2>Video 1 — Big Buck Bunny (remote mp4)</h2>
     <video src="https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4" controls width="480"></video>
