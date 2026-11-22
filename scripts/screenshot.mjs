@@ -24,11 +24,11 @@
 // is painted; the document's own theme background fills the frame.
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertDebugPortFree, browserName, browserPath as browserPathOf, browserVersion, ensureExtension, extensionArgs } from './browser.mjs';
+import { assertDebugPortFree, browserName, browserPath as browserPathOf, browserVersion, cleanupBrowserRig, ensureExtension, extensionArgs } from './browser.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // the repo keeps the extension in extension/; the packaged archive has it
@@ -96,8 +96,10 @@ async function waitFor(fn, ms = 15000, step = 250) {
 async function main() {
   const server = spawn(process.execPath, [join(ROOT, 'serve.mjs')], { stdio: 'ignore' });
   const profile = mkdtempSync(join(tmpdir(), 'mcp-shots-'));
+  console.log(`temporary profile: ${profile}`);
   let browserProcess = null;
   let ws = null;
+  let cdp = null;
 
   try {
     await assertDebugPortFree(PORT);
@@ -135,7 +137,7 @@ async function main() {
       ws.addEventListener('open', res);
       ws.addEventListener('error', rej);
     });
-    const cdp = new Cdp(ws);
+    cdp = new Cdp(ws);
     await ensureExtension((method, params) => cdp.send(method, params), EXT);
 
     console.log('browser up; waiting for the service worker');
@@ -289,17 +291,8 @@ async function main() {
     console.error('Screenshot failure:', err.message);
     process.exitCode = 1;
   } finally {
-    try {
-      ws?.close();
-    } catch {}
-    try {
-      browserProcess?.kill();
-    } catch {}
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch {}
-    server.kill();
-    process.exit(process.exitCode ?? 0);
+    const cleaned = await cleanupBrowserRig({ browserProcess, cdp, ws, serverProcess: server, profile });
+    if (!cleaned) process.exitCode = 1;
   }
 }
 

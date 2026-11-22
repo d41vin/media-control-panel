@@ -21,8 +21,8 @@
 // the browser-owned bubble.
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
-import { assertDebugPortFree, browserName, browserPath as browserPathOf, browserVersion, ensureExtension, extensionArgs } from './browser.mjs';
+import { mkdtempSync, existsSync } from 'node:fs';
+import { assertDebugPortFree, browserName, browserPath as browserPathOf, browserVersion, cleanupBrowserRig, ensureExtension, extensionArgs } from './browser.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -210,8 +210,10 @@ async function dumpState(cdp, s, tag) {
 
 async function main() {
   const profile = mkdtempSync(join(tmpdir(), 'mcp-yt-'));
+  console.log(`temporary profile: ${profile}`);
   let browserProcess = null;
   let ws = null;
+  let cdp = null;
   try {
     await assertDebugPortFree(PORT);
     const browserPath = browserPathOf();
@@ -244,7 +246,7 @@ async function main() {
       ws.addEventListener('open', res);
       ws.addEventListener('error', rej);
     });
-    const cdp = new Cdp(ws);
+    cdp = new Cdp(ws);
     const loadedId = await ensureExtension((method, params) => cdp.send(method, params), EXT);
 
     const expectedWorkerUrl = loadedId ? `chrome-extension://${loadedId}/background.js` : null;
@@ -714,16 +716,8 @@ async function main() {
     console.error('Real-site check failure:', err.message);
     process.exitCode = 1;
   } finally {
-    try {
-      ws?.close();
-    } catch {}
-    try {
-      browserProcess?.kill();
-    } catch {}
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch {}
-    process.exit(process.exitCode ?? 0);
+    const cleaned = await cleanupBrowserRig({ browserProcess, cdp, ws, profile });
+    if (!cleaned) process.exitCode = 1;
   }
 }
 

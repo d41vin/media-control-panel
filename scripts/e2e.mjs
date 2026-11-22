@@ -12,8 +12,8 @@
 // the script starts serve.mjs itself.
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
-import { assertDebugPortFree, browserName, browserPath as browserPathOf, browserVersion, ensureExtension, extensionArgs } from './browser.mjs';
+import { mkdtempSync, existsSync } from 'node:fs';
+import { assertDebugPortFree, browserName, browserPath as browserPathOf, browserVersion, cleanupBrowserRig, ensureExtension, extensionArgs } from './browser.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -130,8 +130,10 @@ async function waitFor(fn, ms = 8000, step = 250) {
 async function main() {
   const server = spawn(process.execPath, [join(ROOT, 'serve.mjs')], { stdio: 'ignore' });
   const profile = mkdtempSync(join(tmpdir(), 'mcp-e2e-'));
+  console.log(`temporary profile: ${profile}`);
   let browserProcess = null;
   let ws = null;
+  let cdp = null;
 
   try {
     // a zombie browser from a killed/failed run holds the debug port; attaching
@@ -199,7 +201,7 @@ async function main() {
         }
       } catch {}
     });
-    const cdp = new Cdp(ws);
+    cdp = new Cdp(ws);
     // Chrome: load the unpacked extension now (Edge: already loaded by flags)
     const loadedId = await ensureExtension((method, params) => cdp.send(method, params), EXT);
 
@@ -2776,19 +2778,8 @@ async function main() {
     console.error('E2E setup failure:', err.message);
     process.exitCode = 1;
   } finally {
-    try {
-      ws?.close(); // otherwise node's event loop keeps the process alive forever
-    } catch {}
-    try {
-      browserProcess?.kill();
-    } catch {}
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch {}
-    server.kill();
-    // belt: nothing may keep this process alive past the run — a lingering
-    // handle would hold the debug port and poison the next run
-    process.exit(process.exitCode ?? 0);
+    const cleaned = await cleanupBrowserRig({ browserProcess, cdp, ws, serverProcess: server, profile });
+    if (!cleaned) process.exitCode = 1;
   }
 }
 

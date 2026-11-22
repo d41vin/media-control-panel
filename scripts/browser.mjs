@@ -16,8 +16,10 @@
 //     extension id (the same id an unpacked load produces).
 
 import { existsSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 
 export function assertBrowserNode(version = process.versions.node) {
   if (Number(version.split('.')[0]) < 22) {
@@ -142,4 +144,156 @@ export async function ensureExtension(send, extPath) {
   const res = await send('Extensions.loadUnpacked', { path: extPath });
   if (!res?.id) throw new Error(`Chrome refused Extensions.loadUnpacked: ${JSON.stringify(res)}`);
   return res.id;
+}
+
+const delay = (ms) => new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
+const childExited = (child) => child.exitCode !== null || child.signalCode !== null;
+
+/** Wait for one already-spawned child, without turning a pending handle into a detached one. */
+async function awaitChildExit(child, timeoutMs) {
+  if (!child || typeof child.pid !== 'number' || childExited(child)) return true;
+  return new Promise((resolveExit) => {
+    const finish = (exited) => {
+      clearTimeout(timer);
+      child.removeListener('exit', onExit);
+      resolveExit(exited);
+    };
+    const onExit = () => finish(true);
+    const timer = setTimeout(() => finish(childExited(child)), timeoutMs);
+    child.once('exit', onExit);
+  });
+}
+
+/** Close only this rig's socket; never connect to or reuse another browser's endpoint. */
+async function releaseWebSocket(ws) {
+  if (!ws || ws.readyState === 3) return true;
+  let closeError = null;
+  const closed = new Promise((resolveClose) => {
+    const onClose = () => finish(true);
+    const finish = (value) => {
+      clearTimeout(timer);
+      ws.removeEventListener('close', onClose);
+      resolveClose(value);
+    };
+    const timer = setTimeout(() => finish(ws.readyState === 3), 2000);
+    ws.addEventListener('close', onClose, { once: true });
+  });
+  try {
+    if (ws.readyState < 2) ws.close();
+  } catch (error) {
+    closeError = error;
+  }
+  const released = await closed;
+  if (closeError) console.error(`cleanup: closing the owned browser WebSocket failed: ${closeError.message}`);
+  return released && !closeError;
+}
+
+/**
+ * Terminate only the child owned by this invocation (and, on Windows, its
+ * descendants). The PID comes directly from spawn(), never from a port scan.
+ */
+async function stopOwnedProcess(child, label, gracefulWaitMs = 0) {
+  if (!child || typeof child.pid !== 'number' || childExited(child)) return true;
+  if (await awaitChildExit(child, gracefulWaitMs)) return true;
+
+  let terminationError = null;
+  try {
+    if (process.platform === 'win32') {
+      const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        encoding: 'utf8',
+        timeout: 5000,
+        windowsHide: true,
+      });
+      if (result.error || result.status !== 0) {
+        terminationError = result.error ?? new Error(`${result.stderr || result.stdout || `taskkill exited ${result.status}`}`.trim());
+      }
+    } else {
+      child.kill('SIGTERM');
+    }
+  } catch (error) {
+    terminationError = error;
+  }
+
+  let stopped = await awaitChildExit(child, 5000);
+  if (!stopped && process.platform !== 'win32') {
+    try {
+      child.kill('SIGKILL');
+    } catch (error) {
+      terminationError ??= error;
+    }
+    stopped = await awaitChildExit(child, 5000);
+  }
+  if (!stopped) {
+    const detail = terminationError ? `; termination error: ${terminationError.message}` : '';
+    console.error(`cleanup: owned ${label} process tree (PID ${child.pid}) is still running${detail}`);
+  }
+  return stopped;
+}
+
+/** Remove only a direct mcp-* child of the OS temp directory. */
+async function removeCreatedProfile(profile) {
+  const exactProfile = resolve(profile);
+  const unsafe = dirname(exactProfile) !== resolve(tmpdir()) || !basename(exactProfile).startsWith('mcp-');
+  if (unsafe) {
+    console.error(`cleanup failed for temporary profile ${exactProfile}: refusing a path outside the direct mcp-* temp scope`);
+    return false;
+  }
+
+  let lastError;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      await rm(exactProfile, { recursive: true, force: false });
+      console.log(`cleanup: removed temporary profile ${exactProfile}`);
+      return true;
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        console.log(`cleanup: temporary profile is already absent ${exactProfile}`);
+        return true;
+      }
+      lastError = error;
+      const transientWindowsLock = process.platform === 'win32' && ['EBUSY', 'EPERM', 'ENOTEMPTY'].includes(error.code);
+      if (!transientWindowsLock || attempt === 5) break;
+      await delay(200);
+    }
+  }
+  console.error(`cleanup failed for temporary profile ${exactProfile}: ${lastError.code ?? ''} ${lastError.message ?? lastError}`);
+  return false;
+}
+
+/**
+ * Ordered browser-rig shutdown. Cleanup errors are reported and returned as a
+ * false outcome so the caller can set a nonzero status without replacing the
+ * original test/setup error. No path is removed while an owned handle remains.
+ */
+export async function cleanupBrowserRig({ browserProcess, cdp = null, ws = null, serverProcess = null, profile }) {
+  let clean = true;
+  let gracefulCloseAttempted = false;
+
+  if (cdp && ws?.readyState === 1 && browserProcess && !childExited(browserProcess)) {
+    gracefulCloseAttempted = true;
+    try {
+      const request = Promise.resolve(cdp.send('Browser.close')).then(
+        () => ({ closed: true }),
+        (error) => ({ error }),
+      );
+      await Promise.race([request, delay(500)]);
+    } catch (error) {
+      console.warn(`cleanup: Browser.close could not be sent to the owned browser: ${error.message}; falling back to its spawned process tree`);
+    }
+  }
+
+  const socketReleased = await releaseWebSocket(ws);
+  const browserStopped = await stopOwnedProcess(browserProcess, 'browser', gracefulCloseAttempted ? 5000 : 0);
+  // Process termination may have completed a socket close that was in flight.
+  const finalSocketReleased = socketReleased || await releaseWebSocket(ws);
+  const serverStopped = await stopOwnedProcess(serverProcess, 'fixture server');
+
+  if (!browserStopped || !serverStopped || !finalSocketReleased) {
+    clean = false;
+    if (!finalSocketReleased) console.error('cleanup: the owned browser WebSocket did not close within the bounded wait');
+    console.error(`cleanup: retained temporary profile ${resolve(profile)} because owned process/transport handles remain`);
+  } else {
+    clean = await removeCreatedProfile(profile);
+  }
+  return clean;
 }
