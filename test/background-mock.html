@@ -55,6 +55,8 @@
     function fakeStream() {
       const track = {
         stopped: false,
+        ended: false,
+        stopCalls: 0,
         _l: {},
         addEventListener(t, f) {
           (this._l[t] ??= []).push(f);
@@ -63,42 +65,73 @@
           this._l[t] = (this._l[t] ?? []).filter((x) => x !== f);
         },
         stop() {
+          this.stopCalls++;
           this.stopped = true;
+        },
+        end() {
+          this.ended = true;
+          for (const f of [...(this._l.ended ?? [])]) f();
         },
       };
       return { stream: { getTracks: () => [track] }, track };
     }
     const fakeParam = () => ({ value: 1, setTargetAtTime() {} });
+    const audioNodes = [];
+    function fakeNode(kind) {
+      const node = {
+        kind,
+        connections: [],
+        disconnectCalls: 0,
+        connect(n) {
+          this.connections.push(n);
+          return n;
+        },
+        disconnect() {
+          this.disconnectCalls++;
+        },
+      };
+      audioNodes.push(node);
+      return node;
+    }
     // a test may hold AudioContext.resume() open to race a stop against
     // context initialization
     let ctxGate = null;
+    const audioContexts = [];
     class FakeAudioContext {
       constructor() {
         this.currentTime = 0;
         this.state = 'suspended';
+        this.destination = { kind: 'destination' };
+        this.resumeCalls = 0;
+        this.closeCalls = 0;
+        audioContexts.push(this);
       }
       async resume() {
+        this.resumeCalls++;
         if (ctxGate) await ctxGate;
+        if (this.state === 'closed') throw new Error('AudioContext is closed');
         this.state = 'running';
       }
-      createMediaStreamSource() {
-        return { connect: (n) => n, disconnect() {} };
+      createMediaStreamSource(stream) {
+        if (this.state === 'closed') throw new Error('AudioContext is closed');
+        const node = fakeNode('source');
+        node.stream = stream;
+        return node;
       }
       createGain() {
-        return { gain: fakeParam(), connect: (n) => n, disconnect() {} };
+        const node = fakeNode('gain');
+        node.gain = fakeParam();
+        return node;
       }
       createDynamicsCompressor() {
-        return {
-          threshold: fakeParam(),
-          knee: fakeParam(),
-          ratio: fakeParam(),
-          attack: fakeParam(),
-          release: fakeParam(),
-          connect: (n) => n,
-          disconnect() {},
-        };
+        const node = fakeNode('limiter');
+        for (const key of ['threshold', 'knee', 'ratio', 'attack', 'release']) node[key] = fakeParam();
+        return node;
       }
-      async close() {}
+      async close() {
+        this.closeCalls++;
+        this.state = 'closed';
+      }
     }
     Object.defineProperty(navigator, 'mediaDevices', {
       configurable: true,
@@ -116,10 +149,12 @@
     // record what the offscreen document receives and reports
     const offscreenMsgs = [];
     const boostResults = [];
+    const boostEnds = [];
     chrome.runtime.onMessage.addListener((msg) => {
       if (typeof msg?.type !== 'string') return;
       if (msg.type.startsWith('mcp-boost-offscreen-')) offscreenMsgs.push(msg);
       if (msg.type === 'mcp-boost-result') boostResults.push(msg);
+      if (msg.type === 'mcp-boost-ended') boostEnds.push(msg);
     });
 
     // Unfocused tabs get their timers clamped to >=1s by Chromium, so fixed
@@ -1080,6 +1115,185 @@
     assert('stop racing AudioContext initialization drops the stream (no graph, no result)',
       ctxRaceCall.track.stopped === true && boostResults.length === resultsBeforeCtxRace,
       `trackStopped=${ctxRaceCall.track.stopped} results=${boostResults.length}/${resultsBeforeCtxRace}`);
+
+    // --- request ownership: reuse, delayed end and actual graph cleanup ------------
+    const lastBoostStart = (tabId) => offscreenMsgs
+      .filter((m) => m.tabId === tabId && m.type === 'mcp-boost-offscreen-start')
+      .at(-1);
+
+    // A new request reuses the existing chain. It must adopt that request before
+    // reporting success, otherwise the current reset is rejected by the old owner.
+    const reuseNodeMark = audioNodes.length;
+    mock.fireMessage({ type: 'mcp-boost-start', tabId: 1, gain: 220 });
+    gumBefore = gumCalls.length;
+    await until(() => gumCalls.length > gumBefore);
+    const reuseOriginalCall = gumCalls.at(-1);
+    reuseOriginalCall.resolve();
+    await until(async () => (await chrome.storage.session.get('boosts')).boosts?.[1]?.state === 'active');
+    const reuseOldReq = lastBoostStart(1).reqId;
+    const reuseNodes = audioNodes.slice(reuseNodeMark);
+    const reuseForwards = startForwards(1);
+    const reuseResults = boostResults.length;
+    mock.fireMessage({ type: 'mcp-boost-start', tabId: 1, gain: 280 });
+    await until(() => startForwards(1) === reuseForwards + 1 && boostResults.length > reuseResults);
+    await until(async () => (await chrome.storage.session.get('boosts')).boosts?.[1]?.gain === 280);
+    const reuseNewReq = lastBoostStart(1).reqId;
+    assert('controlled reuse adds no second capture and has a distinct live request',
+      gumCalls.at(-1) === reuseOriginalCall && reuseNewReq !== reuseOldReq &&
+        reuseNodes.length === 3,
+      `gum=${gumCalls.length} oldReq=${reuseOldReq} newReq=${reuseNewReq} nodes=${reuseNodes.length}`);
+
+    const reuseStopMark = offscreenMsgs.length;
+    const reuseDocCloses = chrome.offscreen._closed;
+    const reuseTrackStops = gumCalls.reduce((n, call) => n + call.track.stopCalls, 0);
+    mock.fireMessage({ type: 'mcp-boost-stop', tabId: 1 });
+    await until(() => cleared(1));
+    await new Promise((r) => setTimeout(r, 150));
+    const reuseStops = offscreenMsgs.slice(reuseStopMark)
+      .filter((m) => m.tabId === 1 && m.type === 'mcp-boost-offscreen-stop');
+    assert('current reset routes to and stops exactly one reused chain',
+      reuseStops.length === 1 && reuseStops[0].reqId === reuseNewReq &&
+        reuseOriginalCall.track.stopCalls === 1 &&
+        gumCalls.reduce((n, call) => n + call.track.stopCalls, 0) === reuseTrackStops + 1 &&
+        gumCalls.every((call) => call.track.stopped || call.track.ended),
+      `stops=${JSON.stringify(reuseStops)} trackStops=${reuseOriginalCall.track.stopCalls} live=${gumCalls.filter((call) => !call.track.stopped && !call.track.ended).length}`);
+    assert('reused source→gain→limiter→destination graph disconnects exactly once',
+      reuseNodes[0].kind === 'source' && reuseNodes[1].kind === 'gain' && reuseNodes[2].kind === 'limiter' &&
+        reuseNodes[0].connections[0] === reuseNodes[1] &&
+        reuseNodes[1].connections[0] === reuseNodes[2] &&
+        reuseNodes[2].connections[0].kind === 'destination' &&
+        reuseNodes.every((node) => node.disconnectCalls === 1),
+      `nodes=${JSON.stringify(reuseNodes.map((n) => ({ kind: n.kind, disconnects: n.disconnectCalls })))}`);
+    const reuseDocReleased = await until(
+      () => chrome.offscreen._created - chrome.offscreen._closed === 0 &&
+        chrome.offscreen._closed === reuseDocCloses + 1,
+    );
+    assert('reused-chain reset releases its idle document exactly once', reuseDocReleased === true,
+      `created=${chrome.offscreen._created} closed=${chrome.offscreen._closed} before=${reuseDocCloses}`);
+
+    // Capture the old listener BEFORE the explicit stop removes it. Invoking that
+    // retained callback models an already-queued natural-end delivery. It must not
+    // delete the replacement chain, and its old request must not clear worker state.
+    mock.fireMessage({ type: 'mcp-boost-start', tabId: 1, gain: 230 });
+    gumBefore = gumCalls.length;
+    await until(() => gumCalls.length > gumBefore);
+    const oldEndCall = gumCalls.at(-1);
+    oldEndCall.resolve();
+    await until(async () => (await chrome.storage.session.get('boosts')).boosts?.[1]?.state === 'active');
+    const oldEndReq = lastBoostStart(1).reqId;
+    const queuedOldEnd = oldEndCall.track._l.ended[0];
+    mock.fireMessage({ type: 'mcp-boost-stop', tabId: 1 });
+    await until(() => cleared(1) && oldEndCall.track.stopped);
+
+    const newEndNodeMark = audioNodes.length;
+    mock.fireMessage({ type: 'mcp-boost-start', tabId: 1, gain: 240 });
+    gumBefore = gumCalls.length;
+    await until(() => gumCalls.length > gumBefore);
+    const newEndCall = gumCalls.at(-1);
+    newEndCall.resolve();
+    await until(async () => (await chrome.storage.session.get('boosts')).boosts?.[1]?.state === 'active');
+    const newEndReq = lastBoostStart(1).reqId;
+    const newEndNodes = audioNodes.slice(newEndNodeMark);
+    queuedOldEnd();
+    mock.fireMessage({ type: 'mcp-boost-ended', tabId: 1, reqId: oldEndReq });
+    await new Promise((r) => setTimeout(r, 200));
+    assert('old natural-end delivery cannot clear or disconnect the replacement boost',
+      (await chrome.storage.session.get('boosts')).boosts?.[1]?.state === 'active' &&
+        chrome.offscreen._created - chrome.offscreen._closed === 1 &&
+        !newEndCall.track.stopped && newEndNodes.every((node) => node.disconnectCalls === 0) &&
+        !boostEnds.some((m) => m.tabId === 1 && m.reqId === newEndReq),
+      `boosts=${JSON.stringify((await chrome.storage.session.get('boosts')).boosts)} ends=${JSON.stringify(boostEnds.slice(-4))}`);
+    mock.fireMessage({ type: 'mcp-boost-stop', tabId: 1 });
+    await until(() => cleared(1));
+    await new Promise((r) => setTimeout(r, 150));
+    assert('replacement pipeline remains stoppable after stale end traffic',
+      newEndCall.track.stopCalls === 1 && newEndNodes.every((node) => node.disconnectCalls === 1),
+      `trackStops=${newEndCall.track.stopCalls} disconnects=${newEndNodes.map((n) => n.disconnectCalls)}`);
+
+    // A genuine current end carries its owner and is idempotent: duplicate DOM end
+    // callbacks cannot duplicate messages, graph disposal or context/document close.
+    const naturalNodeMark = audioNodes.length;
+    const naturalDocCloses = chrome.offscreen._closed;
+    mock.fireMessage({ type: 'mcp-boost-start', tabId: 4, gain: 210 });
+    gumBefore = gumCalls.length;
+    await until(() => gumCalls.length > gumBefore);
+    const naturalCall = gumCalls.at(-1);
+    naturalCall.resolve();
+    await until(async () => (await chrome.storage.session.get('boosts')).boosts?.[4]?.state === 'active');
+    const naturalReq = lastBoostStart(4).reqId;
+    const naturalContext = audioContexts.at(-1);
+    const naturalCloseCalls = naturalContext.closeCalls;
+    const queuedNaturalEnd = naturalCall.track._l.ended[0];
+    naturalCall.track.end();
+    queuedNaturalEnd(); // an already-queued duplicate callback must be a no-op
+    await until(() => cleared(4));
+    const naturalEnds = boostEnds.filter((m) => m.tabId === 4 && m.reqId === naturalReq);
+    const naturalNodes = audioNodes.slice(naturalNodeMark);
+    const naturalClosed = await until(() =>
+      naturalContext.state === 'closed' && naturalContext.closeCalls === naturalCloseCalls + 1 &&
+      chrome.offscreen._closed === naturalDocCloses + 1,
+    );
+    assert('current natural end is request-scoped and releases each resource once',
+      naturalEnds.length === 1 && naturalCall.track.ended && naturalCall.track.stopCalls === 0 &&
+        naturalNodes.every((node) => node.disconnectCalls === 1) && naturalClosed === true,
+      `ends=${JSON.stringify(boostEnds.filter((m) => m.tabId === 4).slice(-3))} contextCloses=${naturalContext.closeCalls - naturalCloseCalls} docCloses=${chrome.offscreen._closed - naturalDocCloses} disconnects=${naturalNodes.map((n) => n.disconnectCalls)}`);
+
+    // --- pending startup reserves the shared AudioContext -------------------------
+    // One installed chain owns tab 1. Tab 4 has acquired the SAME context but is
+    // held inside resume(); stopping tab 1 must not close that reserved context.
+    mock.fireMessage({ type: 'mcp-boost-start', tabId: 1, gain: 200 });
+    gumBefore = gumCalls.length;
+    await until(() => gumCalls.length > gumBefore);
+    const contextOwnerCall = gumCalls.at(-1);
+    contextOwnerCall.resolve();
+    await until(async () => (await chrome.storage.session.get('boosts')).boosts?.[1]?.state === 'active');
+    const reservedContext = audioContexts.at(-1);
+    const reservedCloseCalls = reservedContext.closeCalls;
+    const reservedResumeCalls = reservedContext.resumeCalls;
+    reservedContext.state = 'suspended';
+
+    const reservedStartMark = startForwards(4);
+    mock.fireMessage({ type: 'mcp-boost-start', tabId: 4, gain: 260 });
+    await until(() => startForwards(4) === reservedStartMark + 1);
+    gumBefore = gumCalls.length;
+    await until(() => gumCalls.length > gumBefore);
+    const reservedStartCall = gumCalls.at(-1);
+    const reservedCtxRelease = { fire: null };
+    ctxGate = new Promise((r) => {
+      reservedCtxRelease.fire = r;
+    });
+    reservedStartCall.resolve();
+    await until(() => reservedContext.resumeCalls === reservedResumeCalls + 1);
+
+    const unrelatedStopMark = offscreenMsgs.length;
+    mock.fireMessage({ type: 'mcp-boost-stop', tabId: 1 });
+    await until(() => cleared(1));
+    await until(() => offscreenMsgs.slice(unrelatedStopMark).some(
+      (m) => m.tabId === 1 && m.type === 'mcp-boost-offscreen-stop',
+    ));
+    assert('unrelated last-chain stop keeps the pending startup context reservation alive',
+      reservedContext.closeCalls === reservedCloseCalls && reservedStartCall.track.stopCalls === 0 &&
+        chrome.offscreen._created - chrome.offscreen._closed === 1,
+      `closeCalls=${reservedContext.closeCalls}/${reservedCloseCalls} trackStops=${reservedStartCall.track.stopCalls} liveDoc=${chrome.offscreen._created - chrome.offscreen._closed}`);
+
+    ctxGate = null;
+    reservedCtxRelease.fire();
+    await until(async () => (await chrome.storage.session.get('boosts')).boosts?.[4]?.state === 'active');
+    assert('released pending startup completes on its original live AudioContext',
+      (await chrome.storage.session.get('boosts')).boosts?.[4]?.state === 'active' &&
+        audioContexts.at(-1) === reservedContext && reservedContext.state === 'running' &&
+        reservedContext.closeCalls === reservedCloseCalls && reservedStartCall.track.stopCalls === 0,
+      `state=${reservedContext.state} closes=${reservedContext.closeCalls} contexts=${audioContexts.length} boosts=${JSON.stringify((await chrome.storage.session.get('boosts')).boosts)}`);
+    const reservedStopDocCloses = chrome.offscreen._closed;
+    mock.fireMessage({ type: 'mcp-boost-stop', tabId: 4 });
+    await until(() => cleared(4));
+    const reservedCleanup = await until(() =>
+      reservedStartCall.track.stopCalls === 1 && reservedContext.closeCalls === reservedCloseCalls + 1 &&
+      chrome.offscreen._closed === reservedStopDocCloses + 1,
+    );
+    assert('final pending-start-turned-chain stop releases track, context and document once',
+      reservedCleanup === true,
+      `trackStops=${reservedStartCall.track.stopCalls} contextCloses=${reservedContext.closeCalls - reservedCloseCalls} docCloses=${chrome.offscreen._closed - reservedStopDocCloses}`);
 
     // --- tab close stops the boost (the only implicit stop) ---------------------
     // Boost is tab-level, but it must not outlive its tab: closing the tab

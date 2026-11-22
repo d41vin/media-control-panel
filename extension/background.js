@@ -1062,9 +1062,11 @@ async function routeMessage(msg, sender) {
       return;
     }
     case 'mcp-boost-ended': {
-      // the stream ended on its own (tab closed, capture killed) — the state
-      // must tell the truth, so the entry goes immediately
+      // Only the chain's current request may end this tab's state. An old
+      // notification can arrive after stop/restart or pipeline reuse; clearing
+      // here without its owner would also close a document newer tabs need.
       if (typeof msg.tabId !== 'number') return;
+      if (boostReqs.get(msg.tabId) !== msg.reqId) return;
       clearBoostTimer(msg.tabId);
       boostReqs.delete(msg.tabId);
       releaseBoostStart(msg.tabId);

@@ -24,11 +24,15 @@
 // and no graph is built — no orphaned capture, no leaked audio, no lingering
 // recording indicator, no result that could resurrect a stopped boost.
 
-const chains = new Map(); // tabId -> { stream, source, gain, limiter, onEnded }
-const starting = new Map(); // tabId -> { reqId, cancelled } — gUM in flight
+const chains = new Map(); // tabId -> { reqId, stream, source, gain, limiter, onEnded }
+const starting = new Map(); // tabId -> { reqId, cancelled } — startup reservation
 let ctx = null;
+// Detach a closing context immediately, but make the next acquisition wait for
+// its close. A new reservation can therefore never acquire a dying context.
+let ctxClose = Promise.resolve();
 
 async function getCtx() {
+  await ctxClose;
   if (!ctx) ctx = new AudioContext();
   if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
   return ctx;
@@ -58,7 +62,9 @@ function stopTracks(stream) {
 async function start(msg) {
   const existing = chains.get(msg.tabId);
   if (existing) {
-    // one pipeline per tab: a second start (stale click) only re-points gain
+    // one pipeline per tab: reuse atomically transfers ownership BEFORE the
+    // worker can send the new request's reset. The stream/graph stay put.
+    existing.reqId = msg.reqId;
     setGain(existing, msg.gain);
     send({ type: 'mcp-boost-result', tabId: msg.tabId, ok: true, gain: msg.gain, reqId: msg.reqId });
     return;
@@ -82,6 +88,7 @@ async function start(msg) {
     });
   } catch (e) {
     if (starting.get(msg.tabId) === req) starting.delete(msg.tabId);
+    void maybeCloseCtx();
     if (!req.cancelled) {
       send({
         type: 'mcp-boost-result',
@@ -140,15 +147,23 @@ async function start(msg) {
       return;
     }
 
-    const onEnded = () => {
+    const chain = { reqId: msg.reqId, stream, source, gain, limiter, onEnded: null };
+    chain.onEnded = () => {
+      // A callback already queued when this chain was stopped can run after a
+      // replacement is installed. It owns only its own chain, never the map's
+      // current occupant. Reuse updates chain.reqId, so a genuine end names
+      // the live request while an old in-flight notification remains stale.
+      if (chains.get(msg.tabId) !== chain) return;
       chains.delete(msg.tabId);
-      send({ type: 'mcp-boost-ended', tabId: msg.tabId });
+      disposeChain(chain, false);
+      send({ type: 'mcp-boost-ended', tabId: msg.tabId, reqId: chain.reqId });
+      void maybeCloseCtx();
     };
-    for (const track of stream.getTracks()) track.addEventListener('ended', onEnded);
+    for (const track of stream.getTracks()) track.addEventListener('ended', chain.onEnded);
 
     // the chain remembers its request id: a delayed stop from an older
     // request can never tear down this pipeline
-    chains.set(msg.tabId, { reqId: msg.reqId, stream, source, gain, limiter, onEnded });
+    chains.set(msg.tabId, chain);
     if (starting.get(msg.tabId) === req) starting.delete(msg.tabId);
     send({ type: 'mcp-boost-result', tabId: msg.tabId, ok: true, gain: msg.gain, reqId: msg.reqId });
   } catch (e) {
@@ -180,13 +195,29 @@ function disposeNodes(nodes) {
   }
 }
 
-/** Close the shared context once no successful pipeline needs it. */
-async function maybeCloseCtx() {
-  if (chains.size) return;
-  if (ctx) {
-    await ctx.close().catch(() => {});
-    ctx = null;
+function disposeChain(chain, stopStream) {
+  for (const track of chain.stream.getTracks()) {
+    track.removeEventListener('ended', chain.onEnded);
+    if (stopStream) track.stop();
   }
+  disposeNodes([chain.source, chain.gain, chain.limiter]);
+}
+
+/** Close only when neither an installed chain nor a start reserves it. */
+async function maybeCloseCtx() {
+  if (chains.size || starting.size) return;
+  const closing = ctx;
+  if (!closing) {
+    await ctxClose;
+    return;
+  }
+  // Remove the context from acquisition immediately. The close itself is
+  // serialized with getCtx(), so a start arriving now waits and then creates
+  // a fresh context instead of resuming one whose close is already pending.
+  ctx = null;
+  const previousClose = ctxClose;
+  ctxClose = previousClose.then(() => closing.close()).catch(() => {});
+  await ctxClose;
 }
 
 function setGain(chain, pct) {
@@ -200,6 +231,10 @@ async function stop(tabId, reqId) {
   const pendingReq = starting.get(tabId);
   if (pendingReq && (reqId === undefined || pendingReq.reqId === reqId)) {
     pendingReq.cancelled = true;
+    // The browser operation itself cannot be aborted, but its reservation can:
+    // late settlement sees req.cancelled and drops any acquired stream. Do not
+    // let a hung getUserMedia/resume keep the shared context alive forever.
+    if (starting.get(tabId) === pendingReq) starting.delete(tabId);
   }
   const chain = chains.get(tabId);
   if (!chain) {
@@ -210,11 +245,7 @@ async function stop(tabId, reqId) {
     return; // a newer pipeline owns this tab
   }
   chains.delete(tabId);
-  for (const track of chain.stream.getTracks()) {
-    track.removeEventListener('ended', chain.onEnded);
-    track.stop();
-  }
-  disposeNodes([chain.source, chain.gain, chain.limiter]);
+  disposeChain(chain, true);
   await maybeCloseCtx();
 }
 
