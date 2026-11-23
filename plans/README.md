@@ -36,7 +36,175 @@ Status values: TODO | IN PROGRESS | DONE | BLOCKED (with one-line reason) | REJE
 
 **All 20 plans are DONE** (executed and committed 2026-11-05/06; verification battery green on Chrome 156.0.8078.80 — npm test, harness 100+12, e2e 132/132, youtube-check 13/13). Notes: plan 014's per-section e2e isolation landed for the three densest regions; a full fixture-ownership refactor (each section owning its fixtures) was deliberately deferred — the sections share live fixture lifecycles, and the contiguous wrapping cut through them (documented in the session); plan 020's C13 outcome is the documentation branch (no code change), C15's the fix branch.
 
-## Recommended execution order (rationale)
+---
+
+# Deep audit backlog — 2026-11-23
+
+Generated at commit `6d3d44f` after a second deep, read-only audit across all
+nine categories. The operator selected every validated finding and both bounded
+direction spikes plus the operator-requested profile cleanup. Plans 021–036
+are executed by separate executor agents in the
+shared isolated worktree/branch `advisor/deep-2026-11-23`; the advisor reviews
+each diff and maintains this index. Statuses below refer to reviewed work in
+that isolated branch, never to unmerged changes on `main`.
+
+## Recommended execution order & status
+
+Dependency order, not numeric order: **021 → 031 → 022 → 036 → 023 → 024 →
+025 → 026 → 027 → 028 → 033 → 034 → 035 → 029 → 030 → 032**. Plan 031 now
+precedes live transport checks because the YouTube rerun exposed
+endpoint/worker-identity ambiguity; plan 036 follows transport immediately to
+stop the measured Chrome-profile storage leak. Plan 032 is intentionally
+last and records only verification actually observed after the other work.
+At the operator's request, plans 024, 025 and 035 may implement in separate
+advisor worktrees while 023 runs; their diffs integrate in dependency order.
+The operator subsequently selected implementation-first execution: retain
+quick static checks and focused regression code, but stop repeated full
+fixture/browser suites per plan. Runtime checks not actually executed remain
+explicitly pending final operator acceptance rather than being claimed green.
+
+| Plan | Title | Priority | Effort | Depends on | Status | Findings |
+|------|-------|----------|--------|------------|--------|----------|
+| 021 | Restore diagnostic, reproducible browser-rig startup | P1 | M | — | DONE | 16, 17, 18 |
+| 022 | Make previous/next truthful, frame-correct, and track-refreshing | P1 | M/L | 021, 031 | DONE | 1–4 |
+| 036 | Reap test browsers and delete temporary profiles reliably | P1 | S/M | 022, 031 | DONE | Operator storage cleanup |
+| 023 | Order popup reads and follow current primary media | P1 | M/L | 022, 036 | DONE | 5, 6 and stale reads in 2/3 |
+| 024 | Expire YouTube player-sync suppression on one clock | P1 | S | 022 | DONE | 7 |
+| 025 | Make speed navigation, installation, and persistence atomic | P1 | L | 024 | DONE | 8–10 |
+| 026 | Keep boost pipelines and AudioContext lifetime request-safe | P1 | M | 025 | DONE | 11, 12 |
+| 027 | Apply seek boundaries to keyboard and slider controls | P2 | S | 023 | DONE | 13 |
+| 028 | Restore mutation-scoped media discovery | P2 | S | 025 | DONE | 14 |
+| 031 | Harden browser discovery, port ownership, and Node prerequisites | P2 | S/M | 021 | DONE | 22–24 |
+| 033 | Prototype adapters selected from actual media-frame origin | P3 spike | M | 022, 023, 025 | BLOCKED — live embed gate awaits operator acceptance | Direction 1 |
+| 034 | Design explicit opt-in per-host speed profiles | P3 spike | S/M | 025 | DONE | Direction 2 |
+| 035 | Restrict fixture-server hosts and readable files | P2 | S | 021, 031 | DONE | 15 |
+| 029 | Make browser coverage explicit and deterministic | P2 | M/L | 021–028, 031, 033, 035, 036 | DONE | 19, 20, 25, 26 |
+| 030 | Verify actual MV3 worker restart/session reacquisition | P2 | M | 021, 025, 029 | DONE — scenario added; execution pending | 21 |
+| 032 | Reconcile final docs with behavior and executed verification | P2 | S/M | 030, 031, 033, 034, 035, 036 | DONE | 27 + final evidence |
+
+Status values: TODO | IN PROGRESS | DONE | BLOCKED (one-line reason) |
+REJECTED (one-line rationale). An executor STOP always returns to the advisor;
+it is not silently converted into reduced scope or a passing test.
+
+## Review log
+
+- **021 — APPROVE** (`2f0c3a6`, `3ac957a`, `47d995a`). Advisor reran static
+  checks, full harness, headless E2E **132/132**, headed E2E **131/131**, and
+  capture probe successfully. Capture's activeTab refusal was explicitly
+  reported. YouTube diagnostics named the tab-ID prerequisite with healthy
+  page/player state; exact endpoint/worker identity moved forward to 031.
+  Full diff was limited to the three planned script files.
+- **031 — APPROVE** (`cfd2b13`, `251637b`, `125e6b9`). Advisor reran static
+  checks, full harness, E2E **132/132**, real YouTube **13/13**, and capture
+  probe. Injected browser-path/Node-version checks passed; all five affected
+  rigs rejected controlled occupied ports with the correct diagnostic. The
+  eight changed files were all in scope and no dependencies were added.
+- **022 — APPROVE** (`df83245`, `1d3c14f`, `20e2af5`, `cbba5db`).
+  Advisor reviewed all six adapter mappings, independent frame ownership,
+  action/result invalidation, and full track-metadata reconciliation. Static
+  checks and the complete harness passed; the final independent E2E run passed
+  **134/134**, including actual fixture track transitions and selected-frame
+  clicks. One earlier native-rate timeout retained its assertion and gained
+  failure evidence for plan 023; post-navigation test readiness was corrected.
+  Real YouTube remained **13/13 plus one explicit SKIP**: neither focused
+  public-playlist setup exposed the required usable first-video Previous/Next
+  state, so live playlist navigation is unverified, not claimed as passing.
+- **036 — APPROVE** (`92095fd`). The shared rig cleanup uses owned-CDP
+  shutdown, bounded transport/process waits, PID-tree-only fallback, scoped
+  profile removal and visible failures. The executor proved two harness and
+  two E2E runs left no profiles/processes; advisor independently reran the
+  harness, E2E **134/134**, static checks and induced null-browser setup
+  failure. The original setup exit 1 was preserved, its profile was removed,
+  and no `mcp-*` directories/processes remained. YouTube stayed **13/13 plus
+  one named playlist SKIP**; capture stayed explicitly refused by activeTab.
+  The screenshot rig retained its unrelated, truthful action-popup exit 1
+  and unchanged image hashes.
+- **023 — IMPLEMENTATION APPROVED; RUNTIME ACCEPTANCE PENDING** (`81c3d7e`,
+  `1e24615`). Numeric generations, guarded probes/MAIN reads and stable media
+  identity landed. The focused pre-fix mock reproduced stale state and post-core
+  harness passed; static checks passed after integration. The already-active
+  E2E reached **134/135**, stopping at the new fixture's duration readiness;
+  its Blob-MIME adjustment is committed but unexecuted, so no real-Chrome
+  primary-movement pass is claimed.
+- **024 / 035 — IMPLEMENTATION APPROVED; RUNTIME ACCEPTANCE PENDING**
+  (`ab0e4fc`, `205efd4`). The two-clock fix and fixture-server Host/root
+  restrictions integrated cleanly with static checks passing. Plan 024 has a
+  deterministic mixed-clock pre-fix reproduction; plan 035 writes 58 security/
+  compatibility checks. Their browser/server runtime suites were deliberately
+  not rerun under the operator's implementation-first workflow.
+- **025 / 027 — IMPLEMENTATION APPROVED; RUNTIME ACCEPTANCE PENDING**
+  (`95dcb6d`, `2ce9414`, `74938db`, `06e2b1c`, `52bf5f6`, `c58042b`,
+  `dfed2f6`). Navigation revision ownership, ordered manager installs,
+  immutable serialized persistence and consistent seek refusal integrated
+  without conflicts. Static contracts pass; both deferred-response and gated-
+  storage mocks remain present. Harness/browser/restart checks were not run
+  under the implementation-first workflow and are not claimed as passing.
+- **033 / 034 — INVESTIGATION/DESIGN INTEGRATED** (`f2d238f`, `3a13486`).
+  Embedded-adapter runtime is unchanged: trusted document-bound frame URLs are
+  source-feasible, but live embedded controls/private APIs remain a named
+  operator acceptance gate, not a proven support or negative result. The
+  exact-host opt-in speed-profile proposal is design-only, with no runtime
+  feature or persistent host data added. Static checks pass after integration.
+- **026 — IMPLEMENTATION APPROVED; RUNTIME ACCEPTANCE PENDING** (`b1a4a83`).
+  Reuse transfers request ownership, natural end is request-scoped, and pending
+  starts reserve the shared AudioContext through serialized close/acquisition.
+  Static checks pass after integration. Capture race, headed and real-capture
+  suites remain explicitly unexecuted under the operator acceptance workflow.
+- **028 — IMPLEMENTATION APPROVED; RUNTIME ACCEPTANCE PENDING** (`7f2d04c`).
+  Mutation scans now use inserted subtrees, explicit media roots and open-root
+  registration on the one existing observer, with detached-root pruning and
+  plan 025 semantics preserved. Static serialization/collection contracts pass;
+  focused browser discovery and disconnect checks remain unexecuted.
+- **029 — IMPLEMENTATION APPROVED; RUNTIME ACCEPTANCE PENDING**
+  (`8c0c036`, `38436ff`, `c354aed`, `4e96837`). The reset assertion now checks
+  its actual storage predicate; E2E enumerates PASS/FAIL/SKIP and reduced
+  coverage; routine media is local/reproducible with remote interoperability
+  preserved manually; seven positive sleeps became readiness predicates.
+  No artifact was deleted without proof. Static checks pass; all fixture,
+  network, harness and headless/headed runtime checks remain unexecuted.
+- **030 — REAL-WORKER SCENARIO IMPLEMENTED; EXECUTION PENDING** (`090974e`).
+  Exact-ID worker stop/wake, stale-session rejection and fresh-session state/
+  command recovery are now covered in E2E, alongside orphaned non-live boost
+  convergence. Static checks pass. Chrome protocol behavior, persistence and
+  command recovery were not executed; mock restart pages remain simulations.
+- **Cleanup policy (operator-approved)**: plans may delete test-only helpers,
+  fixtures or artifacts only after proving them unreferenced and superseded.
+  Delete each invocation's browser profile immediately, raw verification
+  helpers/logs once reviewed and recorded, and parallel worktrees only after
+  their commits are integrated and verified. Preserve intentional
+  manual/interoperability fixtures, audit history and unintegrated work;
+  never delete merely for age or file size.
+- **032 — DOCUMENTATION APPROVED** (`3cc1bc8`). Current revision, privacy,
+  boost-ordering, activity and manual-acceptance claims now match the integrated
+  source. Historical browser evidence is separated from current static results;
+  the final `npm test` and diff checks passed. Harness, E2E/headed, real-worker,
+  YouTube, capture, server, Edge, screenshot and manual execution remain
+  explicitly unexecuted rather than being represented as release-verified.
+- **Final implementation-lane cleanup:** every temporary parallel worktree was
+  removed only after its clean commits were integrated. The unmerged advisor
+  worktree remains for acceptance. Final inspection found no invocation-owned
+  `mcp-*` browser profiles or matching Chrome/Edge processes and no remaining
+  plan-026/028/029/030/032 temporary logs.
+
+## New-backlog coverage and decisions
+
+- Correctness/transport: 1–4 → 022; 5–6 → 023; 7 → 024; 8–10 → 025;
+  11–12 → 026; 13 → 027.
+- Performance: 14 → 028; 25–26 → 029.
+- Security/test tooling: 15 → 035; 16–18 → 021; 19–20 → 029; 21 → 030;
+  22–24 → 031.
+- Documentation: 27 → 032. Direction 1 → 033 (feasibility-gated spike);
+  Direction 2 → 034 (design only, no persistent host feature).
+- **Rejected again:** `speedManaged` write coalescing remains unmeasured,
+  RAM-backed session-storage micro-optimization with meaningful restart-truth
+  risk; it does not clear the finding threshold.
+- **No dependency advisory:** the project declares no runtime or development
+  packages and has no lockfile. No dependency migration or reachable advisory
+  was inferred from that deliberate posture.
+- Generic framework/module/TypeScript/ESLint/CI additions remain rejected for
+  the reasons in the original backlog above.
+
+## Original recommended execution order (rationale)
 
 1. **001–005 first**: the five Tier-1 user-facing bugs — all high-confidence,
    each with its regression test in the same plan. 002 before 012; 005's belt
