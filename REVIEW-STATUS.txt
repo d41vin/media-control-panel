@@ -1,53 +1,56 @@
 media-control-panel — implementation and verification status
 
 Current baseline
-  090974e (test(e2e): cover real service-worker restart recovery), plus this
-  documentation/comment reconciliation. The source includes the correction
-  plans through 036; no runtime change is made by this final pass.
+  main, after the 2026-12-22 maintenance pass (wheel control, boost-owned
+  mute, Resume for Pause all, render/idle efficiency, harness de-flaking).
+  The source includes the correction plans through 036.
 
 Loading
   Chrome: chrome://extensions -> Developer mode -> Load unpacked -> select the
   repository's extension/ folder (or the extracted archive root containing
-  manifest.json). Edge is an optional secondary target, not currently verified.
+  manifest.json). Edge is an optional secondary target, exercised here only by
+  the mock harness, not by loading the extension.
 
-Browser metadata (independently sourced historical observations)
-  Executable path previously recorded: C:/Program Files (x86)/Google/Chrome/Application/chrome.exe
-  Version separately recorded for historical runs: Google Chrome 157.0.8103.79.
-  These entries are not asserted as an inspected path/version pair. No browser
-  was launched for this final pass. Edge, real sites, capture and manual checks
-  are unexecuted.
+Browser metadata
+  Mock harness run (2026-12-22): Microsoft Edge 159.0.4402.72 at
+  C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe.
+  Historical Chrome observations: C:/Program Files (x86)/Google/Chrome/
+  Application/chrome.exe, Google Chrome 157.0.8103.79. These entries are not
+  asserted as an inspected path/version pair.
 
-Current verification (2026-11-23)
-  npm test                 passed at integrated commit 090974e and passed again
-                           after this documentation/comment reconciliation.
-  npm run harness          UNEXECUTED after integration. Keep its groups apart:
-                           background command/speed/boost assertions,
-                           restart/cold-race assertions, and popup mock checks.
-                           No current assertion total is claimed.
-  npm run e2e              UNEXECUTED after integration, including the real
-                           service-worker stop/wake recovery assertions.
-  npm run e2e:headed       UNEXECUTED after integration. Capture grant remains
-                           manual even if capture-adjacent assertions are available.
-  npm run youtube-check    UNEXECUTED after integration. The script asserts
-                           mute/player state and actual element rates/readout;
-                           playlist transport has explicit SKIP outcomes. It
-                           does not assert YouTube's visual speed menu or volume
-                           indicator synchronization (manual #45b/#45c).
-  npm run verify-capture   UNEXECUTED after integration. Toolbar activeTab grant,
-                           actual audibility and audio quality remain manual.
-  npm run serve-check      UNEXECUTED in this final pass (not a static-gate command).
-  npm run shots            UNEXECUTED; the historical screenshot-rig tooling
-                           failure was not established as repaired.
+Current verification (2026-12-22)
+  npm test                 PASSED after the maintenance pass.
+  npm run harness          EXECUTED on Edge 159.0.4402.72. Popup-mock,
+                           adapter, deferred-race, cold-race and restart
+                           groups pass. The background group still fails 2
+                           pre-existing assertions:
+                             - current reset routes to and stops exactly one
+                               reused chain (whole-page track bookkeeping)
+                             - same-rev global fan-out is ordered after the
+                               held frame install (rate=0.25, rev matched)
+                           Both failed identically at the previous commit,
+                           before this pass. No combined assertion total is
+                           claimed.
+  npm run e2e              NOT RUN in this pass (deliberately; manual
+                           acceptance instead).
+  npm run e2e:headed       NOT RUN; capture grant remains manual.
+  npm run youtube-check    NOT RUN.
+  npm run verify-capture   NOT RUN; toolbar activeTab grant, audibility and
+                           audio quality remain manual.
+  npm run serve-check      NOT RUN in this pass (the fixture server itself was
+                           used by the harness).
+  npm run shots            NOT RUN; the screenshot rig is not claimed repaired.
 
 Historical evidence only — not current release verification
   Independent E2E checks reported 134/134 for plans 022 and 036 using Chrome
   157.0.8103.79. After plan 023, one older run reached 134/135 and then timed
-  out waiting for primary-fixture duration readiness before its MIME adjustment;
-  it was not rerun. An older real-YouTube baseline reported 13/13 plus one
-  explicit playlist SKIP. An older capture probe refused capture for lack of
-  activeTab/Chrome-page messaging. The screenshot rig historically failed with
-  "Cannot read properties of undefined (reading 'session')". None of these
-  observations proves the integrated tree's unexecuted runtime suites pass.
+  out waiting for primary-fixture duration readiness before its MIME
+  adjustment; it was not rerun. An older real-YouTube baseline reported 13/13
+  plus one explicit playlist SKIP. An older capture probe refused capture for
+  lack of activeTab/Chrome-page messaging. The screenshot rig historically
+  failed with "Cannot read properties of undefined (reading 'session')". None
+  of these observations proves the current tree's unexecuted runtime suites
+  pass.
 
 Scope of the scripts (coverage defined, execution not implied)
   npm run harness       real background/popup code against chrome.* mocks,
@@ -60,12 +63,13 @@ Scope of the scripts (coverage defined, execution not implied)
   npm run shots         real action-popup content capture, separate from E2E.
 
 Manual checks remain
-  docs/CHECKLIST.md covers real Previous/Next identity and metadata changes,
-  truthful disabled states, unknown/LIVE seeking, speed/reset/navigation,
-  capture reset/restart boundaries, embedded YouTube plan-033
+  docs/CHECKLIST.md covers the wheel sliders, Pause all -> Resume, the Mute
+  tabs flip, boosted-tab mute, real Previous/Next identity and metadata
+  changes, truthful disabled states, unknown/LIVE seeking, speed/reset/
+  navigation, capture reset/restart boundaries, embedded YouTube plan-033
   observation, and Spotify/SoundCloud checks. Spotify and SoundCloud live-site
   behavior is manual/unverified; their fixture mappings are not live proof.
-  Boost must be started from a real toolbar invocation to verify activeTab,
+  Boost must be started from a real toolbar invocation to verify activeTab
   grant, recording indicator, actual audibility, distortion and leakage.
   YouTube speed-menu and volume-indicator synchronization remains manual.
   Plan 033 is runtime-unchanged and PENDING operator live acceptance; embedded

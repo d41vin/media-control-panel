@@ -5,18 +5,19 @@ Controls behavior, Swiss design — pure HTML/CSS/JS, no build step, no
 frameworks, minimal idle resource use. See RESEARCH.md for why and DESIGN.md
 for the look.
 
-**Status: v2.1 plus the integrated correction plans through 036.** Current
-implementation and verification status are in README.md and REVIEW-STATUS.txt;
-only `npm test` has been rerun for this documentation pass. Browser suites and
-manual acceptance remain unexecuted after integration, not release-verified.
-Build order below is historical; deviations and additions are in git history.
+**Status: v2.1 plus the integrated correction plans through 036 and the
+2026-12-22 maintenance pass.** Current implementation and verification status
+are in README.md and REVIEW-STATUS.txt: `npm test` passes, the mock harness ran
+on Edge with two pre-existing background assertions still failing, and
+real-browser E2E was deliberately not run. Build order below is historical;
+deviations and additions are in git history.
 
 ## Architecture
 
 ```
 extension/
-  manifest.json        MV3 — permissions: scripting+storage+tabCapture+offscreen;
-                       host: <all_urls>
+  manifest.json        MV3 — permissions: scripting+storage+activeTab+
+                       tabCapture+offscreen+webNavigation; host: <all_urls>
   popup.html/css/js    the whole UI; lives only while open
   background.js        badge + keyboard commands + speed-policy authority +
                        boost routing; sleeps otherwise
@@ -115,6 +116,11 @@ Shipped since the v2.0 release (tracked in git history):
    tab-level boost persistence across navigation, appearance selector,
    5 %/10 % slider steps, adapter hidden-state handling, standard-volumechange
    fixture, and frame-gap-free theming.
+11. ~~Maintenance pass~~ — shipped (2026-12-22): wheel control over the whole
+   volume/boost popover, boost-owned mute for captured tabs (Chrome can revert
+   a browser tab mute while capturing), Mute tabs flips to Unmute tabs, Pause
+   all becomes Resume for exactly what it paused, hot-render and idle-work
+   reductions, and harness de-flaking.
 
 ## Not built — optional or deferred, not unfinished work
 

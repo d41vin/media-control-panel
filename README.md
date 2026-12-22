@@ -7,11 +7,14 @@ tab audio, seek, per-tab volume, Picture-in-Picture, and a keyboard command
 surface. Built as pure HTML/CSS/JS: no framework, no build step, no webfonts,
 nothing to compile.
 
-**Implementation status.** v2.1 plus the integrated corrections through plan
-036. Only `npm test` is rerun for this final documentation pass; current browser
-suites and manual acceptance are unexecuted (see [Testing](#testing) and
-[REVIEW-STATUS.txt](REVIEW-STATUS.txt)). Chrome is the primary target; Edge is
-an optional secondary target (`MCP_BROWSER=edge`), not currently verified.
+**Implementation status.** v2.1 plus the integrated correction plans through
+036 and the 2026-12-22 maintenance pass (wheel control, boost-owned mute,
+Resume for Pause all, render/idle efficiency). Current verification is in
+[Testing](#testing) below and [REVIEW-STATUS.txt](REVIEW-STATUS.txt):
+`npm test` passes and the mock harness was executed on Edge, with its popup,
+adapter, race and restart groups green and two pre-existing background
+assertions still failing; real-browser E2E was deliberately not run. Chrome is
+the primary target; Edge is an optional secondary target.
 
 There are no accounts, analytics or application upload endpoints. Audio boost
 processing is on-device and never leaves it. Separately, the popup loads
@@ -99,7 +102,10 @@ not part of the image.
 - **Two audio truths, kept apart** —
   **Tab audio** is the browser-level mute state (`tab.mutedInfo`, controlled
   through `chrome.tabs.update`; the card speaker, the popover's "Tab audio"
-  row, the header's **Mute tabs** and `Alt+Shift+M` all drive it).
+  row, the header's **Mute tabs** and `Alt+Shift+M` all drive it). While a tab
+  is boosted, the capture pipeline owns an additional mute state (Chrome can
+  revert a browser tab mute on a captured tab) and the popup shows the
+  effective result of both.
   **Player audio** is the website player's own mute state: the media
   element's `muted` for generic pages, and the YouTube player's own state
   through its internal methods for youtube.com. The volume popover shows both
@@ -260,18 +266,18 @@ checking both standard system locations and per-user installs under `%LOCALAPPDA
 For a custom install, set `MCP_BROWSER_PATH` to an existing `chrome.exe` or `msedge.exe`;
 it must match `MCP_BROWSER` when that is set, or its filename selects the family otherwise.
 
-### Current verification status — 2026-11-23
+### Current verification status — 2026-12-22
 
-| Command / layer | Current status after integration |
+| Command / layer | Current status |
 |---|---|
-| `npm test` | **Passed** at integrated commit `090974e` and again after this documentation/comment reconciliation (2026-11-23) |
-| `npm run harness` | **Unexecuted.** Background command/speed/boost, restart/cold-race (5 cold-race + 4 live-document + 3 absent-document assertions), and popup groups are distinct; no current combined total is claimed |
-| `npm run e2e` | **Unexecuted**, including real service-worker stop/wake recovery |
-| `npm run e2e:headed` | **Unexecuted**; toolbar capture grant remains manual (#59d) |
-| `npm run youtube-check` | **Unexecuted.** Only the script's mute/player/rate/readout assertions and explicit playlist SKIP behavior are described above; menu/indicator sync stays manual |
-| `npm run verify-capture` | **Unexecuted**; toolbar grant, audibility and audio quality stay manual |
-| `npm run serve-check` | **Unexecuted** in this documentation-only pass |
-| Edge, manual checks and screenshots | **Unexecuted/unverified**; screenshot tooling is not claimed repaired |
+| `npm test` | **Passed** after this maintenance pass |
+| `npm run harness` | **Executed on Edge 159.0.4402.72.** Popup-mock, adapter, race, cold-race and restart groups pass. The background group still fails 2 pre-existing assertions (a reused-chain track-bookkeeping check and one same-rev global fan-out ordering case); the same assertions failed at the previous commit, before this pass |
+| `npm run e2e` | **Not run** — real-browser E2E was deliberately skipped for this pass; manual acceptance is the operator's |
+| `npm run e2e:headed` | **Not run**; toolbar capture grant remains manual (#59d) |
+| `npm run youtube-check` | **Not run.** Only the script's mute/player/rate/readout assertions and explicit playlist SKIP behavior are described above; menu/indicator sync stays manual |
+| `npm run verify-capture` | **Not run**; toolbar grant, audibility and audio quality stay manual |
+| `npm run serve-check` | **Not run** in this pass |
+| Edge, manual checks and screenshots | The **mock harness** ran on Edge; the extension itself was not loaded there. Manual checks and screenshots remain unverified; screenshot tooling is not claimed repaired |
 
 Historical evidence, not current release verification: independent E2E runs
 reported 134/134 for plans 022 and 036 using Chrome 157.0.8103.79. One older

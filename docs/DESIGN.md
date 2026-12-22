@@ -200,13 +200,18 @@ Boost is a **tab** setting, not a document setting.
 
 ## Truthful tab state (mute)
 
-The popup renders mute from `tab.mutedInfo` and never invents a state. The
-quick-mute toggle reads `chrome.tabs.get` before issuing one
-`chrome.tabs.update({muted})`, then applies the resolved Tab (the same truth
-`tabs.onUpdated` carries); Mute tabs does the same per row, and a focus /
-visibility return re-reads the listed tabs once. There is no extension code
-path that unmutes a tab except an explicit Mute tabs / shortcut action. A
-stale read that began before a mute command is discarded by the row's command
+The popup renders the EFFECTIVE tab mute and never invents a state: the
+browser's `tab.mutedInfo`, or the boost pipeline's own mute while a tab is
+captured (Chrome can revert a browser tab mute on a captured tab, observed as
+the icon flipping back within a fraction of a second). The quick-mute toggle
+reads `chrome.tabs.get` before issuing one `chrome.tabs.update({muted})`, then
+applies the resolved Tab (the same truth `tabs.onUpdated` carries); for a
+boosted tab it also writes the pipeline mute (`mcp-boost-mute`), recorded with
+`mutedExplicit` so a browser revert cannot undo the user's choice. Mute tabs
+does the same per row, and a focus / visibility return re-reads the listed
+tabs once. There is no extension code path that unmutes a tab except an
+explicit Mute tabs / shortcut action (and the popup's own unmute). A stale
+read that began before a mute command is discarded by the row's command
 timestamp, and `makeRow` reuses an existing record instead of appending a
 duplicate card, so the icon the user clicked is the icon that updates.
 
@@ -217,7 +222,8 @@ them. The volume popover names both, side by side, each row its own toggle:
 
 | State | Owner | Written through | Popup surface |
 |---|---|---|---|
-| Browser tab mute | Chrome (`tab.mutedInfo`) | `chrome.tabs.update({muted})` | card speaker icon, popover "Tab audio" row, Mute tabs, Alt+Shift+M |
+| Browser tab mute | Chrome (`tab.mutedInfo`) | `chrome.tabs.update({muted})` | card speaker icon, popover "Tab audio" row, Mute tabs, Alt+Shift+M (effective together with the boost mute below) |
+| Boost mute | the offscreen capture chain (`boosts[tabId].muted`) | `mcp-boost-mute` → offscreen gain | card speaker icon, popover "Tab audio" row, Mute tabs (only while the tab is boosted) |
 | Native player mute | the SITE PLAYER's own model when it exposes one (`#movie_player.isMuted/mute/unMute`), else the element (`muted`) | `setMuted` (MAIN world, player API) / `pageSetMuted` (element fallback) | popover "Player audio" row |
 | Normal volume | the media element (`volume`) | element write (`pageSetVolume`) | popover slider + readout |
 | Tab boost | the capture pipeline | offscreen gain node | boost chip + popover |
@@ -226,6 +232,13 @@ them. The volume popover names both, side by side, each row its own toggle:
   different channels and can disagree; no code path lets one reverse the
   other. A native player mute never touches `tabs.update`, and tab mute
   never writes an element.
+- **M4 (boost-owned mute).** A captured tab's audio flows through the
+  offscreen gain, and Chrome may revert the browser tab mute on it. Each boost
+  entry carries `muted` (effective) and `mutedExplicit` (a popup choice owns
+  it): browser mute changes sync only while no explicit choice owns the tab,
+  the offscreen gain is 0 while muted, and the user's gain is restored on
+  unmute. The popup renders `tab.mutedInfo || boost.muted` as one effective
+  Tab-audio state.
 - **M2 (site → extension).** A native player change (the site's own mute
   button, volume slider or rate menu) reaches the popup through observation:
   the ping loop of an open card carries the primary element's `muted` and
@@ -302,6 +315,10 @@ shadow belong to the browser and are not styled by the extension.
 - Normal volume: 0–100 % with `step=0.05` (5 %). Pointer drag and keyboard
   arrows snap to the same grid; the readout is the actual value.
 - Tab boost: 100–600 % with `step=10` (10 %); the readout is the actual gain.
+- Mouse wheel: anywhere over an OPEN volume or boost popover, one wheel notch
+  moves that slider one step (5 % / 10 %) in the wheel's direction, through the
+  same input path as dragging; the popup itself does not scroll. Ctrl/Cmd+wheel
+  is left to the browser (zoom).
 - Site-set element volumes are displayed truthfully even when they are not on
   the 5 % grid; the next pointer/keyboard interaction snaps to it.
 - Site volume indicators: the extension writes the element's `volume` and the
