@@ -656,12 +656,12 @@ function wireCard(rec) {
   dragGuard(n.vol);
   dragGuard(n.boost);
 
-  // Wheel over a slider adjusts it by one step in the wheel's direction
-  // (volume and boost popovers) instead of scrolling the popup. The synthetic
-  // input runs the same commit path as dragging, and the change event closes
-  // the drag guard so the ping loop resumes immediately.
-  const wheelAdjust = (input) => {
-    input.addEventListener(
+  // Wheel anywhere over an open volume/boost popover adjusts its slider by one
+  // step in the wheel's direction instead of scrolling the popup. The
+  // synthetic input runs the same commit path as dragging, and the change
+  // event closes the drag guard so the ping loop resumes immediately.
+  const wheelAdjust = (area, input) => {
+    area.addEventListener(
       'wheel',
       (e) => {
         if (input.disabled || e.ctrlKey || e.metaKey) return; // ctrl/cmd+wheel stays browser zoom
@@ -681,8 +681,8 @@ function wireCard(rec) {
       { passive: false },
     );
   };
-  wheelAdjust(n.vol);
-  wheelAdjust(n.boost);
+  wheelAdjust(n.volPop, n.vol);
+  wheelAdjust(n.boostPop, n.boost);
 
   n.pos.addEventListener('input', () => {
     setFill(n.pos);
