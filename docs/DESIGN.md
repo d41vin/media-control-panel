@@ -405,15 +405,15 @@ dirs, just the pattern:
 
 ```
 ┌────────────────────────────────────────────────┐
-│ MEDIA CONTROL ·2      PAUSE ALL  MUTE TABS  ⚙  │  44 px header
-├────────────────────────────────────────────────┤
-│ ◔ GLOBAL SPEED               [−] 1.00× [+] [↺] │  38 px global speed bar
+│ MEDIA CONTROL                                ⚙  │  40 px header
+│ SPEED ·2  [−] 1.00× [+] [↺]   PAUSE ALL  MUTE TABS│  36 px command row
 ├────────────────────────────────────────────────┤
 │ ┌────────────────────────────────────────────┐ │
-│ │ [art]  Video Title …               🔇  [ ▶ ]│ │  card head
+│ │ [art]  Video Title …                  [ ▶ ]│ │  card head
 │ │        SITE.COM · ×6                       │ │
-│ │ ⏮ ↺10 ────●──────── 0:12 / 3:45 ─── ↻10 ⏭  │ │  timeline row
-│ │    − 1.00× + ↺  PIP  🔊  ↑ 100 %  ⋯        │ │  controls row
+│ │ ⏮ ↺10 ────●────────────── ↻10 ⏭            │ │  timeline row
+│ │              0:12 / 3:45                    │ │  (time under the track)
+│ │ − 1.00× + ↺   🔇  🔊  ↑ 100 %  PIP  ⋯      │ │  controls row
 │ │    └ popover: VOLUME ────●──  80 %          │ │  inline, on demand
 │ └────────────────────────────────────────────┘ │
 │ ┌────────────────────────────────────────────┐ │
@@ -424,9 +424,12 @@ dirs, just the pattern:
 └────────────────────────────────────────────────┘
 ```
 
-The outer frame above is square because the browser owns it: Chromium draws the
-action bubble's frame, shadow and decorations. The document paints the theme
-colour edge to edge; the rounded surfaces are the cards and popovers inside.
+The two header rows are borderless: the brand line (name left, settings
+right) and the command row (speed left, actions right) read as one calm block
+above the list. The outer frame above is square because the browser owns it:
+Chromium draws the action bubble's frame, shadow and decorations. The document
+paints the theme colour edge to edge; the rounded surfaces are the cards and
+popovers inside.
 
 - **Art** (40 px, 6 px radius): mediaSession artwork when the page provides
   it, favicon otherwise, letter tile (first character of the host) as the
@@ -435,18 +438,22 @@ colour edge to edge; the rounded surfaces are the cards and popovers inside.
 - **Play control**: the one filled element on the card — ink fill, paper
   glyph, accent on hover. Alt+click solos the tab.
 - **Timeline row** (Chromium-transport arrangement): prev → back-10 →
-  slider + centered times (`0:12 / 3:45`, the slider the largest element) →
-  forward-10 → next. Prev/next and ±10 s keep their place on every card;
-  unsupported ones disable (adapter missing, site button gone or disabled,
-  live streams can't seek) rather than vanish or no-op. Live streams replace
-  the slider + times with the red `LIVE` tag and the row gets `.live`.
-- **Controls row**: one right-aligned group reading
-  **Speed → PiP → Volume → Boost → More**: the per-page speed stepper
+  scrubber → forward-10 → next, with the time readout (`0:12 / 3:45`) on its
+  own line under the scrubber. The transport buttons and the scrubber share
+  one line; the times never push the scrubber off it. Prev/next and ±10 s keep
+  their place on every card; unsupported ones disable (adapter missing, site
+  button gone or disabled, live streams can't seek) rather than vanish or
+  no-op. Live streams replace the slider + times with the red `LIVE` tag and
+  the row gets `.live`.
+- **Controls row**: two groups. The per-page speed stepper
   (`− 1.00× +`, `↺` reset appears only while overridden — the value gets the
-  accent + dotted underline then), PiP (only when the primary element is
-  video), the volume button (opens the popover), the boost chip (icon +
-  percentage, accent while active), and the overflow menu (pin target, switch
-  to tab, close tab — each with its glyph; close is destructive red).
+  accent + dotted underline then) sits at the left edge; the media controls
+  read **Mute → Volume → Boost → PiP → More** and hug the right edge: the tab
+  mute toggle (bare/struck speaker, accent while muted), the volume button
+  (opens the popover), the boost chip (icon + percentage, accent while
+  active), PiP (only when the primary element is video), and the overflow
+  menu (pin target, switch to tab, close tab — each with its glyph; close is
+  destructive red).
 - **Popovers** are inline collapsible sections inside the card, not floating
   layers: they cannot clip, overlap, or escape the popup. One open at a time
   across all cards; click-away and `Esc` close.

@@ -45,7 +45,9 @@ The screenshots are captured from the **real toolbar action popup**
 (`chrome.action.openPopup()` in a headed Chrome window), not from `popup.html`
 in a tab. A CDP capture contains the popup's *content* surface; the bubble's
 outer frame, shadow and window decorations are drawn by the browser and are
-not part of the image.
+not part of the image. The captures predate the 2026-12-22 layout pass
+(borderless header + command row, restructured timeline); regenerate them with
+`npm run shots`.
 
 ## Features (v2.1)
 
@@ -58,14 +60,15 @@ not part of the image.
   play/pause (Alt+click solos the tab), previous/next track (YouTube, Spotify,
   SoundCloud — always in place, disabled where the site has no control, and
   mirroring the site's own disabled state where it exposes one), ±10 s,
-  Picture-in-Picture (video only), tab mute, a volume popover (0–100 % in
-  5 % steps, element volume, plus two labelled state rows that keep the
-  browser's tab mute and the page player's own mute apart — each its own
-  toggle), a per-page speed stepper, a tab boost chip, and an overflow menu
-  (pin target, switch to tab, close tab). The volume and boost sliders also
-  step with the mouse wheel while their popover is open. The controls row
-  reads **Speed → PiP → Volume → Boost → More**, right-aligned.
-- **Global speed** — a speed bar under the header: 0.25×–16.00× in 0.25× steps,
+  tab mute (accent while muted), a volume popover (0–100 % in 5 % steps,
+  element volume, plus two labelled state rows that keep the browser's tab
+  mute and the page player's own mute apart — each its own toggle), a tab
+  boost chip, Picture-in-Picture (video only), an overflow menu (pin target,
+  switch to tab, close tab), and a per-page speed stepper. The volume and
+  boost sliders also step with the mouse wheel while their popover is open.
+  The controls row reads **Speed → Mute → Volume → Boost → PiP → More**,
+  speed at the left edge and the media controls right-aligned.
+- **Global speed** — the command row under the header: 0.25×–16.00× in 0.25× steps,
   reset to 1.00×, persisted in `chrome.storage.local`. It is the default rate
   for media across tabs — including media that starts later, new pages, and
   dynamically inserted elements. While a policy is active, the (idempotent,
@@ -349,7 +352,7 @@ created at 100 %, and moving back to 100 % stops it).
 ## Design
 
 International Typographic Style, softened for the card layout: an 8 px grid, hairlines,
-10 px-radius cards on a 440 px stage, ink on paper with one Swiss red accent that only
+14 px-radius cards on a 440 px stage, ink on paper with one Swiss red accent that only
 ever marks meaning (the pinned target, live indicators, active overrides, active boost).
 System Helvetica stack — zero font downloads. The full token set, component vocabulary
 and interaction specs live in [docs/DESIGN.md](docs/DESIGN.md).
