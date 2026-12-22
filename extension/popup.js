@@ -201,6 +201,32 @@ function errText(e) {
   return String(e?.message ?? e ?? 'Unknown error');
 }
 
+// The popup re-renders on every ping (1 Hz per playing card). Assigning a
+// value the DOM already holds still dirties style/layout (textContent swaps
+// the text node, reflected attributes count as mutations), so hot-path writes
+// go through these guards instead.
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function setAttr(node, name, value) {
+  if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+}
+
+function setHidden(node, hidden) {
+  if (node.hidden !== hidden) node.hidden = hidden;
+}
+
+function setDisabled(node, disabled) {
+  if (node.disabled !== disabled) node.disabled = disabled;
+}
+
+function setInputValue(input, value) {
+  const next = String(value);
+  if (input.value !== next) input.value = next;
+}
+
+
 // --- record shape -----------------------------------------------------------------
 //
 // probe = { frames: [{ frameId, docTitle, pip, elements: [...] }],
@@ -749,7 +775,10 @@ function setFill(input) {
   const min = parseFloat(input.min) || 0;
   const max = parseFloat(input.max) || 1;
   const v = parseFloat(input.value) || 0;
-  input.style.setProperty('--p', `${((v - min) / (max - min)) * 100}%`);
+  const p = `${((v - min) / (max - min)) * 100}%`;
+  if (input._fill === p) return;
+  input._fill = p;
+  input.style.setProperty('--p', p);
 }
 
 // --- popovers -----------------------------------------------------------------------
@@ -1089,7 +1118,14 @@ function reconcileTabState() {
 
 function updateRow(rec) {
   const { tab, nodes } = rec;
-  const host = hostOf(tab.url);
+  // URL parsing (host + adapter lookup) is cached per row: updateRow runs on
+  // every ping, and the URL only changes on navigation.
+  if (rec.urlCache !== tab.url) {
+    rec.urlCache = tab.url;
+    rec.host = hostOf(tab.url);
+    rec.adapter = adapterFor(tab.url);
+  }
+  const host = rec.host;
 
   // Two truths, kept apart: tab.audible is tab-level and arrives via events;
   // rec.mediaPlaying is element-level (a muted video plays without being
@@ -1103,28 +1139,35 @@ function updateRow(rec) {
   const mediaTitle = probe?.element.title;
   const titleText =
     (mediaTitle && mediaTitle !== tab.title ? mediaTitle : tab.title) || host || 'Untitled';
-  nodes.title.textContent = titleText;
-  nodes.title.title = titleText; // free full-text tooltip for truncated titles
+  setText(nodes.title, titleText);
+  setAttr(nodes.title, 'title', titleText); // free full-text tooltip for truncated titles
 
   const extra = rec.probe && rec.probe.elementCount > 1 ? ` · ×${rec.probe.elementCount}` : '';
-  nodes.site.textContent = (host || 'system page') + extra;
+  setText(nodes.site, (host || 'system page') + extra);
 
-  nodes.playBtn.replaceChildren(icon(rec.playing ? 'pause' : 'play'));
-  nodes.playBtn.setAttribute('aria-label', rec.playing ? 'Pause' : 'Play');
-  nodes.muteBtn.replaceChildren(icon(tab.mutedInfo?.muted ? 'speakerX' : 'speaker'));
-  nodes.muteBtn.setAttribute('aria-label', tab.mutedInfo?.muted ? 'Unmute tab' : 'Mute tab');
-  nodes.eqMuted.hidden = !tab.mutedInfo?.muted;
-  nodes.eq.hidden = !rec.playing || !!tab.mutedInfo?.muted;
+  // The icon SVGs are rebuilt only when their state flips: a ping that
+  // changes nothing must not replace DOM nodes every second.
+  if (rec.shownPlaying !== rec.playing) {
+    rec.shownPlaying = rec.playing;
+    nodes.playBtn.replaceChildren(icon(rec.playing ? 'pause' : 'play'));
+    setAttr(nodes.playBtn, 'aria-label', rec.playing ? 'Pause' : 'Play');
+  }
+  const tabMuted = !!tab.mutedInfo?.muted;
+  if (rec.shownMuted !== tabMuted) {
+    rec.shownMuted = tabMuted;
+    nodes.muteBtn.replaceChildren(icon(tabMuted ? 'speakerX' : 'speaker'));
+    setAttr(nodes.muteBtn, 'aria-label', tabMuted ? 'Unmute tab' : 'Mute tab');
+  }
+  setHidden(nodes.eqMuted, !tabMuted);
+  setHidden(nodes.eq, !rec.playing || tabMuted);
 
   nodes.li.classList.toggle('paused', !rec.playing);
   nodes.li.classList.toggle('target', tab.id === pinnedTabId);
-  nodes.pinBtn.querySelector('.menu-label').textContent =
-    tab.id === pinnedTabId ? 'Unpin target' : 'Pin as target';
+  setText(nodes.pinBtn.querySelector('.menu-label'), tab.id === pinnedTabId ? 'Unpin target' : 'Pin as target');
 
   // Track adapters keep their timeline position, but only a CURRENT probe
   // with an enabled control AND its owning frame can make a button actionable.
   // Unknown/checking is deliberately disabled just like absent or no-track.
-  rec.adapter = adapterFor(tab.url);
   const known = rec.adapterState;
   for (const [direction, button] of [['prev', nodes.prevBtn], ['next', nodes.nextBtn]]) {
     const state = known?.[direction] ?? null;
@@ -1135,16 +1178,20 @@ function updateRow(rec) {
       state?.found === true &&
       state.disabled === false &&
       typeof state.frameId === 'number';
-    button.disabled = !enabled;
-    button.title = !rec.adapter
-      ? `${Title} track — not available on this site`
-      : !state
-        ? `Checking ${label}-track availability…`
-        : !state.found
-          ? `This site has no ${label}-track control`
-          : state.disabled
-            ? `No ${label} track`
-            : `${Title} track`;
+    setDisabled(button, !enabled);
+    setAttr(
+      button,
+      'title',
+      !rec.adapter
+        ? `${Title} track — not available on this site`
+        : !state
+          ? `Checking ${label}-track availability…`
+          : !state.found
+            ? `This site has no ${label}-track control`
+            : state.disabled
+              ? `No ${label} track`
+              : `${Title} track`,
+    );
   }
 
   // identity: mediaSession artwork when available, favicon otherwise, letter
@@ -1166,19 +1213,19 @@ function updateRow(rec) {
   }
 
   function applyFavicon(url) {
-    nodes.favLetter.textContent = (host || titleText || '?').charAt(0).toUpperCase();
+    setText(nodes.favLetter, (host || titleText || '?').charAt(0).toUpperCase());
     if (url && /^(https?:|data:)/.test(url)) {
       if (nodes.fav.src !== url) nodes.fav.src = url;
-      nodes.fav.hidden = false;
-      nodes.favLetter.hidden = true;
+      setHidden(nodes.fav, false);
+      setHidden(nodes.favLetter, true);
       nodes.fav.onerror = () => {
         nodes.fav.hidden = true;
         nodes.favLetter.hidden = false;
       };
     } else {
-      nodes.fav.hidden = true;
+      setHidden(nodes.fav, true);
       nodes.fav.removeAttribute('src');
-      nodes.favLetter.hidden = false;
+      setHidden(nodes.favLetter, false);
     }
   }
 
@@ -1206,14 +1253,18 @@ function syncCard(rec) {
   // With no policy in force the manager is inactive, so the honest display is
   // the rate the page is ACTUALLY running (probed/pinged), not the global.
   const rate = displayedSpeed(rec);
-  n.rateReadout.textContent = fmtSpeed(rate);
+  setText(n.rateReadout, fmtSpeed(rate));
   n.speedCluster.classList.toggle('overridden', !!ov);
-  n.rateReset.hidden = !ov;
-  n.speedCluster.title = ov
-    ? `Page override ${fmtSpeed(ov.rate)} — global is ${fmtSpeed(globalSpeed)}`
-    : !policyActive && element && Math.abs(rate - globalSpeed) > 1e-9
-      ? `Website-set rate ${fmtSpeed(rate)} — global is ${fmtSpeed(globalSpeed)}`
-      : `Inherits global speed (${fmtSpeed(globalSpeed)})`;
+  setHidden(n.rateReset, !ov);
+  setAttr(
+    n.speedCluster,
+    'title',
+    ov
+      ? `Page override ${fmtSpeed(ov.rate)} — global is ${fmtSpeed(globalSpeed)}`
+      : !policyActive && element && Math.abs(rate - globalSpeed) > 1e-9
+        ? `Website-set rate ${fmtSpeed(rate)} — global is ${fmtSpeed(globalSpeed)}`
+        : `Inherits global speed (${fmtSpeed(globalSpeed)})`,
+  );
 
   // boost chip + popover status: truthful state only — pending, active,
   // error, or off. Starting a boost is offered for the viewed tab only
@@ -1224,27 +1275,30 @@ function syncCard(rec) {
   const boostStartable = rec.tab.id === activeTabId;
   const chipReadout = n.boostBtn.querySelector('.boost-readout');
   if (bs?.state === 'pending') {
-    chipReadout.textContent = '…';
+    setText(chipReadout, '…');
     n.boostBtn.classList.add('active');
-    n.boostBtn.title = 'Starting tab boost…';
+    setAttr(n.boostBtn, 'title', 'Starting tab boost…');
   } else if (bs?.state === 'active') {
-    chipReadout.textContent = `${boostPct}%`;
+    setText(chipReadout, `${boostPct}%`);
     n.boostBtn.classList.add('active');
-    n.boostBtn.title = `Tab boost ${boostPct}% — click for controls`;
+    setAttr(n.boostBtn, 'title', `Tab boost ${boostPct}% — click for controls`);
   } else {
-    chipReadout.textContent = '100%';
+    setText(chipReadout, '100%');
     n.boostBtn.classList.remove('active');
-    n.boostBtn.title =
+    setAttr(
+      n.boostBtn,
+      'title',
       bs?.state === 'error'
         ? `Boost failed: ${bs.error}`
         : boostStartable
           ? 'Tab volume boost'
-          : 'Boost captures the tab you are viewing — switch to this tab first';
+          : 'Boost captures the tab you are viewing — switch to this tab first',
+    );
   }
-  n.boostPopReadout.textContent = `${boostPct}%`;
-  n.boostStatus.textContent = bs?.state === 'error' ? bs.error : '';
+  setText(n.boostPopReadout, `${boostPct}%`);
+  setText(n.boostStatus, bs?.state === 'error' ? bs.error : '');
   n.boostStatus.classList.toggle('error', bs?.state === 'error');
-  n.boostReset.disabled = !bs || bs.state === 'pending';
+  setDisabled(n.boostReset, !bs || bs.state === 'pending');
 
   // the volume popover's two audio truths, rendered like every other
   // readout (not user-dragged values): tab mute is the browser's, player
@@ -1252,16 +1306,19 @@ function syncCard(rec) {
   // reasserts its model makes the element a lagging copy), falling back to
   // the element. They are independent and can disagree.
   const tabMuted = !!rec.tab.mutedInfo?.muted;
-  n.tabAudioBtn.querySelector('.vs-value').textContent = tabMuted ? 'Muted' : 'Unmuted';
+  setText(n.tabAudioBtn.querySelector('.vs-value'), tabMuted ? 'Muted' : 'Unmuted');
   n.tabAudioBtn.classList.toggle('is-muted', tabMuted);
-  n.tabAudioBtn.setAttribute('aria-label', tabMuted ? 'Unmute tab audio' : 'Mute tab audio');
+  setAttr(n.tabAudioBtn, 'aria-label', tabMuted ? 'Unmute tab audio' : 'Mute tab audio');
   const playerMuted =
     rec.playerMuted ?? (element ? !!element.muted : null);
-  n.playerAudioBtn.querySelector('.vs-value').textContent =
-    playerMuted === null ? '—' : playerMuted ? 'Muted' : 'Unmuted';
+  setText(
+    n.playerAudioBtn.querySelector('.vs-value'),
+    playerMuted === null ? '—' : playerMuted ? 'Muted' : 'Unmuted',
+  );
   n.playerAudioBtn.classList.toggle('is-muted', playerMuted === true);
-  n.playerAudioBtn.disabled = playerMuted === null;
-  n.playerAudioBtn.setAttribute(
+  setDisabled(n.playerAudioBtn, playerMuted === null);
+  setAttr(
+    n.playerAudioBtn,
     'aria-label',
     playerMuted === null
       ? 'Player audio unknown'
@@ -1275,10 +1332,10 @@ function syncCard(rec) {
   if (rec.dragging) return;
 
   n.pos.disabled = n.vol.disabled = disabled;
-  n.pipBtn.disabled = disabled;
+  setDisabled(n.pipBtn, disabled);
   n.back10.disabled = n.fwd10.disabled = disabled;
   n.rateDec.disabled = n.rateInc.disabled = disabled;
-  n.boostBtn.disabled = disabled || (!bs && !boostStartable);
+  setDisabled(n.boostBtn, disabled || (!bs && !boostStartable));
 
   if (element) {
     const live = element.duration === -1;
@@ -1294,31 +1351,31 @@ function syncCard(rec) {
     if (unknown) {
       // metadata not loaded: no duration to show — '—' until the ping lands
       // the real times, at which point unknown flips to a normal timeline
-      n.posReadout.textContent = '—';
+      setText(n.posReadout, '—');
     }
     if (!live && !unknown) {
-      n.pos.max = String(Math.floor(element.duration));
-      n.pos.value = String(Math.floor(element.currentTime));
+      setAttr(n.pos, 'max', String(Math.floor(element.duration)));
+      setInputValue(n.pos, Math.floor(element.currentTime));
       setFill(n.pos);
-      n.posReadout.textContent = `${fmtTime(element.currentTime)} / ${fmtTime(element.duration)}`;
+      setText(n.posReadout, `${fmtTime(element.currentTime)} / ${fmtTime(element.duration)}`);
     }
     if (rec.openPopover === 'vol' && rec.pendingVolume === null) {
-      n.vol.value = String(element.volume);
+      setInputValue(n.vol, element.volume);
       setFill(n.vol);
-      n.volReadout.textContent = `${Math.round(element.volume * 100)}%`;
+      setText(n.volReadout, `${Math.round(element.volume * 100)}%`);
     }
-    n.volBtn.title = `Volume ${Math.round(element.volume * 100)}%`;
+    setAttr(n.volBtn, 'title', `Volume ${Math.round(element.volume * 100)}%`);
     // PiP only where it is applicable: video media
-    n.pipBtn.hidden = element.tag !== 'video';
+    setHidden(n.pipBtn, element.tag !== 'video');
     n.pipBtn.classList.toggle('on', !!rec.pip);
   } else {
-    n.posReadout.textContent = '—';
-    n.volReadout.textContent = '—';
-    n.pipBtn.hidden = true;
+    setText(n.posReadout, '—');
+    setText(n.volReadout, '—');
+    setHidden(n.pipBtn, true);
   }
 
   if (rec.pendingBoost === null) {
-    n.boost.value = String(boostStates.get(rec.tab.id)?.gain ?? 100);
+    setInputValue(n.boost, boostStates.get(rec.tab.id)?.gain ?? 100);
     setFill(n.boost);
   }
 }
@@ -1449,6 +1506,10 @@ async function pingNow(rec) {
 function startPing(rec) {
   if (rec.ping) return;
   rec.ping = setInterval(() => {
+    // A hidden popup document (popup opened as a page, or backgrounded) must
+    // not keep injecting pings; becoming visible reconciles through the
+    // existing focus/visibility listener.
+    if (document.visibilityState === 'hidden') return;
     void pingNow(rec);
   }, 1000);
 }
