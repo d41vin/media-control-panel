@@ -51,7 +51,6 @@ const PRESENT_MISS_REPROBE = 3;
 
 const listEl = document.getElementById('list');
 const emptyEl = document.getElementById('empty');
-const countEl = document.getElementById('count');
 const pauseAllBtn = document.getElementById('pause-all');
 const muteAllBtn = document.getElementById('mute-all');
 const targetEl = document.getElementById('target-readout');
@@ -354,7 +353,7 @@ function makeRow(tab) {
   playBtn.type = 'button';
   playBtn.title = 'Play / pause · Alt+click: solo';
 
-  head.append(art, stack, muteBtn, playBtn);
+  head.append(art, stack, playBtn);
 
   // timeline: transport row around the seek slider (largest, center) —
   // previous track → back 10 s → progress/position → forward 10 s → next
@@ -451,7 +450,7 @@ function makeRow(tab) {
   menuBtn.setAttribute('aria-expanded', 'false');
   menuBtn.replaceChildren(icon('menu'));
 
-  controls.append(speedCluster, pipBtn, volBtn, boostBtn, menuBtn);
+  controls.append(speedCluster, muteBtn, volBtn, boostBtn, pipBtn, menuBtn);
 
   // popovers: inline collapsible sections under the controls row
   const volPop = el('div', 'popover vol-pop');
@@ -863,7 +862,9 @@ function renderGlobalSpeed() {
   gspeedReset.disabled = Math.abs(globalSpeed - SPEED_DEFAULT) < 1e-9;
   const n = overrides.size;
   gspeedNote.hidden = n === 0;
-  gspeedNote.textContent = n === 1 ? '1 page override' : `${n} page overrides`;
+  // compact suffix next to the label: SPEED · 2 (the tooltip spells it out)
+  gspeedNote.textContent = n ? `· ${n}` : '';
+  gspeedNote.title = n === 1 ? '1 page override' : `${n} page overrides`;
 }
 
 // Global-speed saves are serialized: two rapid clicks must never store out
@@ -1175,6 +1176,8 @@ function updateRow(rec) {
     nodes.muteBtn.replaceChildren(icon(tabMuted ? 'speakerX' : 'speaker'));
     setAttr(nodes.muteBtn, 'aria-label', tabMuted ? 'Unmute tab' : 'Mute tab');
   }
+  // muted is a live state the user chose: the one accent this quiet pair gets
+  nodes.muteBtn.classList.toggle('on', tabMuted);
   setHidden(nodes.eqMuted, !tabMuted);
   setHidden(nodes.eq, !rec.playing || tabMuted);
 
@@ -1408,8 +1411,6 @@ function reorder() {
 
 function refreshChrome() {
   const n = rows.size;
-  countEl.hidden = n === 0;
-  countEl.textContent = n ? ` · ${n}` : '';
   emptyEl.hidden = n !== 0;
   // Resume only ever offers tabs that still exist; a closed tab silently
   // leaves the set, and an empty set returns the header to Pause all.

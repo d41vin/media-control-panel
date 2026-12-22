@@ -17,7 +17,7 @@
   --accent: #e30613;
   --art-badge: rgba(255, 255, 255, 0.88);
   --radius-stage: 14px;
-  --radius-card: 12px;
+  --radius-card: 14px;
   color-scheme: light dark;
 }
 
@@ -112,31 +112,70 @@ button {
   cursor: pointer;
 }
 
-/* --- header ---------------------------------------------------------------- */
+/* --- header: brand line, then a borderless command row ------------------------ */
 
 .header {
   flex: none;
-  height: 44px;
+  height: 40px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0 14px;
-  border-bottom: 1px solid var(--hairline);
 }
 
 .wordmark {
   margin: 0;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
-  letter-spacing: 1.2px;
+  letter-spacing: 1.6px;
   text-transform: uppercase;
 }
 
-.count {
-  color: var(--muted);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
+.commandbar {
+  flex: none;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 14px 2px;
+}
+
+.speed-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nav-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.speedbar-note {
+  font-size: 10px;
+  font-weight: 600;
   letter-spacing: 0.5px;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.speedbar-cluster {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.speedbar-value {
+  min-width: 46px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .header-actions {
@@ -176,57 +215,6 @@ button {
 
 .text-btn.danger:hover:not(:disabled) {
   color: var(--accent);
-}
-
-/* --- global speed bar -------------------------------------------------------- */
-
-.speedbar {
-  flex: none;
-  min-height: 38px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 4px 14px;
-  border-bottom: 1px solid var(--hairline);
-}
-
-.speedbar-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.8px;
-  text-transform: uppercase;
-}
-
-.speedbar-label svg {
-  width: 13px;
-  height: 13px;
-  fill: currentColor;
-  flex: none;
-}
-
-.speedbar-note {
-  font-size: 10px;
-  letter-spacing: 0.5px;
-  text-transform: uppercase;
-  color: var(--accent);
-}
-
-.speedbar-cluster {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.speedbar-value {
-  min-width: 46px;
-  text-align: center;
-  font-size: 12px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
 }
 
 /* --- stepper / reset buttons (global bar + per-card speed) -------------------- */
@@ -409,7 +397,7 @@ button {
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .row + .row {
@@ -421,7 +409,7 @@ button {
   background: var(--card);
   border: 1px solid var(--hairline);
   border-radius: var(--radius-card);
-  padding: 10px 12px;
+  padding: 12px;
   transition: border-color 120ms ease-out;
 }
 
@@ -625,30 +613,43 @@ button {
 .card-timeline {
   display: grid;
   grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+  grid-template-rows: 30px auto;
   align-items: center;
-  gap: 2px;
+  gap: 0 2px;
   margin-top: 8px;
-  min-height: 40px;
 }
 
+/* The transport buttons and the scrubber share row 1 (both centered in the
+   same 30 px line); the time readout hangs below the scrubber in row 2. */
+.card-timeline > .prev { grid-area: 1 / 1; }
+.card-timeline > .back10 { grid-area: 1 / 2; }
+.card-timeline > .fwd10 { grid-area: 1 / 4; }
+.card-timeline > .next { grid-area: 1 / 5; }
+
 .tl-center {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
+  grid-area: 1 / 3 / 3;
+  display: grid;
+  grid-template-rows: 30px 16px;
+  align-items: center;
   min-width: 0;
   padding: 0 6px;
 }
 
+.tl-center .pos {
+  grid-row: 1;
+}
+
 .pos-readout {
+  grid-row: 2;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   color: var(--muted);
   text-align: center;
-  margin-top: 1px;
 }
 
 .live-tag {
+  grid-row: 2;
   display: none;
   font-size: 10px;
   font-weight: 700;
@@ -685,7 +686,7 @@ button {
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: 3px;
-  margin-top: 2px;
+  margin-top: 6px;
 }
 
 .card-controls .text-btn {
@@ -696,6 +697,7 @@ button {
   display: flex;
   align-items: center;
   gap: 3px;
+  margin-right: auto;
 }
 
 .rate-readout {
