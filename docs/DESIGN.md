@@ -234,10 +234,12 @@ them. The volume popover names both, side by side, each row its own toggle:
   never writes an element.
 - **M4 (boost-owned mute).** A captured tab's audio flows through the
   offscreen gain, and Chrome may revert the browser tab mute on it. Each boost
-  entry carries `muted` (effective) and `mutedExplicit` (a popup choice owns
-  it): browser mute changes sync only while no explicit choice owns the tab,
-  the offscreen gain is 0 while muted, and the user's gain is restored on
-  unmute. The popup renders `tab.mutedInfo || boost.muted` as one effective
+  entry carries `muted` (effective), `mutedExplicit` (a popup choice owns it)
+  and a monotonic `muteSeq` that invalidates in-flight browser-event syncs.
+  Browser mute is one-way into the chain: it may silence a boost, but a
+  browser unmute never clears the pipeline mute (unmuting is the popup's job).
+  The offscreen gain is 0 while muted and the user's gain is restored on
+  unmute; the popup renders `tab.mutedInfo || boost.muted` as one effective
   Tab-audio state.
 - **M2 (site → extension).** A native player change (the site's own mute
   button, volume slider or rate menu) reaches the popup through observation:
@@ -375,7 +377,7 @@ Type scale (all Helvetica Neue → Helvetica → Arial → system):
 | Wordmark, section labels | 10 px / 700, uppercase, +0.8–1.2 px tracking | `MEDIA CONTROL`, `SPEED`, `VOLUME`, `TAB BOOST` |
 | Card title | 13 px / 600 (400 paused) | tab or media title, one line, ellipsis |
 | Card site | 10 px / 500, uppercase, +0.5 px | hostname, `· ×N` multi-element count |
-| Times, readouts, footer | 10–11 px | `font-variant-numeric: tabular-nums` |
+| Times, readouts | 10–11 px | `font-variant-numeric: tabular-nums` |
 | Empty display | 96 px / 200 | the `0` |
 
 Spacing: 3 / 4 / 8 / 10 / 12 / 14. Popup: 440 px wide, max-height 640 px.
@@ -387,17 +389,17 @@ dirs, just the pattern:
 
 | shadcn | Our take |
 |---|---|
-| Card | `.card` — 1 px hairline, 10 px radius, accent border when pinned |
-| Button (ghost / icon) | `.icon-btn` 28×28 (play 34×34, filled ink, accent on hover) |
+| Card | `.card` — 1 px hairline, 14 px radius, accent border when pinned |
+| Button (ghost / icon) | `.icon-btn` 28×28 (play 40×40, filled ink, accent on hover) |
 | Button (link) | header text buttons: 10 px uppercase, underline on hover |
 | Stepper | `.step-btn` 22×22 hairline squares — global + per-card speed |
 | Badge / chip | `.boost-btn` pill chip — quiet at 100 %, accent while active |
 | Popover | inline collapsible section (`.popover`, max-height transition) — volume, boost, overflow menu |
-| Separator | 1 px `--hairline` rules — header, speed bar, footer, popover tops |
+| Separator | 1 px `--hairline` rules — settings rows, popover tops |
 | Slider | native `<input type=range>` restyled: 3 px rounded track, 11 px ink thumb, filled portion ink |
 | Progress | the seek bar's filled portion (same slider, read-only styling) |
 | Tooltip | native `title` attributes only |
-| Kbd | footer shortcut hints, 9 px in 1 px hairline box |
+| Kbd | shortcut hints in settings, 9 px in 1 px hairline box |
 | Empty | big `0` + `NOTHING PLAYING` + one-line hint |
 | Scroll Area | native `overflow-y: auto`, `scrollbar-width: thin` |
 
@@ -419,8 +421,6 @@ dirs, just the pattern:
 │ ┌────────────────────────────────────────────┐ │
 │ │ [art]  Song Title …                 [ ▶ ]  │ │
 │ └────────────────────────────────────────────┘ │
-├────────────────────────────────────────────────┤
-│ ⇧⌥P PAUSE ALL · ⇧⌥M MUTE ALL      TARGET NONE │  32 px footer
 └────────────────────────────────────────────────┘
 ```
 
@@ -457,17 +457,18 @@ popovers inside.
 - **Popovers** are inline collapsible sections inside the card, not floating
   layers: they cannot clip, overlap, or escape the popup. One open at a time
   across all cards; click-away and `Esc` close.
-- **Global speed bar** under the header: label, override note (`1 PAGE
-  OVERRIDE` when any exist), stepper cluster with reset. Disabled states at
+- **Command row** under the brand line: speed label with the override count
+  (`SPEED · 2`, tooltip spells it out), stepper cluster with reset on the
+  left; Pause all / Mute all on the right. Disabled states at
   0.25× / 16.00× / 1.00× (reset is pointless at the default). Speeds above
   a site player's own menu cap still play — YouTube's menu stops at 2.00×
   while the media runs at up to 16×; the card always shows the element's
   actual rate.
-- **Settings panel**: unchanged pattern — three rows (label + one-line
-  description + sharp square-knob switch), footed by "Settings are stored on
-  this device only". `Esc` closes; `inert` while closed.
-- **Footer**: shortcut hints left; live target readout right (`TARGET ·
-  site` or `TARGET NONE`); the pinned card shows the accent border.
+- **Settings panel**: the appearance segmented control plus three toggle
+  rows (label + one-line description + pill switch), then the shortcut
+  hints and "Settings are stored on this device only". `Esc` closes;
+  `inert` while closed; the gear turns accent while it is open.
+- The pinned card shows the accent border; there is no footer.
 
 ## States
 
