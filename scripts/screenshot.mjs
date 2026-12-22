@@ -10,7 +10,6 @@
 // and its content is captured over CDP:
 //
 //   docs/screenshots/popup-card.png      one media card (real popup)
-//   docs/screenshots/popup-multi.png     two media cards (real popup)
 //   docs/screenshots/popup-volume.png    volume popover: Tab audio / Player audio
 //   docs/screenshots/popup-settings.png  settings panel (appearance + toggles)
 //   docs/screenshots/popup-light.png     light theme, multi-card
@@ -255,7 +254,6 @@ async function main() {
     await sleep(300);
     await evalIn(cdp, popup.session, `document.getElementById('settings-toggle').click()`);
     await sleep(400);
-    await shot(popup.session, 'popup-multi.png');
 
     // volume popover: both audio truths, with the player muted to show the
     // accent state (tab audio stays independent)
