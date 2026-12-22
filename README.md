@@ -105,7 +105,7 @@ not part of the image. The captures predate the 2026-12-22 layout pass
 - **Two audio truths, kept apart** —
   **Tab audio** is the browser-level mute state (`tab.mutedInfo`, controlled
   through `chrome.tabs.update`; the card speaker, the popover's "Tab audio"
-  row, the header's **Mute tabs** and `Alt+Shift+M` all drive it). While a tab
+  row, the header's **Mute all** and `Alt+Shift+M` all drive it). While a tab
   is boosted, the capture pipeline owns an additional mute state (Chrome can
   revert a browser tab mute on a captured tab) and the popup shows the
   effective result of both.
@@ -160,10 +160,10 @@ not part of the image. The captures predate the 2026-12-22 layout pass
   everything: tracks, partial nodes, an unused AudioContext, pending state,
   and the offscreen document itself when no pipeline remains (the error state
   also closes it on its auto-clear).
-- **Pause all / Mute tabs** in the header; Pause all turns into **Resume** and
+- **Pause all / Mute all** in the header; Pause all turns into **Resume** and
   plays back exactly the tabs it paused (tracked per element, never every
-  paused tab), and Mute tabs flips to Unmute tabs right after the command.
-  Mute tabs only affects browser tab audio — player mute states are never
+  paused tab), and Mute all flips to Unmute all right after the command.
+  Mute all only affects browser tab audio — player mute states are never
   touched by it.
 - **Pinned target** — mark one tab (accent card border) and toggle its
   playback from the keyboard without opening the popup.

@@ -555,7 +555,7 @@ headless and headed Edge, real action popup with real CDP mouse input, mute
 via the card and via `chrome.tabs.update`, sampling `chrome.tabs.get(tabId)`
 and the popup icon at 0/500/1000/3000 ms. The browser's `mutedInfo` stayed
 `{muted: true, reason: 'extension'}` and the icon stayed struck in every
-sample; the only unmute paths in the codebase are the explicit Mute tabs /
+sample; the only unmute paths in the codebase are the explicit Mute all /
 `Alt+Shift+M` actions. Two latent state bugs were still worth fixing: an
 `onUpdated`-driven adoption during popup init could append a **second DOM
 card** for the same tab (the clicked card and the row record could differ),

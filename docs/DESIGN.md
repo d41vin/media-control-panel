@@ -207,10 +207,10 @@ the icon flipping back within a fraction of a second). The quick-mute toggle
 reads `chrome.tabs.get` before issuing one `chrome.tabs.update({muted})`, then
 applies the resolved Tab (the same truth `tabs.onUpdated` carries); for a
 boosted tab it also writes the pipeline mute (`mcp-boost-mute`), recorded with
-`mutedExplicit` so a browser revert cannot undo the user's choice. Mute tabs
+`mutedExplicit` so a browser revert cannot undo the user's choice. Mute all
 does the same per row, and a focus / visibility return re-reads the listed
 tabs once. There is no extension code path that unmutes a tab except an
-explicit Mute tabs / shortcut action (and the popup's own unmute). A stale
+explicit Mute all / shortcut action (and the popup's own unmute). A stale
 read that began before a mute command is discarded by the row's command
 timestamp, and `makeRow` reuses an existing record instead of appending a
 duplicate card, so the icon the user clicked is the icon that updates.
@@ -222,8 +222,8 @@ them. The volume popover names both, side by side, each row its own toggle:
 
 | State | Owner | Written through | Popup surface |
 |---|---|---|---|
-| Browser tab mute | Chrome (`tab.mutedInfo`) | `chrome.tabs.update({muted})` | card speaker icon, popover "Tab audio" row, Mute tabs, Alt+Shift+M (effective together with the boost mute below) |
-| Boost mute | the offscreen capture chain (`boosts[tabId].muted`) | `mcp-boost-mute` → offscreen gain | card speaker icon, popover "Tab audio" row, Mute tabs (only while the tab is boosted) |
+| Browser tab mute | Chrome (`tab.mutedInfo`) | `chrome.tabs.update({muted})` | card speaker icon, popover "Tab audio" row, Mute all, Alt+Shift+M (effective together with the boost mute below) |
+| Boost mute | the offscreen capture chain (`boosts[tabId].muted`) | `mcp-boost-mute` → offscreen gain | card speaker icon, popover "Tab audio" row, Mute all (only while the tab is boosted) |
 | Native player mute | the SITE PLAYER's own model when it exposes one (`#movie_player.isMuted/mute/unMute`), else the element (`muted`) | `setMuted` (MAIN world, player API) / `pageSetMuted` (element fallback) | popover "Player audio" row |
 | Normal volume | the media element (`volume`) | element write (`pageSetVolume`) | popover slider + readout |
 | Tab boost | the capture pipeline | offscreen gain node | boost chip + popover |
@@ -406,7 +406,7 @@ dirs, just the pattern:
 ```
 ┌────────────────────────────────────────────────┐
 │ MEDIA CONTROL                                ⚙  │  40 px header
-│ SPEED ·2  [−] 1.00× [+] [↺]   PAUSE ALL  MUTE TABS│  36 px command row
+│ SPEED ·2  [−] 1.00× [+] [↺]   PAUSE ALL  MUTE ALL│  36 px command row
 ├────────────────────────────────────────────────┤
 │ ┌────────────────────────────────────────────┐ │
 │ │ [art]  Video Title …                  [ ▶ ]│ │  card head
@@ -420,7 +420,7 @@ dirs, just the pattern:
 │ │ [art]  Song Title …                 [ ▶ ]  │ │
 │ └────────────────────────────────────────────┘ │
 ├────────────────────────────────────────────────┤
-│ ⇧⌥P PAUSE ALL · ⇧⌥M MUTE TABS      TARGET NONE │  32 px footer
+│ ⇧⌥P PAUSE ALL · ⇧⌥M MUTE ALL      TARGET NONE │  32 px footer
 └────────────────────────────────────────────────┘
 ```
 

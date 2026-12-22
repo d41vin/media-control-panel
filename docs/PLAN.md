@@ -118,7 +118,7 @@ Shipped since the v2.0 release (tracked in git history):
    fixture, and frame-gap-free theming.
 11. ~~Maintenance pass~~ — shipped (2026-12-22): wheel control over the whole
    volume/boost popover, boost-owned mute for captured tabs (Chrome can revert
-   a browser tab mute while capturing), Mute tabs flips to Unmute tabs, Pause
+   a browser tab mute while capturing), Mute all flips to Unmute all, Pause
    all becomes Resume for exactly what it paused, hot-render and idle-work
    reductions, and harness de-flaking.
 
