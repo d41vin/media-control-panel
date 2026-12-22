@@ -137,12 +137,19 @@ async function main() {
       ws.addEventListener('error', rej);
     });
     cdp = new Cdp(ws);
-    await ensureExtension((method, params) => cdp.send(method, params), EXT);
+    const loadedId = await ensureExtension((method, params) => cdp.send(method, params), EXT);
+    const expectedWorkerUrl = loadedId ? `chrome-extension://${loadedId}/background.js` : null;
 
     console.log('browser up; waiting for the service worker');
     const sw = await waitFor(async () => {
       const { targetInfos } = await cdp.send('Target.getTargets');
-      return targetInfos.find((t) => t.type === 'service_worker' && t.url.endsWith('/background.js'));
+      // Match OUR worker: Chrome ships built-in extensions that also have a
+      // background.js, and attaching to one of those has no chrome.storage.
+      return targetInfos.find(
+        (t) =>
+          t.type === 'service_worker' &&
+          (expectedWorkerUrl ? t.url === expectedWorkerUrl : t.url.endsWith('/background.js')),
+      );
     }, 30000);
     const extId = new URL(sw.url).host;
     console.log('extension loaded:', extId);
