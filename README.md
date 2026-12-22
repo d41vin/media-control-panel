@@ -4,8 +4,8 @@ A Chrome extension that puts every tab playing media into one toolbar popup —
 Chrome's own Global Media Controls, but stronger: a global playback speed with
 per-page overrides, tab volume boost up to 600 %, pause everything, mute browser
 tab audio, seek, per-tab volume, Picture-in-Picture, and a keyboard command
-surface. Built as pure HTML/CSS/JS: no framework, no build step, no webfonts,
-nothing to compile.
+surface. Built as pure HTML/CSS/JS: no framework, no build step, one bundled
+font, nothing to compile.
 
 **Implementation status.** v2.1 plus the integrated correction plans through
 036 and the 2026-12-22 maintenance pass (wheel control, boost-owned mute,
@@ -45,9 +45,7 @@ The screenshots are captured from the **real toolbar action popup**
 (`chrome.action.openPopup()` in a headed Chrome window), not from `popup.html`
 in a tab. A CDP capture contains the popup's *content* surface; the bubble's
 outer frame, shadow and window decorations are drawn by the browser and are
-not part of the image. The captures predate the 2026-12-22 layout pass
-(borderless header + command row, restructured timeline); regenerate them with
-`npm run shots`.
+not part of the image. Regenerate them with `npm run shots`.
 
 ## Features (v2.1)
 
@@ -313,9 +311,9 @@ audio document is torn down when no boost/pending reservation needs it.
 Detection uses `tabs.query`; control injection is on demand. While the popup is
 open, cards normally ping once per second only while media is **playing**, but
 the **volume popover also pings paused media while it is open** to keep native
-volume/mute state current. Total unpacked size is about 192 KB including icons —
-measure with `du -sb extension` (the whole repository, docs, screenshots and test
-fixtures included, is under 2 MB).
+volume/mute state current. Total unpacked size is about 600 KB including the
+bundled font and icons — measure with `du -sb extension` (the whole repository,
+docs, screenshots and test fixtures included, is about 2 MB).
 
 Permissions, exactly:
 
@@ -351,11 +349,13 @@ created at 100 %, and moving back to 100 % stops it).
 
 ## Design
 
-International Typographic Style, softened for the card layout: an 8 px grid, hairlines,
-14 px-radius cards on a 440 px stage, ink on paper with one Swiss red accent that only
-ever marks meaning (the pinned target, live indicators, active overrides, active boost).
-System Helvetica stack — zero font downloads. The full token set, component vocabulary
-and interaction specs live in [docs/DESIGN.md](docs/DESIGN.md).
+Quiet neutral greys with one burgundy accent: an 8 px grid, 1 px hairlines,
+12 px-radius cards on a 440 px stage. Burgundy only ever marks live or chosen
+state (playing, muted, boosted, overridden, pinned, focused); coral is reserved
+for destructive or failed actions. Inter Variable is bundled with the extension
+(OFL, never a CDN) with the system UI stack as fallback. The full token set,
+component vocabulary and interaction specs live in
+[docs/DESIGN.md](docs/DESIGN.md).
 
 ## Architecture
 

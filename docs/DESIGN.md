@@ -1,9 +1,10 @@
-# Design — v2.1 "Swiss media cards"
+# Design — v2.2 "Quiet media cards"
 
-International Typographic Style applied to a 440 px toolbar popup. The
-reference is Chrome's Global Media Controls for *behavior*; the look is Swiss:
-grid, typography, restraint — softened with rounded cards because the popup now
-carries full control surfaces on every row.
+A compact control surface for a 440 px toolbar popup. The reference is Chrome's
+Global Media Controls for *behavior*; the look is quiet and neutral: neutral
+greys, one burgundy accent, short radii and a single type family (bundled
+Inter). Cards carry full control surfaces on every row, so the surface stays
+calm while the controls stay visible.
 
 ---
 
@@ -73,7 +74,7 @@ background drops reports whose rev is not current.
 
 `webNavigation.onCommitted` (top frame) records the tab's **committed
 document identity** — the event's unique `documentId` (Chrome 106+; this
-build's floor is 116) plus the URL; `onHistoryStateUpdated` and
+build's floor is 123) plus the URL; `onHistoryStateUpdated` and
 `onReferenceFragmentUpdated` mark same-document transitions.
 
 - **R2.** An override is cleared when the tab's committed *document* changes —
@@ -304,10 +305,10 @@ them. The volume popover names both, side by side, each row its own toggle:
 
 One `theme` preference (`system` | `light` | `dark`, default `system`) lives
 in `storage.local` `settings`. The popup sets `data-theme` on `<html>`:
-`system` leaves the `prefers-color-scheme` media query in charge, while
-`light`/`dark` override the token block. Every card, popover, switch, range
-control and disabled state reads the same tokens, so one attribute repaints
-the whole surface. The document's own background is the theme paper, painted
+`system` leaves `color-scheme: light dark` (and its `light-dark()` tokens) in
+charge, while `light`/`dark` pin `color-scheme` on the root. Every card,
+popover, switch, range control and disabled state reads the same tokens, so
+one attribute repaints the whole surface. The document's own background is the theme paper, painted
 edge to edge so no gap shows around the browser-owned popup frame; the
 cards/popovers are the rounded inner surfaces. The frame's own shape and
 shadow belong to the browser and are not styled by the extension.
@@ -334,23 +335,25 @@ shadow belong to the browser and are not styled by the extension.
 ## Principles
 
 1. **Type is the interface.** No icons where a word works, no decoration that
-   doesn't inform. One display moment per state (the big `0` when empty).
+   doesn't inform. One display moment per state (the bar mark when empty).
 2. **The grid is non-negotiable.** 8 px baseline, 12–14 px gutters, 8 px card
    gap. Everything aligns to it.
-3. **Monochrome + one accent.** Ink on paper, three grays, Swiss red used only
-   for *live* meaning: the pinned target's card border, live indicators, page
-   speed overrides, active boost. Never decoration. One glyph per meaning:
-   the quick-mute pair is the bare/struck speaker, the volume control is the
-   waved speaker, boost is speaker-with-plus (never a download arrow), the
-   global speed bar carries a gauge, and ±10 s are circular arrows carrying
-   the 10 — never confusable with prev/next track.
-4. **Flat, softly.** Zero shadows, zero gradients, 12 px cards on 1 px
-   hairlines, 6–9 px control radii. The popup document fills the browser-owned
-   bubble edge to edge in the theme paper (the outer frame and its corners are
-   Chromium's, not ours). Depth comes from hierarchy, not elevation.
-5. **Fast is a feature.** System Helvetica stack — no font downloads. Native
-   `title` tooltips — no tooltip JS. CSS transitions under 150 ms, all disabled
-   under `prefers-reduced-motion`.
+3. **Neutral + one accent.** Burgundy means *live or chosen by the user*:
+   playing, switched on, muted, boosted, overridden, pinned, focused, slider
+   hover. Coral means destructive or failed (Close tab, boost errors).
+   Everything else is grey. Never decoration. One glyph per meaning: mute is
+   the speaker / struck speaker, volume is faders, boost is the bolt, and
+   ±10 s are circular arrows carrying the 10 — never confusable with
+   prev/next track.
+4. **Flat, softly.** Zero shadows, zero gradients, 1 px hairlines. Radii:
+   4 badges, 6 controls, 8 artwork and play, 12 cards, pill switches. The
+   popup document fills the browser-owned bubble edge to edge in the theme
+   paper (the outer frame and its corners are Chromium's, not ours). Depth
+   comes from hierarchy, not elevation.
+5. **Fast is a feature.** Inter Variable is bundled with the extension (OFL,
+   local file, never a CDN); the system UI stack is the fallback. Native
+   `title` tooltips — no tooltip JS. CSS transitions 150 ms or less, all
+   disabled under `prefers-reduced-motion`.
 6. **Controls are visible, states are truthful.** Everything the card can do
    sits on the card — no details accordion. A control that cannot act is
    disabled; a state that is not real (boost "active" without a pipeline) is
@@ -359,28 +362,42 @@ shadow belong to the browser and are not styled by the extension.
 ## Tokens
 
 ```css
---paper:      #ffffff   /* dark: #141414 — stage */
---card:       #ffffff   /* dark: #1b1b1b — card surface */
---ink:        #111111   /* dark: #f2f2f2 */
---muted:      #6f6f6f   /* dark: #9a9a9a */
---faint:      #b5b5b5   /* dark: #5a5a5a  — disabled, big 0 */
---hairline:   #e4e4e4   /* dark: #2b2b2b */
---hover:      #f4f4f4   /* dark: #242424 */
---accent:     #e30613   /* dark: #ff3b30  — Swiss red */
---art-badge:  rgba(255,255,255,.88) /* dark: rgba(20,20,20,.88) — eq badge */
+--paper:        light-dark(#f7f8f8, #08090a)   /* stage */
+--card:         light-dark(#ffffff, #0f1011)   /* card surface */
+--raised:       light-dark(#eeeff1, #1c1d20)   /* selected segment, kbd */
+--ink:          light-dark(#0f1011, #e5e5e6)
+--muted:        light-dark(#62666d, #8a8f98)
+--faint:        light-dark(#8a8f98, #62666d)   /* disabled, off switch */
+--hairline:     light-dark(#e5e5e6, #23252a)
+--track:        light-dark(#d9dbde, #383b3f)   /* slider rails, scrollbar */
+--hover:        light-dark(rgb(8 9 10 / 5%), rgb(255 255 255 / 6%))
+--accent:       light-dark(#8a1f41, #96294a)   /* burgundy */
+--accent-hover: light-dark(#751a37, #ab3056)
+--accent-text:  light-dark(#8a1f41, #e8708c)   /* accent on text-sized marks */
+--accent-soft:  light-dark(rgb(138 31 65 / 8%), rgb(232 112 140 / 13%))
+--danger:       light-dark(#c23b3b, #eb5757)   /* coral */
+--on-accent:    #ffffff
+--art-badge:    light-dark(rgb(255 255 255 / 90%), rgb(8 9 10 / 88%))
 ```
 
-Type scale (all Helvetica Neue → Helvetica → Arial → system):
+Colour follows one rule: burgundy is *live or chosen by the user*, coral is
+*destructive or failed*, everything else is grey. `light-dark()` plus
+`color-scheme` carries both themes; `data-theme` on `<html>` overrides System.
+
+Type scale (Inter Variable, 100–900; system UI is the fallback):
 
 | Role | Size/weight | Notes |
 |---|---|---|
-| Wordmark, section labels | 10 px / 700, uppercase, +0.8–1.2 px tracking | `MEDIA CONTROL`, `SPEED`, `VOLUME`, `TAB BOOST` |
-| Card title | 13 px / 600 (400 paused) | tab or media title, one line, ellipsis |
-| Card site | 10 px / 500, uppercase, +0.5 px | hostname, `· ×N` multi-element count |
-| Times, readouts | 10–11 px | `font-variant-numeric: tabular-nums` |
-| Empty display | 96 px / 200 | the `0` |
+| Wordmark | 13 px / 590, −0.01 em | sentence case; 16 px mark |
+| Section labels | 12 px / 510 | `Speed`, `Volume`, `Tab boost` — sentence case |
+| Card title | 13 px / 590 (510 paused) | tab or media title, one line, ellipsis |
+| Card site | 11 px / 400 | hostname, `· ×N` multi-element count |
+| Times, readouts | 11–12 px / 510 | `font-variant-numeric: tabular-nums` |
+| Empty label | 14 px / 590 | `Nothing playing`; hint 12 px muted |
+| LIVE tag | 11 px / 590, +0.06 em, uppercase | the one tracked all-caps |
 
-Spacing: 3 / 4 / 8 / 10 / 12 / 14. Popup: 440 px wide, max-height 640 px.
+Spacing: 2 / 4 / 6 / 8 / 10 / 12; gutter 12 px. Popup: 440 px wide, max-height
+600 px (Chrome's action-popup limit).
 
 ## shadcn/ui → vanilla mapping
 
@@ -389,118 +406,135 @@ dirs, just the pattern:
 
 | shadcn | Our take |
 |---|---|
-| Card | `.card` — 1 px hairline, 14 px radius, accent border when pinned |
-| Button (ghost / icon) | `.icon-btn` 28×28 (play 40×40, filled ink, accent on hover) |
-| Button (link) | header text buttons: 10 px uppercase, underline on hover |
-| Stepper | `.step-btn` 22×22 hairline squares — global + per-card speed |
-| Badge / chip | `.boost-btn` pill chip — quiet at 100 %, accent while active |
-| Popover | inline collapsible section (`.popover`, max-height transition) — volume, boost, overflow menu |
+| Card | `.card` — 1 px hairline, 12 px radius, burgundy border when pinned |
+| Button (ghost / icon) | `.icon-btn` 28×28, 6 px radius (play 40×40, 8 px radius, burgundy fill) |
+| Button (text) | header text buttons: 26 px tall, 12 px/510, hairline border, sentence case |
+| Stepper | one 26 px hairline `.stepper` group around the readout; reset is a separate 24 px button outside it |
+| Badge / chip | `.boost-btn` chip (bolt + percentage) — quiet at 100 %, burgundy soft while active |
+| Popover | inline collapsible section (`.popover`, height transition) — volume, boost, overflow menu |
 | Separator | 1 px `--hairline` rules — settings rows, popover tops |
-| Slider | native `<input type=range>` restyled: 3 px rounded track, 11 px ink thumb, filled portion ink |
+| Slider | native `<input type=range>` restyled: 4 px rounded track, 12 px ink thumb, filled portion ink, burgundy on hover/focus |
 | Progress | the seek bar's filled portion (same slider, read-only styling) |
 | Tooltip | native `title` attributes only |
-| Kbd | shortcut hints in settings, 9 px in 1 px hairline box |
-| Empty | big `0` + `NOTHING PLAYING` + one-line hint |
-| Scroll Area | native `overflow-y: auto`, `scrollbar-width: thin` |
+| Kbd | shortcut hints in settings, 10 px in 1 px hairline box |
+| Empty | 48 px outlined bar mark + `Nothing playing` + one-line hint |
+| Scroll Area | native `overflow-y: auto`, `scrollbar-width: thin` — one mechanism, no dead `::-webkit-scrollbar` rules |
+| Switch | pill `input[type=checkbox]` 32×18, burgundy when on |
+| Segmented | `.segmented` 2 px inset group; the selected segment is `--raised` with an inset track ring |
 
 ## Anatomy
 
 ```
 ┌────────────────────────────────────────────────┐
-│ MEDIA CONTROL                                ⚙  │  40 px header
-│ SPEED ·2  [−] 1.00× [+] [↺]   PAUSE ALL  MUTE ALL│  36 px command row
+│ ▮▮ Media Control                             ⚙ │  44 px header (mark + name)
+│ Speed ·2  [−] 1.00× [+] ↺   Pause all  Mute all │  28 px command row
 ├────────────────────────────────────────────────┤
 │ ┌────────────────────────────────────────────┐ │
-│ │ [art]  Video Title …                  [ ▶ ]│ │  card head
-│ │        SITE.COM · ×6                       │ │
+│ │ [art]  Video Title …                 [ ❚❚ ]│ │  card head
+│ │        youtube.com · ×6                    │ │
 │ │ ⏮ ↺10 ────●────────────── ↻10 ⏭            │ │  timeline row
 │ │              0:12 / 3:45                    │ │  (time under the track)
-│ │ − 1.00× + ↺   🔇  🔊  ↑ 100 %  PIP  ⋯      │ │  controls row
-│ │    └ popover: VOLUME ────●──  80 %          │ │  inline, on demand
+│ │ [− 1.00× +] ↺   🔈  ☷  ⚡ 180%  ▣  ⋯        │ │  controls row
+│ │    └ popover: Volume ────●──  80 %          │ │  inline, on demand
 │ └────────────────────────────────────────────┘ │
 │ ┌────────────────────────────────────────────┐ │
-│ │ [art]  Song Title …                 [ ▶ ]  │ │
+│ │ [art]  Song Title …                  [ ▶ ]  │ │
 │ └────────────────────────────────────────────┘ │
 └────────────────────────────────────────────────┘
 ```
 
-The two header rows are borderless: the brand line (name left, settings
+The two header rows are borderless: the brand line (mark + name left, settings
 right) and the command row (speed left, actions right) read as one calm block
 above the list. The outer frame above is square because the browser owns it:
 Chromium draws the action bubble's frame, shadow and decorations. The document
 paints the theme colour edge to edge; the rounded surfaces are the cards and
 popovers inside.
 
-- **Art** (40 px, 6 px radius): mediaSession artwork when the page provides
-  it, favicon otherwise, letter tile (first character of the host) as the
-  last resort. The equalizer badge (3 CSS bars) sits on the art's corner
-  while playing; a struck-through speaker marks a muted tab.
-- **Play control**: the one filled element on the card — ink fill, paper
-  glyph, accent on hover. Alt+click solos the tab.
+- **Art** (40 px, 8 px radius): mediaSession artwork when the page provides
+  it, favicon otherwise (contained with 10 px padding, never stretched),
+  letter tile (first character of the host) as the last resort. The
+  equalizer badge (3 CSS bars, 4 px radius) sits on the art's corner while
+  playing; a struck speaker marks a muted tab.
+- **Play control**: burgundy fill with a white glyph while playing; neutral
+  raised surface while paused, burgundy on hover. Alt+click solos the tab.
 - **Timeline row** (Chromium-transport arrangement): prev → back-10 →
   scrubber → forward-10 → next, with the time readout (`0:12 / 3:45`) on its
   own line under the scrubber. The transport buttons and the scrubber share
   one line; the times never push the scrubber off it. Prev/next and ±10 s keep
   their place on every card; unsupported ones disable (adapter missing, site
   button gone or disabled, live streams can't seek) rather than vanish or
-  no-op. Live streams replace the slider + times with the red `LIVE` tag and
-  the row gets `.live`.
-- **Controls row**: two groups. The per-page speed stepper
-  (`− 1.00× +`, `↺` reset appears only while overridden — the value gets the
-  accent + dotted underline then) sits at the left edge; the media controls
+  no-op. Live streams replace the slider + times with the burgundy `LIVE` tag
+  (the one tracked all-caps) and the row gets `.live`.
+- **Controls row**: two groups. The per-page speed stepper is one bordered
+  group (`− 1.00× +`) with the `↺` reset outside it, shown only while
+  overridden — the group then takes the burgundy border and soft background
+  and the value turns burgundy. It sits at the left edge; the media controls
   read **Mute → Volume → Boost → PiP → More** and hug the right edge: the tab
-  mute toggle (bare/struck speaker, accent while muted), the volume button
-  (opens the popover), the boost chip (icon + percentage, accent while
-  active), PiP (only when the primary element is video), and the overflow
-  menu (pin target, switch to tab, close tab — each with its glyph; close is
-  destructive red).
+  mute toggle (speaker/struck speaker, burgundy soft while muted), the volume
+  button (faders, opens the popover), the boost chip (bolt + percentage,
+  burgundy soft while active or open), PiP (only when the primary element is
+  video), and the overflow menu (pin target, switch to tab, close tab — each
+  with its glyph; close is coral).
 - **Popovers** are inline collapsible sections inside the card, not floating
-  layers: they cannot clip, overlap, or escape the popup. One open at a time
-  across all cards; click-away and `Esc` close.
+  layers: they cannot clip, overlap, or escape the popup. They animate height
+  with `interpolate-size: allow-keywords` and no fixed `max-height`, so any
+  content fits. One open at a time across all cards; click-away and `Esc`
+  close. An opener's expanded state outranks the hover rule, so it never
+  wipes while the pointer is on it.
 - **Command row** under the brand line: speed label with the override count
-  (`SPEED · 2`, tooltip spells it out), stepper cluster with reset on the
-  left; Pause all / Mute all on the right. Disabled states at
-  0.25× / 16.00× / 1.00× (reset is pointless at the default). Speeds above
-  a site player's own menu cap still play — YouTube's menu stops at 2.00×
-  while the media runs at up to 16×; the card always shows the element's
-  actual rate.
+  (`Speed · 2`, tooltip spells it out), one grouped stepper with reset
+  outside it on the left; Pause all / Mute all as bordered text buttons on
+  the right. Disabled states at 0.25× / 16.00× / 1.00× (reset is pointless
+  at the default). Speeds above a site player's own menu cap still play —
+  YouTube's menu stops at 2.00× while the media runs at up to 16×; the card
+  always shows the element's actual rate.
 - **Settings panel**: the appearance segmented control plus three toggle
   rows (label + one-line description + pill switch), then the shortcut
   hints and "Settings are stored on this device only". `Esc` closes;
-  `inert` while closed; the gear turns accent while it is open.
-- The pinned card shows the accent border; there is no footer.
+  `inert` while closed; the gear turns burgundy while it is open.
+- **Icons**: one glyph per meaning on a 24×24 grid at 1.75 stroke; transport
+  glyphs are solid. mute = speaker / struck speaker · volume = faders ·
+  boost = bolt · ±10 s = circular arrows carrying the 10. There is no second
+  speaker glyph.
+- The pinned card shows the burgundy border; there is no footer.
 
 ## States
 
-- **Empty**: big `0`, `NOTHING PLAYING`, hint. Nothing else.
+- **Empty**: the 48 px outlined bar mark, `Nothing playing`, one-line hint.
+  Nothing else.
 - **Recently playing**: tabs that played this session stay listed while
   paused, so media remains resumable after the popup reopens.
 - **Probe-miss** (audible tab where no element was reachable, e.g. a
   `chrome://` player): card still renders with tab-level mute and play;
   seek/volume/speed/boost/PiP are disabled. Never a lying button.
-- **Speed override**: accent value + dotted underline + visible reset;
-  tooltip names both rates (`Page override 1.50× — global is 2.00×`).
+- **Speed override**: burgundy value, burgundy-bordered soft stepper and a
+  visible reset; tooltip names both rates (`Page override 1.50× — global is
+  2.00×`).
 - **Website-set rate** (no policy in force): the card shows the element's
   observed rate, tooltip `Website-set rate 1.50× — global is 1.00×`; stepping
   builds from the observed value.
 - **Unknown duration** (metadata not loaded): the seek bar stays visible but
-  truthfully disabled with a `—` readout — the red LIVE tag is reserved for
-  live streams (`duration === Infinity`), never for media whose metadata has
-  not arrived; the timeline flips to normal the moment a probe carries a
+  truthfully disabled with a `—` readout — the burgundy LIVE tag is reserved
+  for live streams (`duration === Infinity`), never for media whose metadata
+  has not arrived; the timeline flips to normal the moment a probe carries a
   finite duration.
-- **Boost**: chip quiet at 100 %, accent + percentage while active, `…`
-  while starting, honest error text in the popover if capture failed (and a
-  timestamped auto-clear so a failure never sticks).
-- **Dark**: `prefers-color-scheme`, token swap only — no second stylesheet.
-- **Focus**: every control has a `:focus-visible` ring; `Tab` order runs
-  header → speed bar → card controls in DOM order.
+- **Boost**: chip quiet at 100 %, burgundy + percentage while active, `…`
+  while starting, honest error text in coral inside the popover if capture
+  failed (and a timestamped auto-clear so a failure never sticks).
+- **Dark**: `light-dark()` tokens driven by `color-scheme`; the `data-theme`
+  attribute overrides System. No second stylesheet.
+- **Focus**: every control has a `:focus-visible` ring in `--accent-text`;
+  segments and popover rows use an inset offset so the ring is never clipped.
+  `Tab` order runs header → speed bar → card controls in DOM order.
 - **Sorting**: pinned target first, then playing, then paused/muted.
 
 ## Motion
 
-150 ms `ease-out` on the settings/popover collapses, card border-color,
-slider thumb and switch knob. Equalizer bars: 900 ms loop, three bars,
-subtle. All disabled under `prefers-reduced-motion`.
+150 ms `ease-out` on the settings/popover height and opacity, card
+border-color, switch track and knob. Height animates through
+`interpolate-size: allow-keywords` (Chrome 129+; older versions snap open,
+which is acceptable). Equalizer bars: 900 ms loop, three bars, subtle. All
+disabled under `prefers-reduced-motion`.
 
 ## Keyboard
 

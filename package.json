@@ -2,7 +2,7 @@
   "name": "media-control-panel",
   "version": "2.1.0",
   "private": true,
-  "description": "A Swiss-minimal command center for every tab playing media — global speed, tab boost, pure HTML/CSS/JS, no build step.",
+  "description": "A quiet, minimal command center for every tab playing media — global speed, tab boost, pure HTML/CSS/JS, no build step.",
   "type": "module",
   "engines": {
     "node": ">=22"
