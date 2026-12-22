@@ -44,6 +44,11 @@ class Cdp {
         // Edge injects its own password-manager script into pages; its errors
         // are browser-internal noise, not the harness page's code
         if (/passwordalert is not defined/i.test(text)) return;
+        // Other extensions Edge/Chrome inject into every page (password
+        // managers, built-in helpers) can throw too; their chrome-extension://
+        // frames are not this harness's code. The harness pages are http
+        // origins, so any such frame is external noise.
+        if (d.stackTrace?.callFrames?.some((f) => (f.url ?? '').startsWith('chrome-extension://'))) return;
         // a thrown non-Error (bare object) has no useful description: keep the
         // preview properties and the top stack frame so it is still traceable
         const preview = d.exception?.preview?.properties?.map((p) => `${p.name}=${p.value}`).join(', ');

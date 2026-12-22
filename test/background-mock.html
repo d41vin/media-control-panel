@@ -453,6 +453,11 @@
     // documentId proves the old page is gone; an SPA pushState or hash change
     // keeps it (same document) and re-syncs.
     mock.fireCommitted(1, 'https://www.youtube.com/watch?v=a', 'doc-A');
+    // a report carries the tab's revision, and the revision bump is persisted
+    // by the worker's mutation chain: read it only after the commit settles,
+    // otherwise the test races the very write it depends on
+    await until(async () =>
+      (await chrome.storage.session.get('speedCommitted')).speedCommitted?.[1]?.documentId === 'doc-A');
     mock.fireMessageFromTab({ type: 'mcp-speed-report', rate: 1.4, rev: await curRev(1) }, 1);
     await until(async () => {
       const m = await chrome.storage.session.get('speedOverrides');
@@ -508,6 +513,8 @@
     // a HARD RELOAD of the same URL is a new document (new documentId): the
     // override dies with the old page even though the URL is identical
     mock.fireCommitted(1, 'https://www.youtube.com/watch?v=c', 'doc-C1');
+    await until(async () =>
+      (await chrome.storage.session.get('speedCommitted')).speedCommitted?.[1]?.documentId === 'doc-C1');
     mock.fireMessageFromTab({ type: 'mcp-speed-report', rate: 1.6, rev: await curRev(1) }, 1);
     await until(async () => {
       const m = await chrome.storage.session.get('speedOverrides');
@@ -541,6 +548,8 @@
     // from, while the page override still belongs to the top-level document.
     mock.fireCommitted(1, 'https://www.youtube.com/watch?v=frames', 'doc-T1');
     mock.fireFrameCommitted(1, 7, 'https://embed.example/player', 'doc-F1');
+    await until(async () =>
+      (await chrome.storage.session.get('speedCommitted')).speedCommitted?.[1]?.documentId === 'doc-T1');
     mock.fireMessageFromTab(
       { type: 'mcp-speed-report', rate: 1.7, rev: await curRev(1) },
       1,

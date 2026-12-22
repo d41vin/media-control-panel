@@ -403,7 +403,9 @@
       const root = document.documentElement;
       root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
     };
-    setInterval(() => mock.tick(), 1000);
+    // Race scenarios assert exact element state (seek/volume/PiP) right after a
+    // command; a 1 Hz time advance would make those reads nondeterministic.
+    if (!raceMode) setInterval(() => mock.tick(), 1000);
   </script>
 
   <script type="module">
