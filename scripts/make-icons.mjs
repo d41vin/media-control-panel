@@ -1,6 +1,7 @@
-// Generates the extension icon set: a Swiss mark — ink square, paper play
-// triangle, one red counter-square. Rendered at 512 px and box-downsampled so
-// the small sizes get free anti-aliasing. No dependencies beyond node:zlib.
+// Generates the extension icon set: a burgundy rounded tile with three white
+// level bars that step down left to right, so they read as both an equalizer
+// and a play triangle. Geometry is on a 32 px-per-unit grid of a 512 master,
+// so bar edges land on whole pixels at 16 px. No dependencies beyond node:zlib.
 //
 //   node scripts/make-icons.mjs
 
@@ -12,75 +13,52 @@ import { fileURLToPath } from 'node:url';
 const OUT = join(dirname(fileURLToPath(import.meta.url)), '..', 'extension', 'icons');
 
 const S = 512;
-// Paper square + ink triangle + red counter-square. A dark icon vanishes on
-// Chrome's dark toolbar and a light one on the light one — a paper square
-// with an ink triangle stays legible on both, and the API has no theme-aware
-// icons to lean on (verified against the action docs).
-const PAPER = [255, 255, 255];
-const INK = [17, 17, 17];
-const RED = [227, 6, 19];
-
-// Triangle pointing right, optically centered (slightly left of true center
-// because a triangle's visual mass sits at its base).
-const TRI = [
-  [176, 148],
-  [176, 364],
-  [352, 256],
+const BURGUNDY = [150, 41, 74]; // #96294a, the popup's --accent
+const WHITE = [255, 255, 255];
+const TILE = { x: 0, y: 0, w: 512, h: 512, r: 112 };
+const BARS = [
+  { x: 80, y: 96, w: 96, h: 320, r: 48 },
+  { x: 208, y: 160, w: 96, h: 192, r: 48 },
+  { x: 336, y: 192, w: 96, h: 128, r: 48 },
 ];
-// Red counter-square, bottom right.
-const SQ = { x0: 352, y0: 352, x1: 416, y1: 416 };
+const BARS_16 = [
+  { x: 96, y: 96, w: 64, h: 320, r: 32 },
+  { x: 224, y: 160, w: 64, h: 192, r: 32 },
+  { x: 352, y: 192, w: 64, h: 128, r: 32 },
+];
 
-function inTriangle(x, y) {
-  const [[ax, ay], [bx, by], [cx, cy]] = TRI;
-  const d1 = (x - bx) * (ay - by) - (ax - bx) * (y - by);
-  const d2 = (x - cx) * (by - cy) - (bx - cx) * (y - cy);
-  const d3 = (x - ax) * (cy - ay) - (cx - ax) * (y - ay);
-  const neg = d1 < 0 || d2 < 0 || d3 < 0;
-  const pos = d1 > 0 || d2 > 0 || d3 > 0;
-  return !(neg && pos);
+function inRoundRect(px, py, { x, y, w, h, r }) {
+  if (px < x || px > x + w || py < y || py > y + h) return false;
+  const dx = Math.max(x + r - px, 0, px - (x + w - r));
+  const dy = Math.max(y + r - py, 0, py - (y + h - r));
+  return dx * dx + dy * dy <= r * r;
 }
 
-function renderPixel(x, y) {
-  if (x >= SQ.x0 && x < SQ.x1 && y >= SQ.y0 && y < SQ.y1) return RED;
-  if (inTriangle(x, y)) return INK;
-  return PAPER;
-}
-
-// --- master raster -----------------------------------------------------------
-const master = new Uint8Array(S * S * 3);
-for (let y = 0; y < S; y++) {
-  for (let x = 0; x < S; x++) {
-    const [r, g, b] = renderPixel(x, y);
-    const i = (y * S + x) * 3;
-    master[i] = r;
-    master[i + 1] = g;
-    master[i + 2] = b;
-  }
-}
-
-// --- box downsample to target size (RGB -> RGBA) -----------------------------
-function downsample(size) {
+// --- render: supersample each output pixel (transparent outside the tile) ----
+function render(size) {
+  const N = 8;
   const f = S / size;
   const out = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
-      let r = 0, g = 0, b = 0, n = 0;
-      const x0 = Math.floor(x * f), x1 = Math.floor((x + 1) * f);
-      const y0 = Math.floor(y * f), y1 = Math.floor((y + 1) * f);
-      for (let sy = y0; sy < y1; sy++) {
-        for (let sx = x0; sx < x1; sx++) {
-          const i = (sy * S + sx) * 3;
-          r += master[i];
-          g += master[i + 1];
-          b += master[i + 2];
-          n++;
+      let r = 0, g = 0, b = 0, hit = 0;
+      for (let j = 0; j < N; j++) {
+        for (let i = 0; i < N; i++) {
+          const px = (x + (i + 0.5) / N) * f;
+          const py = (y + (j + 0.5) / N) * f;
+          if (!inRoundRect(px, py, TILE)) continue;
+          const bars = size === 16 ? BARS_16 : BARS;
+          const c = bars.some((bar) => inRoundRect(px, py, bar)) ? WHITE : BURGUNDY;
+          r += c[0]; g += c[1]; b += c[2]; hit++;
         }
       }
       const o = (y * size + x) * 4;
-      out[o] = Math.round(r / n);
-      out[o + 1] = Math.round(g / n);
-      out[o + 2] = Math.round(b / n);
-      out[o + 3] = 255;
+      if (hit) {
+        out[o] = Math.round(r / hit);
+        out[o + 1] = Math.round(g / hit);
+        out[o + 2] = Math.round(b / hit);
+      }
+      out[o + 3] = Math.round((hit / (N * N)) * 255);
     }
   }
   return out;
@@ -130,6 +108,6 @@ function encodePng(size, rgba) {
 
 mkdirSync(OUT, { recursive: true });
 for (const size of [16, 32, 48, 128]) {
-  writeFileSync(join(OUT, `icon${size}.png`), encodePng(size, downsample(size)));
+  writeFileSync(join(OUT, `icon${size}.png`), encodePng(size, render(size)));
   console.log(`icon${size}.png`);
 }
