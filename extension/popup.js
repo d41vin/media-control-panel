@@ -170,6 +170,14 @@ let boostStates = new Map();
  * boost (reset, or reading its state) works from any card.
  */
 let activeTabId = null;
+/**
+ * tabId -> {frameId, elementId} | null for media that Pause all actually
+ * paused. While non-null the header offers Resume, which resumes exactly
+ * these elements (never any other paused media), then clears.
+ */
+let pausedByAll = null;
+/** Optimistic target of an in-flight Mute tabs command (drives its label). */
+let muteAllOptimistic = null;
 
 // --- small helpers --------------------------------------------------------------
 
@@ -1394,11 +1402,23 @@ function refreshChrome() {
   countEl.hidden = n === 0;
   countEl.textContent = n ? ` · ${n}` : '';
   emptyEl.hidden = n !== 0;
+  // Resume only ever offers tabs that still exist; a closed tab silently
+  // leaves the set, and an empty set returns the header to Pause all.
+  if (pausedByAll) {
+    for (const id of pausedByAll.keys()) if (!rows.has(id)) pausedByAll.delete(id);
+    if (!pausedByAll.size) pausedByAll = null;
+  }
   const anyPlaying = [...rows.values()].some((r) => r.playing);
-  pauseAllBtn.disabled = !anyPlaying;
+  pauseAllBtn.disabled = !pausedByAll && !anyPlaying;
+  pauseAllBtn.textContent = pausedByAll ? 'Resume' : 'Pause all';
+  pauseAllBtn.title = pausedByAll
+    ? 'Resume the tabs Pause all paused'
+    : 'Pause media in every tab';
   const allMuted = n > 0 && [...rows.values()].every((r) => r.tab.mutedInfo?.muted);
   muteAllBtn.disabled = n === 0;
-  muteAllBtn.textContent = allMuted ? 'Unmute tabs' : 'Mute tabs';
+  // An in-flight command owns the label until it settles, so one click always
+  // flips Mute tabs -> Unmute tabs even if a row's event lands late.
+  muteAllBtn.textContent = (muteAllOptimistic ?? allMuted) ? 'Unmute tabs' : 'Mute tabs';
 }
 
 /** Site-button selectors for the tab's adapter, or null when it has none. */
@@ -1556,32 +1576,85 @@ async function pauseViaCommand(rec) {
 }
 
 async function pauseAll() {
-  const jobs = [...rows.values()].filter((r) => r.playing).map((rec) => pauseViaCommand(rec));
+  const targets = [...rows.values()].filter((r) => r.playing);
+  // Remember exactly which element each tab was playing BEFORE pausing, so
+  // Resume can play those back and nothing else (not every paused element).
+  const resumable = new Map();
+  for (const rec of targets) {
+    const primary = primaryOfProbe(rec.probe);
+    resumable.set(
+      rec.tab.id,
+      primary?.element ? { frameId: primary.frameId, elementId: primary.element.elementId } : null,
+    );
+  }
+  const jobs = targets.map((rec) => pauseViaCommand(rec));
   await Promise.allSettled(jobs);
+  pausedByAll = resumable;
   refreshChrome();
   reorder();
+}
+
+/** Play back only what Pause all paused, then drop the resume state. */
+async function resumeAll() {
+  const resumable = pausedByAll ?? new Map();
+  pausedByAll = null;
+  refreshChrome();
+  await Promise.allSettled([...resumable].map(([tabId, target]) => resumeTab(tabId, target)));
+  refreshChrome();
+  reorder();
+}
+
+async function resumeTab(tabId, target) {
+  const rec = rows.get(tabId);
+  if (!rec) return;
+  const operation = beginMediaOperation(rec);
+  rec.commandPending = operation.generation;
+  rec.mediaPlaying = true; // optimistic, exactly like togglePlay
+  updateRow(rec);
+  try {
+    await chrome.scripting.executeScript({
+      target:
+        target?.frameId !== undefined
+          ? { tabId, frameIds: [target.frameId] }
+          : { tabId, allFrames: true },
+      func: pagePlay,
+      args: [target?.elementId !== undefined ? { elementId: target.elementId } : {}],
+    });
+  } catch {
+    // tab gone or uninjectable: the next ping restores the known truth
+  } finally {
+    if (playCommandCurrent(rec, operation)) {
+      rec.commandPending = 0;
+      updateRow(rec);
+    }
+  }
 }
 
 async function muteAll() {
   const allMuted = rows.size > 0 && [...rows.values()].every((r) => r.tab.mutedInfo?.muted);
   const target = !allMuted;
-  // Apply the resolved Tab of each update immediately (same truth the
-  // onUpdated event carries), so the header label and every card stay in
-  // sync even if an event is missed while the popup regains focus.
-  await Promise.allSettled(
-    [...rows.values()]
-      .filter((r) => !!r.tab.mutedInfo?.muted !== target)
-      .map(async (r) => {
-        const operation = beginTabOperation(r);
-        try {
-          const updated = await chrome.tabs.update(r.tab.id, { muted: target });
-          if (tabOperationCurrent(operation) && updated) applyTabState(r, updated);
-        } catch {
-          // tab gone; onRemoved cleans up
-        }
-      }),
-  );
-  await reconcileTabState();
+  muteAllOptimistic = target;
+  refreshChrome();
+  try {
+    await Promise.allSettled(
+      [...rows.values()]
+        .filter((r) => !!r.tab.mutedInfo?.muted !== target)
+        .map(async (r) => {
+          const operation = beginTabOperation(r);
+          try {
+            const updated = await chrome.tabs.update(r.tab.id, { muted: target });
+            void mirrorBoostMute(r.tab.id, target);
+            if (tabOperationCurrent(operation) && updated) applyTabState(r, updated);
+          } catch {
+            // tab gone; onRemoved cleans up
+          }
+        }),
+    );
+    await reconcileTabState();
+  } finally {
+    muteAllOptimistic = null;
+    refreshChrome();
+  }
 }
 
 async function togglePin(rec) {
@@ -1816,6 +1889,10 @@ async function muteTab(rec) {
   const command = beginTabOperation(rec);
   try {
     const updated = await chrome.tabs.update(rec.tab.id, { muted });
+    // A captured tab's audio bypasses the browser mute on some builds: tell
+    // the worker the intended state explicitly instead of relying only on
+    // the tabs.onUpdated mirror.
+    void mirrorBoostMute(rec.tab.id, muted);
     if (tabOperationCurrent(command)) {
       applyTabState(rec, updated ?? { ...tab, mutedInfo: { muted, reason: 'extension' } });
     }
@@ -1823,6 +1900,11 @@ async function muteTab(rec) {
     // the command did not land: fall back to the browser's truth
     void reconcileTabState();
   }
+}
+
+/** Ask the worker to mirror an explicit mute command into a boosted chain. */
+function mirrorBoostMute(tabId, muted) {
+  chrome.runtime.sendMessage({ type: 'mcp-boost-mute', tabId, muted }).catch(() => {});
 }
 
 /**
@@ -2222,7 +2304,7 @@ function buildHints() {
 
 async function init() {
   buildHints();
-  pauseAllBtn.addEventListener('click', () => void pauseAll());
+  pauseAllBtn.addEventListener('click', () => void (pausedByAll ? resumeAll() : pauseAll()));
   muteAllBtn.addEventListener('click', () => void muteAll());
   const [tabs, stored] = await Promise.all([
     chrome.tabs.query({}),

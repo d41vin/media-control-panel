@@ -151,9 +151,11 @@ not part of the image.
   everything: tracks, partial nodes, an unused AudioContext, pending state,
   and the offscreen document itself when no pipeline remains (the error state
   also closes it on its auto-clear).
-- **Pause all / Mute tabs** in the header; Mute tabs flips to Unmute tabs
-  contextually. Mute tabs only affects browser tab audio — player mute states
-  are never touched by it.
+- **Pause all / Mute tabs** in the header; Pause all turns into **Resume** and
+  plays back exactly the tabs it paused (tracked per element, never every
+  paused tab), and Mute tabs flips to Unmute tabs right after the command.
+  Mute tabs only affects browser tab audio — player mute states are never
+  touched by it.
 - **Pinned target** — mark one tab (accent card border) and toggle its
   playback from the keyboard without opening the popup.
 - **Settings** — the gear opens device-local preferences: **Appearance**
