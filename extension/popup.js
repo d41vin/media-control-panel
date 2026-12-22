@@ -53,8 +53,6 @@ const listEl = document.getElementById('list');
 const emptyEl = document.getElementById('empty');
 const pauseAllBtn = document.getElementById('pause-all');
 const muteAllBtn = document.getElementById('mute-all');
-const targetEl = document.getElementById('target-readout');
-const hintsEl = document.getElementById('hints');
 const settingsBtn = document.getElementById('settings-toggle');
 const settingsEl = document.getElementById('settings');
 const settingInputs = {
@@ -96,7 +94,7 @@ const ICONS = {
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 5V1.8l5 4.1-5 4.1V7a6 6 0 1 0 6 6h2a8 8 0 1 1-8-8z"/><text x="12" y="17.5" text-anchor="middle" font-size="7.5" font-weight="700" stroke="none">10</text></svg>',
   next: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l8 6-8 6V6zm10 0h2v12h-2z"/></svg>',
   prev: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6l-8 6 8 6V6zM6 6h2v12H6z"/></svg>',
-  pip: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 11h-8v6h8v-6z"/><path fill-rule="evenodd" d="M21 3H3v18h18V3zm-1 1H4v16h16V4z"/></svg>',
+  pip: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M5 4h14a2.6 2.6 0 0 1 2.6 2.6v10.8A2.6 2.6 0 0 1 19 20H5a2.6 2.6 0 0 1-2.6-2.6V6.6A2.6 2.6 0 0 1 5 4zm0 1.7a.9.9 0 0 0-.9.9v10.8a.9.9 0 0 0 .9.9h14a.9.9 0 0 0 .9-.9V6.6a.9.9 0 0 0-.9-.9H5z"/><rect x="10.6" y="10.6" width="7.8" height="5.8" rx="1.6"/></svg>',
   pin: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.2 2.6 21.4 9.8c-1.9.1-3.7.9-5.1 2.3l-.5.5.3 4.3-2.5 2.5-3-3-5.2 5.4-1.5-1.5L9.3 15l-3-3L8.8 9.5l4.3.3.5-.5c1.4-1.4 2.2-3.2 2.3-5.1z"/></svg>',
   window:
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M3 4h18v16H3V4zm2 4.5h14V6H5v2.5zm0 2.5v7h14v-7H5z"/></svg>',
@@ -1680,15 +1678,6 @@ async function togglePin(rec) {
   }
   for (const r of rows.values()) updateRow(r);
   reorder();
-  updateTargetReadout();
-}
-
-function updateTargetReadout() {
-  const rec = pinnedTabId !== null ? rows.get(pinnedTabId) : null;
-  targetEl.textContent = rec
-    ? `Target · ${hostOf(rec.tab.url) || 'system page'}`
-    : 'Target none';
-  targetEl.classList.toggle('set', !!rec);
 }
 
 /** Owned executeScript helper targeting the resolved primary frame. */
@@ -1749,7 +1738,6 @@ function removeRow(tabId) {
   if (pinnedTabId === tabId) {
     pinnedTabId = null;
     void chrome.storage.session.remove('target').catch(() => {});
-    updateTargetReadout();
   }
   refreshChrome();
   reorder();
@@ -1920,8 +1908,9 @@ async function muteTab(rec) {
  */
 function mirrorBoostMute(tabId, muted) {
   const cur = boostStates.get(tabId);
-  if (!cur) return; // no pipeline: the browser tab mute is the only channel
-  setBoostLocal(tabId, { ...cur, muted });
+  if (cur) setBoostLocal(tabId, { ...cur, muted });
+  // Send even without local state: the worker owns the pipeline truth and
+  // ignores this when the tab is not boosted.
   chrome.runtime.sendMessage({ type: 'mcp-boost-mute', tabId, muted }).catch(() => {});
 }
 
@@ -2309,13 +2298,23 @@ async function adoptTab(tab) {
 // --- init ----------------------------------------------------------------------------
 
 function buildHints() {
+  const hintsEl = document.getElementById('settings-shortcuts');
+  if (!hintsEl) return;
   if (/Mac/.test(navigator.userAgent)) {
-    hintsEl.textContent = '⌥⇧P Pause all · ⌥⇧M Mute all';
+    hintsEl.textContent = 'Shortcuts: ⌥⇧P pause all · ⌥⇧M mute all';
     return;
   }
   hintsEl.replaceChildren(
-    ...['Alt+Shift+P', ' pause all · ', 'Alt+Shift+M', ' mute all'].map((t, i) =>
-      i % 2 === 0 ? Object.assign(document.createElement('kbd'), { textContent: t }) : document.createTextNode(t),
+    ...[
+      'Shortcuts: ',
+      'Alt+Shift+P',
+      ' pause all · ',
+      'Alt+Shift+M',
+      ' mute all',
+    ].map((t, i) =>
+      i === 1 || i === 3
+        ? Object.assign(document.createElement('kbd'), { textContent: t })
+        : document.createTextNode(t),
     ),
   );
 }
@@ -2424,7 +2423,6 @@ async function init() {
       for (const r of rows.values()) updateRow(r);
       reorder();
     }
-    updateTargetReadout();
   });
 
   // the viewed tab decides where boost may START (tabCapture targets need the
@@ -2461,7 +2459,6 @@ async function init() {
   for (const tab of candidates) makeRow(tab);
   reorder();
   refreshChrome();
-  updateTargetReadout();
 
   // Probe candidates in parallel; enrich rows as each lands. Tabs that turn
   // out to hold no media leave the list — and leave the recent list too, so

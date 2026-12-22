@@ -313,7 +313,7 @@ button {
   flex: none;
   display: inline-flex;
   border: 1px solid var(--faint);
-  border-radius: 7px;
+  border-radius: 9px;
   overflow: hidden;
 }
 
@@ -348,18 +348,20 @@ button {
   cursor: default;
 }
 
-/* sharp Swiss switch: square track, square knob, ink when on */
+/* soft switch: pill track, round knob, ink filled when on */
 .switch {
   flex: none;
   appearance: none;
   -webkit-appearance: none;
-  width: 30px;
-  height: 16px;
+  width: 32px;
+  height: 18px;
   margin: 0;
   background: var(--paper);
   border: 1px solid var(--faint);
+  border-radius: 999px;
   position: relative;
   cursor: pointer;
+  transition: background 120ms ease-out, border-color 120ms ease-out;
 }
 
 .switch::after {
@@ -367,19 +369,40 @@ button {
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
   background: var(--faint);
-  transition: left 120ms ease-out, background 120ms ease-out;
+  transition: left 120ms ease-out, background 120ms ease-out, transform 120ms ease-out;
+}
+
+.switch:hover {
+  border-color: var(--ink);
+}
+
+.switch:hover::after {
+  background: var(--ink);
+}
+
+.switch:active::after {
+  transform: scale(0.85);
 }
 
 .switch:checked {
+  background: var(--ink);
   border-color: var(--ink);
 }
 
 .switch:checked::after {
   left: 16px;
-  background: var(--ink);
+  background: var(--paper);
+}
+
+.settings-shortcuts {
+  margin: 0;
+  padding: 10px 14px 0;
+  font-size: 10px;
+  color: var(--muted);
 }
 
 .settings-note {
@@ -518,11 +541,17 @@ button {
 .t-stack {
   flex: 1 1 auto;
   min-width: 0;
+  height: 40px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 4px 0;
 }
 
 .t-title {
   font-size: 13px;
   font-weight: 600;
+  line-height: 16px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -533,8 +562,8 @@ button {
 }
 
 .t-site {
-  margin-top: 1px;
   font-size: 10px;
+  line-height: 12px;
   letter-spacing: 0.5px;
   text-transform: uppercase;
   color: var(--muted);
@@ -571,7 +600,7 @@ button {
 }
 
 .icon-btn:active:not(:disabled) {
-  color: var(--muted);
+  opacity: 0.55;
 }
 
 .icon-btn:disabled {
@@ -592,18 +621,30 @@ button {
   color: var(--accent);
 }
 
-/* the prominent play control */
+/* an opener whose popover is open is doing something right now */
+.pop-opener[aria-expanded='true'] {
+  color: var(--accent);
+}
+
+.menu-item:active:not(:disabled),
+.vol-state:active:not(:disabled),
+.seg:active:not(:disabled),
+.boost-btn:active:not(:disabled) {
+  opacity: 0.55;
+}
+
+/* the prominent play control, the same 40 px square as the artwork */
 .icon-btn.play {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
   background: var(--ink);
   color: var(--paper);
 }
 
 .icon-btn.play svg {
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
 }
 
 .icon-btn.play:hover:not(:disabled) {
@@ -1000,33 +1041,6 @@ input[type='range']:disabled {
   color: var(--muted);
 }
 
-/* --- footer ---------------------------------------------------------------- */
-
-.footer {
-  flex: none;
-  min-height: 32px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 14px;
-  border-top: 1px solid var(--hairline);
-  font-size: 10px;
-  color: var(--muted);
-}
-
-.footer[hidden] {
-  display: none;
-}
-
-.footer-hints {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-  overflow: hidden;
-}
-
 kbd {
   font-family: inherit;
   font-size: 9px;
@@ -1034,19 +1048,6 @@ kbd {
   padding: 0 3px;
   border: 1px solid var(--hairline);
   border-radius: 3px;
-}
-
-.footer-target {
-  font-size: 9px;
-  letter-spacing: 0.5px;
-  text-transform: uppercase;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.footer-target.set {
-  color: var(--accent);
 }
 
 /* --- motion ------------------------------------------------------------------- */
