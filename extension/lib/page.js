@@ -157,7 +157,13 @@ export function pagePing(site) {
     }
     return { found: true, disabled: true };
   };
-  const els = (() => {
+  // Fast path for the 1 Hz ping: light-DOM media is collected before any
+  // shadow root, so a playing one there is already the primary element and the
+  // full shadow-root walk cannot change the answer. Only when nothing in the
+  // document itself is playing does the standard walk run.
+  const quick = [...document.querySelectorAll('video, audio')];
+  const quickPlaying = quick.find((m) => !m.paused && !m.ended);
+  const els = quickPlaying ? quick : (() => {
     // root worklist: every open shadow root is another root to search, so
     // media nested inside component-in-component players is reached too
     const found = [];

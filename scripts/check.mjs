@@ -182,7 +182,7 @@ const innerOf = (block) => {
   const end = block.lastIndexOf('}');
   return stripNorm(block.slice(start + 1, end));
 };
-const pageIifes = [...pageSrc.matchAll(/const \w+ = \(\(\) => \{[\s\S]*?\}\)\(\);/g)].map((m) => m[0]);
+const pageIifes = [...pageSrc.matchAll(/const \w+ = (?:\w+ \? \w+ : )?\(\(\) => \{[\s\S]*?\}\)\(\);/g)].map((m) => m[0]);
 const standardCopies = [];
 let videoCopies = 0;
 for (const block of pageIifes) {
