@@ -145,7 +145,18 @@
         getUserMedia() {
           return new Promise((resolve, reject) => {
             const call = fakeStream();
-            gumCalls.push({ ...call, resolve: () => resolve(call.stream), reject });
+            // a call may be deliberately held open by a cancellation test:
+            // only settled calls can be judged for track leaks
+            const entry = { ...call, settled: false };
+            entry.resolve = () => {
+              entry.settled = true;
+              resolve(call.stream);
+            };
+            entry.reject = (e) => {
+              entry.settled = true;
+              reject(e);
+            };
+            gumCalls.push(entry);
           });
         },
       },
@@ -1211,7 +1222,7 @@
       reuseStops.length === 1 && reuseStops[0].reqId === reuseNewReq &&
         reuseOriginalCall.track.stopCalls === 1 &&
         gumCalls.reduce((n, call) => n + call.track.stopCalls, 0) === reuseTrackStops + 1 &&
-        gumCalls.every((call) => call.track.stopped || call.track.ended),
+        gumCalls.every((call) => !call.settled || call.track.stopped || call.track.ended),
       `stops=${JSON.stringify(reuseStops)} trackStops=${reuseOriginalCall.track.stopCalls} live=${gumCalls.filter((call) => !call.track.stopped && !call.track.ended).length}`);
     assert('reused source→gain→limiter→destination graph disconnects exactly once',
       reuseNodes[0].kind === 'source' && reuseNodes[1].kind === 'gain' && reuseNodes[2].kind === 'limiter' &&

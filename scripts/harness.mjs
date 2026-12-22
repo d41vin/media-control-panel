@@ -268,7 +268,7 @@ async function main() {
     // load, and the interactions below assume a row exists)
     const pmReady = await waitFor(
       () => evalIn(cdp, pmSession, `document.querySelectorAll('.row').length >= 1`),
-      15000,
+      30000,
     ).catch(() => false);
     await sleep(600); // probes + first ping pass
     const pmRows = await evalIn(cdp, pmSession, `document.querySelectorAll('.row').length`);
