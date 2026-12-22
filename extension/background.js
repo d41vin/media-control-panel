@@ -46,7 +46,15 @@ let badgeEnabled = true;
 
 async function updateBadge() {
   try {
-    const n = badgeEnabled ? (await chrome.tabs.query({ audible: true })).length : 0;
+    if (!badgeEnabled) {
+      // the badge is off: no query, just clear once
+      if (lastCount !== 0) {
+        lastCount = 0;
+        await chrome.action.setBadgeText({ text: '' });
+      }
+      return;
+    }
+    const n = (await chrome.tabs.query({ audible: true })).length;
     if (n !== lastCount) {
       lastCount = n;
       await chrome.action.setBadgeText({ text: n ? String(n) : '' });
@@ -204,22 +212,22 @@ function overrideIsCurrent(tabId) {
 let speedStateLoaded = false;
 async function refreshSpeedState() {
   if (speedStateLoaded) return;
-  const [g, o, m, r, c, f] = await Promise.all([
+  // One session read (not four round trips) plus the two local stores.
+  const [g, o, session] = await Promise.all([
     loadGlobalSpeed(),
     loadOverrides(),
-    chrome.storage.session.get('speedManaged').catch(() => ({})),
-    chrome.storage.session.get('speedRevs').catch(() => ({})),
-    chrome.storage.session.get('speedCommitted').catch(() => ({})),
-    chrome.storage.session.get('speedFrameDocs').catch(() => ({})),
+    chrome.storage.session
+      .get(['speedManaged', 'speedRevs', 'speedCommitted', 'speedFrameDocs'])
+      .catch(() => ({})),
   ]);
   globalSpeed = g;
   overrides = o && typeof o === 'object' ? o : {};
   managedTabs = new Set(
-    Array.isArray(m.speedManaged) ? m.speedManaged.filter((n) => typeof n === 'number') : [],
+    Array.isArray(session.speedManaged) ? session.speedManaged.filter((n) => typeof n === 'number') : [],
   );
-  tabRevs = r.speedRevs && typeof r.speedRevs === 'object' ? r.speedRevs : {};
-  committedDocs = c.speedCommitted && typeof c.speedCommitted === 'object' ? c.speedCommitted : {};
-  frameDocs = f.speedFrameDocs && typeof f.speedFrameDocs === 'object' ? f.speedFrameDocs : {};
+  tabRevs = session.speedRevs && typeof session.speedRevs === 'object' ? session.speedRevs : {};
+  committedDocs = session.speedCommitted && typeof session.speedCommitted === 'object' ? session.speedCommitted : {};
+  frameDocs = session.speedFrameDocs && typeof session.speedFrameDocs === 'object' ? session.speedFrameDocs : {};
   speedStateLoaded = true;
 }
 
@@ -1146,7 +1154,10 @@ async function noteFrameCommit(tabId, frameId, url, documentId) {
   await queueSpeedMutation(async () => {
     const forTab = frameDocs[tabId] ?? (frameDocs[tabId] = {});
     forTab[frameId] = { url, documentId };
-    await persistCommitted();
+    // Frame documents only validate manager reports, and no manager exists
+    // without an enforced policy: skip the session write while nothing is
+    // enforced (the in-memory map still updates for a policy starting later).
+    if (enforcementNeeded()) await persistCommitted();
   });
 }
 
@@ -1247,7 +1258,10 @@ void (async () => {
   await refreshSettings();
   await ensureSpeedState();
   await ensureBoostState();
-  await reconcileBoosts(true); // a fresh worker: no startup can be in flight
+  // A fresh worker: no startup can be in flight. Only reconcile when a boost
+  // was recorded — otherwise there is nothing to check and no offscreen
+  // document to look for (getContexts is another IPC round trip).
+  if (Object.keys(boosts).length) await reconcileBoosts(true);
   await updateBadge();
   if (enforcementNeeded()) void requestSpeedEverywhere();
 })();
