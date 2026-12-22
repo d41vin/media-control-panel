@@ -226,7 +226,6 @@ function setInputValue(input, value) {
   if (input.value !== next) input.value = next;
 }
 
-
 // --- record shape -----------------------------------------------------------------
 //
 // probe = { frames: [{ frameId, docTitle, pip, elements: [...] }],
@@ -594,6 +593,7 @@ function makeRow(tab) {
       pipBtn,
       pos,
       posReadout,
+      timeline: progress,
       rateDec,
       rateInc,
       rateReset,
@@ -1343,7 +1343,7 @@ function syncCard(rec) {
     // bar stays visible but truthfully disabled until metadata arrives —
     // a loading video must not display the red LIVE tag
     const unknown = element.duration === null;
-    n.pos.closest('.card-timeline').classList.toggle('live', live);
+    n.timeline.classList.toggle('live', live);
     // seeking is meaningless on live streams and impossible without a
     // duration: the ±10 s buttons stay in place and truthfully disabled
     n.back10.disabled = n.fwd10.disabled = disabled || live || unknown;

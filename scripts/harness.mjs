@@ -39,13 +39,21 @@ class Cdp {
         this.pending.delete(msg.id);
         msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
       } else if (msg.method === 'Runtime.exceptionThrown') {
-        const text = String(msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text);
+        const d = msg.params.exceptionDetails;
+        const text = String(d.exception?.description ?? d.text);
         // Edge injects its own password-manager script into pages; its errors
         // are browser-internal noise, not the harness page's code
         if (/passwordalert is not defined/i.test(text)) return;
-        this.pageErrors.push(text.slice(0, 400));
+        // a thrown non-Error (bare object) has no useful description: keep the
+        // preview properties and the top stack frame so it is still traceable
+        const preview = d.exception?.preview?.properties?.map((p) => `${p.name}=${p.value}`).join(', ');
+        const frame = d.stackTrace?.callFrames?.[0];
+        const where = frame ? ` at ${frame.functionName || '<anonymous>'} (${frame.url}:${frame.lineNumber + 1}:${frame.columnNumber + 1})` : '';
+        this.pageErrors.push(`${text}${preview ? ` {${preview}}` : ''}${where}`.slice(0, 400));
       } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
-        const text = msg.params.args.map((a) => a.value ?? a.description ?? '').join(' ');
+        const text = msg.params.args
+          .map((a) => a.value ?? a.description ?? a.preview?.properties?.map((p) => `${p.name}=${p.value}`).join(',') ?? a.type)
+          .join(' ');
         if (/passwordalert is not defined/i.test(text)) return;
         this.pageErrors.push(text.slice(0, 400));
       }
