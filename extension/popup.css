@@ -271,8 +271,9 @@ button {
 }
 
 .settings.open {
-  max-height: 320px;
+  max-height: 340px;
   opacity: 1;
+  border-top: 1px solid var(--hairline);
   border-bottom: 1px solid var(--hairline);
 }
 
@@ -280,8 +281,13 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px 0;
+  gap: 16px;
+  padding: 10px 14px;
+}
+
+/* One row rhythm: a hairline between rows, never above the first. */
+.setting + .setting {
+  border-top: 1px solid var(--hairline);
 }
 
 .setting-text label,

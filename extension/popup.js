@@ -1427,8 +1427,8 @@ function refreshChrome() {
   const allMuted = n > 0 && [...rows.values()].every(effectiveTabMuted);
   muteAllBtn.disabled = n === 0;
   // An in-flight command owns the label until it settles, so one click always
-  // flips Mute tabs -> Unmute tabs even if a row's event lands late.
-  muteAllBtn.textContent = (muteAllOptimistic ?? allMuted) ? 'Unmute tabs' : 'Mute tabs';
+  // flips Mute all -> Unmute all even if a row's event lands late.
+  muteAllBtn.textContent = (muteAllOptimistic ?? allMuted) ? 'Unmute all' : 'Mute all';
 }
 
 /** Site-button selectors for the tab's adapter, or null when it has none. */
@@ -2310,11 +2310,11 @@ async function adoptTab(tab) {
 
 function buildHints() {
   if (/Mac/.test(navigator.userAgent)) {
-    hintsEl.textContent = '⌥⇧P Pause all · ⌥⇧M Mute tabs';
+    hintsEl.textContent = '⌥⇧P Pause all · ⌥⇧M Mute all';
     return;
   }
   hintsEl.replaceChildren(
-    ...['Alt+Shift+P', ' pause all · ', 'Alt+Shift+M', ' mute tabs'].map((t, i) =>
+    ...['Alt+Shift+P', ' pause all · ', 'Alt+Shift+M', ' mute all'].map((t, i) =>
       i % 2 === 0 ? Object.assign(document.createElement('kbd'), { textContent: t }) : document.createTextNode(t),
     ),
   );
