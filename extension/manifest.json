@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Media Control Panel",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Every tab playing media in one popup — play, pause, seek, volume, global and per-page speed, tab boost, mute.",
-  "minimum_chrome_version": "116",
+  "minimum_chrome_version": "123",
   "permissions": ["scripting", "storage", "activeTab", "tabCapture", "offscreen", "webNavigation"],
   "host_permissions": ["<all_urls>"],
   "background": {

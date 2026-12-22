@@ -299,7 +299,7 @@ async function main() {
            await new Promise((r) => setTimeout(r, 80));
            theme[value] = {
              attr: document.documentElement.dataset.theme,
-             paper: getComputedStyle(document.documentElement).getPropertyValue('--paper').trim(),
+             paper: (() => { const p = document.createElement('span'); p.style.color = 'var(--paper)'; document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; })(),
              stored: (await chrome.storage.local.get('settings')).settings?.theme,
            };
          }
@@ -1083,10 +1083,10 @@ async function main() {
     await sleep(800);
     const themeOk =
       pmState?.theme?.dark?.attr === 'dark' &&
-      pmState.theme.dark.paper === '#141414' &&
+      pmState.theme.dark.paper === 'rgb(8, 9, 10)' &&
       pmState.theme.dark.stored === 'dark' &&
       pmState.theme.light?.attr === 'light' &&
-      pmState.theme.light.paper === '#ffffff' &&
+      pmState.theme.light.paper === 'rgb(247, 248, 248)' &&
       pmState.theme.light.stored === 'light' &&
       pmState.theme.system?.attr === 'system' &&
       pmState.theme.system.stored === 'system';

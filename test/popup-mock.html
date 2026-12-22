@@ -21,7 +21,7 @@
     }
     .popup-frame {
       width: 440px;
-      max-height: 640px;
+      max-height: 600px;
       flex: none;
       display: flex;
       flex-direction: column;
@@ -29,7 +29,7 @@
       border-radius: 14px;
       background: var(--paper);
       color: var(--ink);
-      font-family: 'Helvetica Neue', Helvetica, Arial, 'Segoe UI', system-ui, sans-serif;
+      font-family: 'Inter Var', 'Inter', system-ui, 'Segoe UI', sans-serif;
       font-size: 13px;
       line-height: 1.35;
       outline: 1px solid #000;
@@ -57,9 +57,9 @@
   <!-- The popup markup below mirrors extension/popup.html exactly. -->
   <div class="popup-frame" id="popup-frame">
     <header class="header">
-      <h1 class="wordmark">Media Control</h1>
+      <h1 class="wordmark"><svg class="mark" viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="3.5"/><path d="M4 4.5v7M8 6.5v3M12 7.5v1"/></svg>Media Control</h1>
       <button id="settings-toggle" class="icon-btn gear" type="button" title="Settings" aria-expanded="false" aria-controls="settings">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12 15.6a3.6 3.6 0 1 1 0-7.2 3.6 3.6 0 0 1 0 7.2z"/></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10.14 5.05 L10.50 2.52 L13.50 2.52 L13.86 5.05 L15.60 5.76 L17.64 4.23 L19.77 6.36 L18.24 8.40 L18.95 10.14 L21.48 10.50 L21.48 13.50 L18.95 13.86 L18.24 15.60 L19.77 17.64 L17.64 19.77 L15.60 18.24 L13.86 18.95 L13.50 21.48 L10.50 21.48 L10.14 18.95 L8.40 18.24 L6.36 19.77 L4.23 17.64 L5.76 15.60 L5.05 13.86 L2.52 13.50 L2.52 10.50 L5.05 10.14 L5.76 8.40 L4.23 6.36 L6.36 4.23 L8.40 5.76Z"/><circle cx="12" cy="12" r="2.75"/></g></svg>
       </button>
     </header>
 
@@ -68,10 +68,12 @@
         <span class="nav-label" title="Global speed — the default rate for tabs that inherit it; a card's own stepper overrides it for that page">Speed</span>
         <span id="gspeed-note" class="speedbar-note" hidden></span>
         <div class="speedbar-cluster">
-          <button id="gspeed-dec" class="step-btn" type="button" title="Decrease global speed by 0.25&times;" aria-label="Decrease global speed">&minus;</button>
-          <span id="gspeed-value" class="speedbar-value" aria-live="polite">1.00&times;</span>
-          <button id="gspeed-inc" class="step-btn" type="button" title="Increase global speed by 0.25&times;" aria-label="Increase global speed">+</button>
-          <button id="gspeed-reset" class="step-btn reset" type="button" title="Reset global speed to 1.00&times;" aria-label="Reset global speed to 1.00&times;">&#8634;</button>
+          <div class="stepper">
+            <button id="gspeed-dec" class="step-btn" type="button" title="Decrease global speed by 0.25&times;" aria-label="Decrease global speed"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 12h12"/></g></svg></button>
+            <span id="gspeed-value" class="speedbar-value" aria-live="polite">1.00&times;</span>
+            <button id="gspeed-inc" class="step-btn" type="button" title="Increase global speed by 0.25&times;" aria-label="Increase global speed"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v12M6 12h12"/></g></svg></button>
+          </div>
+          <button id="gspeed-reset" class="step-btn reset" type="button" title="Reset global speed to 1.00&times;" aria-label="Reset global speed to 1.00&times;"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9"/><path d="M4.5 4v5h5"/></g></svg></button>
         </div>
       </div>
       <div class="header-actions">
@@ -122,7 +124,7 @@
     <ul id="list" class="list" aria-label="Tabs playing media"></ul>
 
     <div id="empty" class="empty">
-      <div class="empty-zero" aria-hidden="true">0</div>
+      <div class="empty-mark" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M4 4.5v7M8 6.5v3M12 7.5v1"/></svg></div>
       <p class="empty-label">Nothing playing</p>
       <p class="empty-hint">Start a video or song in any tab&nbsp;&mdash; it appears here.</p>
     </div>

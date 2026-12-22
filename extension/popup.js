@@ -68,39 +68,32 @@ const gspeedReset = document.getElementById('gspeed-reset');
 const gspeedNote = document.getElementById('gspeed-note');
 
 // --- icons (our own static strings — safe for innerHTML) ---------------------
-//
-// Semantics are one glyph per meaning (DESIGN.md): the quick-mute toggle
-// speaks with the bare speaker / struck speaker pair; the volume control gets
-// the waved speaker; boost is speaker+plus (never a download arrow); ±10 s
-// are circular arrows carrying the 10; global speed is a gauge.
+// One glyph per meaning, 24×24 grid, 1.75 stroke. Transport glyphs are solid.
+// mute = speaker / struck speaker · volume = faders · boost = bolt
+const svg = (body) =>
+  `<svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${body}</g></svg>`;
+const solid = 'fill="currentColor" stroke="none"';
+const SPEAKER = '<path d="M11 5 6.5 8.75H3.5v6.5h3L11 19z"/>';
 
 const ICONS = {
-  play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
-  pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>',
-  // quick mute: bare speaker (sound on) / struck speaker (muted)
-  speaker: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3z"/></svg>',
-  speakerX:
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3z"/><path d="M16 9l5 6m0-6l-5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
-  // normal volume control: waved speaker — visibly distinct from the mute pair
-  vol: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3z"/><path d="M15.5 8.2a5.4 5.4 0 0 1 0 7.6M18.4 5.4a9.4 9.4 0 0 1 0 13.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
-  // boost: speaker with a plus — amplification, not a download
-  boost:
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3z"/><path d="M18 3.5v7M14.5 7h7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>',
-  // ±10 s: circular transport arrows that carry the 10 (never confusable
-  // with prev/next track)
-  rewind10:
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5V1.8L6 5.9l5 4.1V7a6 6 0 1 1-6 6H3a8 8 0 1 0 8-8z"/><text x="12" y="17.5" text-anchor="middle" font-size="7.5" font-weight="700" stroke="none">10</text></svg>',
-  forward10:
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 5V1.8l5 4.1-5 4.1V7a6 6 0 1 0 6 6h2a8 8 0 1 1-8-8z"/><text x="12" y="17.5" text-anchor="middle" font-size="7.5" font-weight="700" stroke="none">10</text></svg>',
-  next: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l8 6-8 6V6zm10 0h2v12h-2z"/></svg>',
-  prev: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6l-8 6 8 6V6zM6 6h2v12H6z"/></svg>',
-  pip: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M5 4h14a2.6 2.6 0 0 1 2.6 2.6v10.8A2.6 2.6 0 0 1 19 20H5a2.6 2.6 0 0 1-2.6-2.6V6.6A2.6 2.6 0 0 1 5 4zm0 1.7a.9.9 0 0 0-.9.9v10.8a.9.9 0 0 0 .9.9h14a.9.9 0 0 0 .9-.9V6.6a.9.9 0 0 0-.9-.9H5z"/><rect x="10.6" y="10.6" width="7.8" height="5.8" rx="1.6"/></svg>',
-  pin: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.2 2.6 21.4 9.8c-1.9.1-3.7.9-5.1 2.3l-.5.5.3 4.3-2.5 2.5-3-3-5.2 5.4-1.5-1.5L9.3 15l-3-3L8.8 9.5l4.3.3.5-.5c1.4-1.4 2.2-3.2 2.3-5.1z"/></svg>',
-  window:
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M3 4h18v16H3V4zm2 4.5h14V6H5v2.5zm0 2.5v7h14v-7H5z"/></svg>',
-  close:
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>',
-  menu: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8a2 2 0 1 1 0-4 2 2 0 0 1 0 4zm0 6a2 2 0 1 1 0-4 2 2 0 0 1 0 4zm0 6a2 2 0 1 1 0-4 2 2 0 0 1 0 4z"/></svg>',
+  play: svg(`<path ${solid} d="M7.5 5.6c0-1.2 1.3-1.9 2.3-1.3l9.7 6.4c.9.6.9 2 0 2.6l-9.7 6.4c-1 .7-2.3 0-2.3-1.3z"/>`),
+  pause: svg(`<rect ${solid} x="6" y="4.5" width="4.25" height="15" rx="1.5"/><rect ${solid} x="13.75" y="4.5" width="4.25" height="15" rx="1.5"/>`),
+  prev: svg(`<rect ${solid} x="5" y="5.5" width="2.25" height="13" rx="1.1"/><path ${solid} d="M19 6.7v10.6c0 .9-1 1.4-1.7.9l-7.4-5.3a1.1 1.1 0 0 1 0-1.8l7.4-5.3c.7-.5 1.7 0 1.7.9z"/>`),
+  next: svg(`<rect ${solid} x="16.75" y="5.5" width="2.25" height="13" rx="1.1"/><path ${solid} d="M5 6.7v10.6c0 .9 1 1.4 1.7.9l7.4-5.3a1.1 1.1 0 0 0 0-1.8L6.7 5.8C6 5.3 5 5.8 5 6.7z"/>`),
+  rewind10: svg('<path d="M12 4a8.5 8.5 0 1 1-8.05 5.77"/><path d="M14.5 1.5 12 4l2.5 2.5"/><path stroke-width="1.6" d="M8.4 10.6 9.9 9.5v6"/><rect stroke-width="1.6" x="12.4" y="9.5" width="3.6" height="6" rx="1.8"/>'),
+  forward10: svg('<path d="M12 4a8.5 8.5 0 1 0 8.05 5.77"/><path d="M9.5 1.5 12 4 9.5 6.5"/><path stroke-width="1.6" d="M8.4 10.6 9.9 9.5v6"/><rect stroke-width="1.6" x="12.4" y="9.5" width="3.6" height="6" rx="1.8"/>'),
+  speaker: svg(`${SPEAKER}<path d="M15 9.25a4 4 0 0 1 0 5.5M17.75 6.5a8 8 0 0 1 0 11"/>`),
+  speakerX: svg(`${SPEAKER}<path d="m15.5 9.5 5 5M20.5 9.5l-5 5"/>`),
+  vol: svg('<path d="M6 4v8M6 17v3M12 4v3M12 12v8M18 4v10M18 19v1"/><circle cx="6" cy="14.5" r="2.25"/><circle cx="12" cy="9.5" r="2.25"/><circle cx="18" cy="16.5" r="2.25"/>'),
+  boost: svg('<path d="M13 3 5 13.5h6L10 21l8-10.5h-6z"/>'),
+  pip: svg(`<rect x="3" y="5" width="18" height="14" rx="3"/><rect ${solid} x="11.5" y="11.5" width="7" height="5" rx="1.25"/>`),
+  menu: svg(`<circle ${solid} cx="5" cy="12" r="1.7"/><circle ${solid} cx="12" cy="12" r="1.7"/><circle ${solid} cx="19" cy="12" r="1.7"/>`),
+  pin: svg('<path d="M8.5 4h7M9.5 4v5.5L7 13v2h10v-2l-2.5-3.5V4M12 15v5.5"/>'),
+  window: svg('<path d="M14 4h6v6M20 4l-8.5 8.5M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>'),
+  close: svg('<path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/>'),
+  minus: svg('<path d="M6 12h12"/>'),
+  plus: svg('<path d="M12 6v12M6 12h12"/>'),
+  reset: svg('<path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9"/><path d="M4.5 4v5h5"/>'),
 };
 
 function icon(name) {
@@ -411,22 +404,24 @@ function makeRow(tab) {
   const speedCluster = el('div', 'speed-cluster');
   const rateDec = el('button', 'step-btn rate-dec');
   rateDec.type = 'button';
-  rateDec.textContent = '−';
+  rateDec.replaceChildren(icon('minus'));
   rateDec.title = 'Slower by 0.25×';
   rateDec.setAttribute('aria-label', 'Slower by 0.25×');
   const rateReadout = el('span', 'rate-readout');
   const rateInc = el('button', 'step-btn rate-inc');
   rateInc.type = 'button';
-  rateInc.textContent = '+';
+  rateInc.replaceChildren(icon('plus'));
   rateInc.title = 'Faster by 0.25×';
   rateInc.setAttribute('aria-label', 'Faster by 0.25×');
   const rateReset = el('button', 'step-btn reset rate-reset');
   rateReset.type = 'button';
-  rateReset.textContent = '↺';
+  rateReset.replaceChildren(icon('reset'));
   rateReset.title = 'Reset page speed to global';
   rateReset.setAttribute('aria-label', 'Reset page speed to global');
   rateReset.hidden = true;
-  speedCluster.append(rateDec, rateReadout, rateInc, rateReset);
+  const stepper = el('div', 'stepper');
+  stepper.append(rateDec, rateReadout, rateInc);
+  speedCluster.append(stepper, rateReset);
 
   const volBtn = el('button', 'icon-btn vol-btn pop-opener');
   volBtn.type = 'button';
@@ -1313,6 +1308,7 @@ function syncCard(rec) {
           : 'Boost captures the tab you are viewing — switch to this tab first',
     );
   }
+  setAttr(n.boostBtn, 'aria-label', `Tab volume boost, ${chipReadout.textContent}`);
   setText(n.boostPopReadout, `${boostPct}%`);
   setText(n.boostStatus, bs?.state === 'error' ? bs.error : '');
   n.boostStatus.classList.toggle('error', bs?.state === 'error');
