@@ -1124,6 +1124,15 @@ function reconcileTabState() {
   return reconcileInFlight;
 }
 
+/**
+ * The tab's mute state as the user means it: the browser's tab mute, or the
+ * boost pipeline's own mute when the browser reverts a tab mute on a captured
+ * tab. The popup renders and toggles this one effective state.
+ */
+function effectiveTabMuted(rec) {
+  return !!rec.tab.mutedInfo?.muted || boostStates.get(rec.tab.id)?.muted === true;
+}
+
 function updateRow(rec) {
   const { tab, nodes } = rec;
   // URL parsing (host + adapter lookup) is cached per row: updateRow runs on
@@ -1160,7 +1169,7 @@ function updateRow(rec) {
     nodes.playBtn.replaceChildren(icon(rec.playing ? 'pause' : 'play'));
     setAttr(nodes.playBtn, 'aria-label', rec.playing ? 'Pause' : 'Play');
   }
-  const tabMuted = !!tab.mutedInfo?.muted;
+  const tabMuted = effectiveTabMuted(rec);
   if (rec.shownMuted !== tabMuted) {
     rec.shownMuted = tabMuted;
     nodes.muteBtn.replaceChildren(icon(tabMuted ? 'speakerX' : 'speaker'));
@@ -1313,7 +1322,7 @@ function syncCard(rec) {
   // mute is the SITE PLAYER's own state when it exposes one (a player that
   // reasserts its model makes the element a lagging copy), falling back to
   // the element. They are independent and can disagree.
-  const tabMuted = !!rec.tab.mutedInfo?.muted;
+  const tabMuted = effectiveTabMuted(rec);
   setText(n.tabAudioBtn.querySelector('.vs-value'), tabMuted ? 'Muted' : 'Unmuted');
   n.tabAudioBtn.classList.toggle('is-muted', tabMuted);
   setAttr(n.tabAudioBtn, 'aria-label', tabMuted ? 'Unmute tab audio' : 'Mute tab audio');
@@ -1414,7 +1423,7 @@ function refreshChrome() {
   pauseAllBtn.title = pausedByAll
     ? 'Resume the tabs Pause all paused'
     : 'Pause media in every tab';
-  const allMuted = n > 0 && [...rows.values()].every((r) => r.tab.mutedInfo?.muted);
+  const allMuted = n > 0 && [...rows.values()].every(effectiveTabMuted);
   muteAllBtn.disabled = n === 0;
   // An in-flight command owns the label until it settles, so one click always
   // flips Mute tabs -> Unmute tabs even if a row's event lands late.
@@ -1631,22 +1640,24 @@ async function resumeTab(tabId, target) {
 }
 
 async function muteAll() {
-  const allMuted = rows.size > 0 && [...rows.values()].every((r) => r.tab.mutedInfo?.muted);
+  const allMuted = rows.size > 0 && [...rows.values()].every(effectiveTabMuted);
   const target = !allMuted;
   muteAllOptimistic = target;
   refreshChrome();
   try {
     await Promise.allSettled(
       [...rows.values()]
-        .filter((r) => !!r.tab.mutedInfo?.muted !== target)
+        .filter((r) => effectiveTabMuted(r) !== target)
         .map(async (r) => {
           const operation = beginTabOperation(r);
           try {
             const updated = await chrome.tabs.update(r.tab.id, { muted: target });
-            void mirrorBoostMute(r.tab.id, target);
+            mirrorBoostMute(r.tab.id, target);
             if (tabOperationCurrent(operation) && updated) applyTabState(r, updated);
           } catch {
-            // tab gone; onRemoved cleans up
+            // the browser refused (a captured tab can revert its mute); the
+            // boost pipeline can still silence this tab
+            mirrorBoostMute(r.tab.id, target);
           }
         }),
     );
@@ -1885,25 +1896,31 @@ async function muteTab(rec) {
     return; // tab gone
   }
   if (!tabOperationCurrent(read)) return;
-  const muted = !tab.mutedInfo?.muted;
+  const muted = !(tab.mutedInfo?.muted || boostStates.get(rec.tab.id)?.muted);
   const command = beginTabOperation(rec);
   try {
     const updated = await chrome.tabs.update(rec.tab.id, { muted });
-    // A captured tab's audio bypasses the browser mute on some builds: tell
-    // the worker the intended state explicitly instead of relying only on
-    // the tabs.onUpdated mirror.
-    void mirrorBoostMute(rec.tab.id, muted);
+    mirrorBoostMute(rec.tab.id, muted);
     if (tabOperationCurrent(command)) {
       applyTabState(rec, updated ?? { ...tab, mutedInfo: { muted, reason: 'extension' } });
     }
   } catch {
-    // the command did not land: fall back to the browser's truth
+    // the browser refused (a captured tab can revert its mute): the boost
+    // pipeline can still silence it, then the browser truth is re-read
+    mirrorBoostMute(rec.tab.id, muted);
     void reconcileTabState();
   }
 }
 
-/** Ask the worker to mirror an explicit mute command into a boosted chain. */
+/**
+ * Route an explicit mute choice into a boosted tab's chain. The pipeline owns
+ * its own mute because Chrome can revert the browser tab mute on a captured
+ * tab; optimistic local state keeps the icon truthful immediately.
+ */
 function mirrorBoostMute(tabId, muted) {
+  const cur = boostStates.get(tabId);
+  if (!cur) return; // no pipeline: the browser tab mute is the only channel
+  setBoostLocal(tabId, { ...cur, muted });
   chrome.runtime.sendMessage({ type: 'mcp-boost-mute', tabId, muted }).catch(() => {});
 }
 

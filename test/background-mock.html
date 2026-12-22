@@ -1073,6 +1073,22 @@
       muteMirrored && silenced && unmuteMirrored && restored,
       `mirrored=${muteMirrored}/${unmuteMirrored} targets=${JSON.stringify(boostGainNode.gain.targets)}`);
 
+    // (f3) an explicit popup mute owns the tab: Chrome can revert the browser
+    // tab mute on a captured tab, and that revert must not unmute the boost.
+    mock.fireMessage({ type: 'mcp-boost-mute', tabId: 4, muted: true });
+    await until(() => boostGainNode.gain.targets.at(-1) === 0);
+    mock.tabs.get(4).mutedInfo = { muted: false, reason: '' }; // the browser reverts it
+    mock.fireUpdated(4, { mutedInfo: mock.tabs.get(4).mutedInfo });
+    await new Promise((r) => setTimeout(r, 150));
+    const explicitKept =
+      (await chrome.storage.session.get('boosts')).boosts?.[4]?.muted === true &&
+      boostGainNode.gain.targets.at(-1) === 0;
+    mock.fireMessage({ type: 'mcp-boost-mute', tabId: 4, muted: false });
+    await until(() => boostGainNode.gain.targets.at(-1) === 2);
+    assert('an explicit boost mute survives the browser reverting the tab mute',
+      explicitKept,
+      `muted=${(await chrome.storage.session.get('boosts')).boosts?.[4]?.muted} targets=${JSON.stringify(boostGainNode.gain.targets)}`);
+
     mock.fireMessage({ type: 'mcp-boost-stop', tabId: 4 });
     await until(() => cleared(4));
 

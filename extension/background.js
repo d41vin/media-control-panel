@@ -694,7 +694,7 @@ function expireBoostRequest(tabId, reqId) {
   releaseBoostStart(tabId);
   void chrome.runtime.sendMessage({ type: 'mcp-boost-offscreen-stop', tabId, reqId }).catch(() => {});
   if (boosts[tabId]?.state === 'pending') {
-    boosts[tabId] = { gain: clampGainPct(boosts[tabId].gain), state: 'error', error: 'Capture did not start' };
+    boosts[tabId] = { ...boosts[tabId], gain: clampGainPct(boosts[tabId].gain), state: 'error', error: 'Capture did not start' };
     void writeBoosts().then(() => withOffscreenGate(closeOffscreenIfIdle));
     clearBoostErrorLater(tabId);
   }
@@ -713,7 +713,7 @@ function failBoostStart(tabId, reqId, error) {
   releaseBoostStart(tabId);
   void chrome.runtime.sendMessage({ type: 'mcp-boost-offscreen-stop', tabId, reqId }).catch(() => {});
   if (boosts[tabId]?.state === 'pending') {
-    boosts[tabId] = { gain: clampGainPct(boosts[tabId].gain), state: 'error', error };
+    boosts[tabId] = { ...boosts[tabId], gain: clampGainPct(boosts[tabId].gain), state: 'error', error };
     void writeBoosts().then(() => withOffscreenGate(closeOffscreenIfIdle));
     clearBoostErrorLater(tabId);
   }
@@ -788,7 +788,7 @@ async function reconcileBoosts(startup = false) {
   if (startup) {
     for (const [id, b] of Object.entries(boosts)) {
       if (b && b.state === 'pending') {
-        boosts[id] = { gain: clampGainPct(b.gain), state: 'error', error: 'Capture did not start' };
+        boosts[id] = { ...b, gain: clampGainPct(b.gain), state: 'error', error: 'Capture did not start' };
         changed = true;
         clearBoostErrorLater(Number(id));
       }
@@ -846,23 +846,33 @@ function clearBoostErrorLater(tabId) {
 
 /**
  * Mirror the browser's tab-mute state into a boosted tab's offscreen chain.
- * tabCapture taps the tab's audio, and on some Chrome builds the tab mute is
- * applied only to the tab's own output, not to the captured stream. The
- * pipeline therefore applies it as well: at 0 gain the boost is silent while
- * the tab is muted, and the user's gain is restored on unmute. Harmless where
- * Chrome already mutes the captured stream (silence twice is silence).
+ * tabCapture taps the tab's audio, and Chrome can revert a tab mute while the
+ * tab is captured (the mute icon flips back within a fraction of a second).
+ * A mute made through the popup is therefore marked explicit and survives
+ * that revert; browser-driven changes sync only while no explicit mute owns
+ * the tab. At 0 gain the boost is silent, and the user's gain is restored on
+ * unmute. Harmless where Chrome already mutes the captured stream.
  */
+function sendBoostMute(tabId, muted) {
+  return chrome.runtime
+    .sendMessage({ type: 'mcp-boost-offscreen-muted', tabId, muted: muted === true })
+    .catch(() => {});
+}
+
 async function syncBoostMute(tabId) {
-  if (!boosts[tabId] && !boostStartsInFlight.has(tabId)) return;
-  let muted = false;
+  const state = boosts[tabId];
+  if (!state) return;
+  let tabMuted = false;
   try {
-    muted = !!(await chrome.tabs.get(tabId))?.mutedInfo?.muted;
+    tabMuted = !!(await chrome.tabs.get(tabId))?.mutedInfo?.muted;
   } catch {
     return; // tab gone; tab removal owns the cleanup
   }
-  await chrome.runtime
-    .sendMessage({ type: 'mcp-boost-offscreen-muted', tabId, muted })
-    .catch(() => {});
+  if (state.mutedExplicit !== true && state.muted !== tabMuted) {
+    boosts[tabId] = { ...state, muted: tabMuted };
+    await writeBoosts();
+  }
+  await sendBoostMute(tabId, boosts[tabId].muted === true);
 }
 
 // --- extension messages ------------------------------------------------------------
@@ -982,7 +992,14 @@ async function routeMessage(msg, sender) {
       boostStartsInFlight.add(tabId);
       const reqId = ++boostReqSeq;
       boostReqs.set(tabId, reqId);
-      boosts[tabId] = { gain: clampGainPct(gain), state: 'pending' };
+      // the chain starts silent when the tab is already browser-muted
+      const tabMuted = !!(await chrome.tabs.get(tabId).catch(() => null))?.mutedInfo?.muted;
+      boosts[tabId] = {
+        gain: clampGainPct(gain),
+        state: 'pending',
+        muted: tabMuted,
+        mutedExplicit: false,
+      };
       await writeBoosts();
       // the deadline covers the WHOLE startup, from here to graph setup
       armBoostTimeout(tabId, reqId);
@@ -996,9 +1013,6 @@ async function routeMessage(msg, sender) {
         });
         // ownership after offscreen creation — a stop during document setup
         // must abort before the one-time id is even requested
-        if (boostReqs.get(tabId) !== reqId) return;
-        // the chain starts silent when the tab is already browser-muted
-        const muted = !!(await chrome.tabs.get(tabId).catch(() => null))?.mutedInfo?.muted;
         if (boostReqs.get(tabId) !== reqId) return;
         let streamId;
         try {
@@ -1014,7 +1028,14 @@ async function routeMessage(msg, sender) {
         // offscreen-facing type: the offscreen document ignores everything
         // else, so the popup's original broadcast cannot double-start here
         await chrome.runtime
-          .sendMessage({ type: 'mcp-boost-offscreen-start', tabId, streamId, gain, reqId, muted })
+          .sendMessage({
+            type: 'mcp-boost-offscreen-start',
+            tabId,
+            streamId,
+            gain,
+            reqId,
+            muted: boosts[tabId]?.muted === true,
+          })
           .catch(() => {});
       } catch (e) {
         failBoostStart(tabId, reqId, String(e?.message ?? e));
@@ -1024,9 +1045,15 @@ async function routeMessage(msg, sender) {
     case 'mcp-boost-mute': {
       const { tabId, muted } = msg;
       if (typeof tabId !== 'number') return;
-      await chrome.runtime
-        .sendMessage({ type: 'mcp-boost-offscreen-muted', tabId, muted: muted === true })
-        .catch(() => {});
+      const target = muted === true;
+      // A popup mute owns the tab until the popup unmutes it: Chrome can
+      // revert the browser tab mute on a captured tab, and that revert must
+      // not undo the user's choice.
+      if (boosts[tabId]) {
+        boosts[tabId] = { ...boosts[tabId], muted: target, mutedExplicit: target };
+        await writeBoosts();
+      }
+      await sendBoostMute(tabId, target);
       return;
     }
     case 'mcp-boost-gain': {
@@ -1043,7 +1070,7 @@ async function routeMessage(msg, sender) {
           .catch(() => {});
       }
       if (boosts[tabId] && boosts[tabId].state !== 'error') {
-        boosts[tabId] = { gain: g, state: boosts[tabId].state || 'active' };
+        boosts[tabId] = { ...boosts[tabId], gain: g, state: boosts[tabId].state || 'active' };
         await writeBoosts();
       }
       return;
@@ -1082,7 +1109,7 @@ async function routeMessage(msg, sender) {
         // the request id stays: it identifies the LIVE pipeline, so a later
         // stop carries it and cannot tear down a restarted pipeline
         releaseBoostStart(tabId);
-        boosts[tabId] = { gain: finalGain, state: 'active' };
+        boosts[tabId] = { ...boosts[tabId], gain: finalGain, state: 'active' };
         await writeBoosts();
         if (finalGain !== applied) {
           // the pipeline was built at the start gain; move it to the user's
@@ -1098,6 +1125,7 @@ async function routeMessage(msg, sender) {
         boostReqs.delete(tabId);
         releaseBoostStart(tabId);
         boosts[tabId] = {
+          ...cur,
           gain: clampGainPct(cur.gain),
           state: 'error',
           error: String(error ?? 'Capture failed'),
