@@ -1849,23 +1849,29 @@ async function togglePlayerMute(rec) {
     element.muted = target;
   }
   updateRow(rec);
+  let playerOwnsMute = false;
   if (viaApi) {
     const res = await execMain(rec, rec.adapter.setMuted, { muted: target }, operation);
     if (!mediaOperationCurrent(operation)) return;
     if (res?.found && typeof res.muted === 'boolean') {
       // the player accepted (or refused) the command itself — adopt its answer
       rec.playerMuted = res.muted;
+      playerOwnsMute = true;
     } else {
       // the player surface vanished mid-command: fall back to the element
       rec.playerMuted = null;
       await exec(rec, pageSetMuted, { muted: target }, operation);
       if (!mediaOperationCurrent(operation)) return;
     }
-    // align whatever the player did across its model and the element
-    await syncSitePlayer(rec, operation);
-    if (!mediaOperationCurrent(operation)) return;
   } else {
     await exec(rec, pageSetMuted, { muted: target }, operation);
+    if (!mediaOperationCurrent(operation)) return;
+  }
+  if (playerOwnsMute) {
+    // Align the element to the player's model ONLY when the API answered:
+    // after an element fallback the sync would reassert the player's old
+    // state over the mute the user just made.
+    await syncSitePlayer(rec, operation);
     if (!mediaOperationCurrent(operation)) return;
   }
   setTimeout(() => void pingNow(rec), 120);
