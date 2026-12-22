@@ -65,6 +65,7 @@ async function start(msg) {
     // one pipeline per tab: reuse atomically transfers ownership BEFORE the
     // worker can send the new request's reset. The stream/graph stay put.
     existing.reqId = msg.reqId;
+    if (typeof msg.muted === 'boolean') existing.tabMuted = msg.muted;
     setGain(existing, msg.gain);
     send({ type: 'mcp-boost-result', tabId: msg.tabId, ok: true, gain: msg.gain, reqId: msg.reqId });
     return;
@@ -125,11 +126,24 @@ async function start(msg) {
     nodes.push(source);
     const gain = context.createGain();
     nodes.push(gain);
-    gain.gain.value = gainMultiplier(msg.gain);
+    // chain.tabMuted mirrors the browser tab mute (the captured stream does
+    // not reliably carry it), so a muted tab starts silent
+    const chain = {
+      reqId: msg.reqId,
+      stream,
+      source,
+      gain,
+      limiter: null,
+      onEnded: null,
+      gainPct: gainMultiplier(msg.gain),
+      tabMuted: msg.muted === true,
+    };
+    gain.gain.value = chain.tabMuted ? 0 : chain.gainPct;
     // soft limiter after the gain: tames the worst peaks at high boost —
     // this reduces, never eliminates, distortion at 400 %+ (documented)
     const limiter = context.createDynamicsCompressor();
     nodes.push(limiter);
+    chain.limiter = limiter;
     limiter.threshold.value = -6;
     limiter.knee.value = 2;
     limiter.ratio.value = 12;
@@ -147,7 +161,6 @@ async function start(msg) {
       return;
     }
 
-    const chain = { reqId: msg.reqId, stream, source, gain, limiter, onEnded: null };
     chain.onEnded = () => {
       // A callback already queued when this chain was stopped can run after a
       // replacement is installed. It owns only its own chain, never the map's
@@ -220,9 +233,16 @@ async function maybeCloseCtx() {
   await ctxClose;
 }
 
-function setGain(chain, pct) {
+/** Effective gain: the user's boost, silenced while the browser tab is muted. */
+function applyGain(chain) {
   if (!ctx) return;
-  chain.gain.gain.setTargetAtTime(gainMultiplier(pct), ctx.currentTime, 0.05);
+  const target = chain.tabMuted ? 0 : chain.gainPct;
+  chain.gain.gain.setTargetAtTime(target, ctx.currentTime, 0.05);
+}
+
+function setGain(chain, pct) {
+  chain.gainPct = gainMultiplier(pct);
+  applyGain(chain);
 }
 
 async function stop(tabId, reqId) {
@@ -259,5 +279,13 @@ chrome.runtime.onMessage.addListener((msg) => {
   else if (msg.type === 'mcp-boost-offscreen-gain') {
     const chain = chains.get(msg.tabId);
     if (chain) setGain(chain, msg.gain);
+  } else if (msg.type === 'mcp-boost-offscreen-muted') {
+    // the browser tab mute is mirrored into the chain so boosted audio is
+    // silent while the tab is muted (see background.js syncBoostMute)
+    const chain = chains.get(msg.tabId);
+    if (chain) {
+      chain.tabMuted = msg.muted === true;
+      applyGain(chain);
+    }
   } else if (msg.type === 'mcp-boost-offscreen-stop') void stop(msg.tabId, msg.reqId);
 });

@@ -420,8 +420,9 @@ is built the way it is.
   speed-menu synchronization remains manual (#45b/#45c); `youtube-check` does
   not assert those indicators, and its current run is unexecuted.
 - Boost gain is per-tab and multiplicative with element volume and tab mute: muting the tab
-  mutes the boosted output too. High boost levels may distort; a limiter tames but does not
-  eliminate it.
+  mutes the boosted output too (the pipeline mirrors the browser's tab-mute state, because
+  a captured stream does not reliably carry it). High boost levels may distort; a limiter
+  tames but does not eliminate it.
 - While a tab is captured, the browser shows its recording indicator — that is how
   `tabCapture` works, for every extension in this category. Boost **starts** are limited to
   the viewed tab (the platform's `activeTab` rule); once started, the capture is a tab-level

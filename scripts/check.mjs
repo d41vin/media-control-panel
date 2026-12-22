@@ -272,6 +272,7 @@ const MESSAGE_CONTRACT = {
   'mcp-boost-ended': { send: ['offscreen.js'], receive: ['background.js'] },
   'mcp-boost-offscreen-start': { send: ['background.js'], receive: ['offscreen.js'] },
   'mcp-boost-offscreen-gain': { send: ['background.js'], receive: ['offscreen.js'] },
+  'mcp-boost-offscreen-muted': { send: ['background.js'], receive: ['offscreen.js'] },
   'mcp-boost-offscreen-stop': { send: ['background.js'], receive: ['offscreen.js'] },
 };
 const messageSides = {};

@@ -807,6 +807,11 @@ async function reconcileBoosts(startup = false) {
     await writeBoosts();
     void withOffscreenGate(closeOffscreenIfIdle);
   }
+  // re-assert each live pipeline's tab mute: the worker may have restarted
+  // between a mute change and this reconciliation
+  for (const [id, b] of Object.entries(boosts)) {
+    if (b?.state === 'active') void syncBoostMute(Number(id));
+  }
 }
 
 /** Stop one tab's boost from the worker side (explicit reset, tab removal). */
@@ -837,6 +842,27 @@ function clearBoostErrorLater(tabId) {
       void writeBoosts().then(() => withOffscreenGate(closeOffscreenIfIdle));
     }
   }, BOOST_ERROR_CLEAR_MS);
+}
+
+/**
+ * Mirror the browser's tab-mute state into a boosted tab's offscreen chain.
+ * tabCapture taps the tab's audio, and on some Chrome builds the tab mute is
+ * applied only to the tab's own output, not to the captured stream. The
+ * pipeline therefore applies it as well: at 0 gain the boost is silent while
+ * the tab is muted, and the user's gain is restored on unmute. Harmless where
+ * Chrome already mutes the captured stream (silence twice is silence).
+ */
+async function syncBoostMute(tabId) {
+  if (!boosts[tabId] && !boostStartsInFlight.has(tabId)) return;
+  let muted = false;
+  try {
+    muted = !!(await chrome.tabs.get(tabId))?.mutedInfo?.muted;
+  } catch {
+    return; // tab gone; tab removal owns the cleanup
+  }
+  await chrome.runtime
+    .sendMessage({ type: 'mcp-boost-offscreen-muted', tabId, muted })
+    .catch(() => {});
 }
 
 // --- extension messages ------------------------------------------------------------
@@ -971,6 +997,9 @@ async function routeMessage(msg, sender) {
         // ownership after offscreen creation — a stop during document setup
         // must abort before the one-time id is even requested
         if (boostReqs.get(tabId) !== reqId) return;
+        // the chain starts silent when the tab is already browser-muted
+        const muted = !!(await chrome.tabs.get(tabId).catch(() => null))?.mutedInfo?.muted;
+        if (boostReqs.get(tabId) !== reqId) return;
         let streamId;
         try {
           // the popup's click is the invocation; the gesture rides the message
@@ -985,7 +1014,7 @@ async function routeMessage(msg, sender) {
         // offscreen-facing type: the offscreen document ignores everything
         // else, so the popup's original broadcast cannot double-start here
         await chrome.runtime
-          .sendMessage({ type: 'mcp-boost-offscreen-start', tabId, streamId, gain, reqId })
+          .sendMessage({ type: 'mcp-boost-offscreen-start', tabId, streamId, gain, reqId, muted })
           .catch(() => {});
       } catch (e) {
         failBoostStart(tabId, reqId, String(e?.message ?? e));
@@ -1054,6 +1083,8 @@ async function routeMessage(msg, sender) {
             .sendMessage({ type: 'mcp-boost-offscreen-gain', tabId, gain: finalGain })
             .catch(() => {});
         }
+        // a browser mute may have changed while the chain did not exist yet
+        void syncBoostMute(tabId);
       } else {
         clearBoostTimer(tabId);
         boostReqs.delete(tabId);
@@ -1093,6 +1124,11 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (info.audible !== undefined) {
     void updateBadge();
     if (info.audible === true) void noteRecent(tabId);
+  }
+  // a boosted tab's browser mute must reach the offscreen chain (see
+  // syncBoostMute); the boost state may not be loaded yet on a cold worker
+  if (info.mutedInfo !== undefined) {
+    void ensureBoostState().then(() => syncBoostMute(tabId));
   }
   // Boost is a tab-level setting: Chrome's tab capture continues across
   // navigations within the same tab, and the product promise is that a boost
