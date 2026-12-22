@@ -260,11 +260,13 @@ export function pageToggle() {
 }
 
 /**
- * Force-play the primary element — the exclusive-playback primitive. Unlike
- * pageToggle this never pauses: if something already plays it reports that
- * and leaves it alone.
+ * Force-play the primary element — the exclusive-playback primitive, and the
+ * resume primitive for Pause all. Unlike pageToggle this never pauses: if
+ * something already plays it reports that and leaves it alone. An optional
+ * elementId (the frame-local identity a probe reported) resumes exactly the
+ * element that was playing before, instead of the best-guess primary.
  */
-export function pagePlay() {
+export function pagePlay({ elementId } = {}) {
   const els = (() => {
     // root worklist: every open shadow root is another root to search, so
     // media nested inside component-in-component players is reached too
@@ -290,13 +292,21 @@ export function pagePlay() {
   })();
   if (!els.length) return { acted: false };
   if (els.some((el) => !el.paused && !el.ended)) return { acted: true, state: 'playing' };
+  // Resume by identity when the caller knows which element it paused: the
+  // probe/ping identity map is frame-local and shared across injections.
+  const identities = (globalThis.__mcpMediaElementIds ??= { next: 0, ids: new WeakMap() });
+  const wanted =
+    typeof elementId === 'number'
+      ? els.find((el) => el.paused && !el.ended && identities.ids.get(el) === elementId)
+      : null;
   // same resume tiers as pageToggle: an element that actually started, then
   // any loaded one, then the first available — never a dead element
   const paused = els.filter((el) => el.paused && !el.ended);
   const target =
-    paused.find((el) => el.currentTime > 0 && el.readyState >= 2) ||
-    paused.find((el) => el.readyState >= 2) ||
-    paused[0];
+    wanted ??
+    (paused.find((el) => el.currentTime > 0 && el.readyState >= 2) ||
+      paused.find((el) => el.readyState >= 2) ||
+      paused[0]);
   if (!target) return { acted: false };
   const p = target.play();
   if (p && typeof p.catch === 'function') p.catch(() => {});
