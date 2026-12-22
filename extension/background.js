@@ -1328,8 +1328,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  void chrome.action.setBadgeBackgroundColor({ color: '#e30613' });
-  void chrome.action.setBadgeTextColor({ color: '#ffffff' });
+  // light chip, burgundy digit: readable on both toolbar themes
+  void chrome.action.setBadgeBackgroundColor({ color: '#f4f4f5' });
+  void chrome.action.setBadgeTextColor({ color: '#8a1f41' });
   void refreshSettings();
   void ensureSpeedState().then(() => requestSpeedEverywhere());
 });
