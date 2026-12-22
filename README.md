@@ -59,8 +59,9 @@ not part of the image.
   5 % steps, element volume, plus two labelled state rows that keep the
   browser's tab mute and the page player's own mute apart — each its own
   toggle), a per-page speed stepper, a tab boost chip, and an overflow menu
-  (pin target, switch to tab, close tab). The controls row reads
-  **Speed → PiP → Volume → Boost → More**, right-aligned.
+  (pin target, switch to tab, close tab). The volume and boost sliders also
+  step with the mouse wheel while their popover is open. The controls row
+  reads **Speed → PiP → Volume → Boost → More**, right-aligned.
 - **Global speed** — a speed bar under the header: 0.25×–16.00× in 0.25× steps,
   reset to 1.00×, persisted in `chrome.storage.local`. It is the default rate
   for media across tabs — including media that starts later, new pages, and

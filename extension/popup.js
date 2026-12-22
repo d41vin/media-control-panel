@@ -630,6 +630,34 @@ function wireCard(rec) {
   dragGuard(n.vol);
   dragGuard(n.boost);
 
+  // Wheel over a slider adjusts it by one step in the wheel's direction
+  // (volume and boost popovers) instead of scrolling the popup. The synthetic
+  // input runs the same commit path as dragging, and the change event closes
+  // the drag guard so the ping loop resumes immediately.
+  const wheelAdjust = (input) => {
+    input.addEventListener(
+      'wheel',
+      (e) => {
+        if (input.disabled || e.ctrlKey || e.metaKey) return; // ctrl/cmd+wheel stays browser zoom
+        const delta = e.deltaY || e.deltaX;
+        if (!delta) return;
+        e.preventDefault();
+        const step = parseFloat(input.step) || 0.05;
+        const min = parseFloat(input.min) || 0;
+        const max = parseFloat(input.max) || 1;
+        const current = parseFloat(input.value);
+        const next = Math.min(max, Math.max(min, current + (delta < 0 ? step : -step)));
+        if (next === current) return;
+        input.value = String(next); // the range input snaps to its own step grid
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      },
+      { passive: false },
+    );
+  };
+  wheelAdjust(n.vol);
+  wheelAdjust(n.boost);
+
   n.pos.addEventListener('input', () => {
     setFill(n.pos);
     n.posReadout.textContent = `${fmtTime(parseFloat(n.pos.value))} / ${fmtTime(parseFloat(n.pos.max))}`;
