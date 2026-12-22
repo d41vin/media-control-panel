@@ -1021,6 +1021,14 @@ async function routeMessage(msg, sender) {
       }
       return;
     }
+    case 'mcp-boost-mute': {
+      const { tabId, muted } = msg;
+      if (typeof tabId !== 'number') return;
+      await chrome.runtime
+        .sendMessage({ type: 'mcp-boost-offscreen-muted', tabId, muted: muted === true })
+        .catch(() => {});
+      return;
+    }
     case 'mcp-boost-gain': {
       const { tabId, gain } = msg;
       if (typeof tabId !== 'number') return;

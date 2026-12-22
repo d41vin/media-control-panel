@@ -266,6 +266,7 @@ const MESSAGE_CONTRACT = {
   'mcp-speed-apply': { send: ['background.js'], receive: ['lib/manager.js'] },
   'mcp-speed-disconnect': { send: ['background.js'], receive: ['lib/manager.js'] },
   'mcp-boost-start': { send: ['popup.js'], receive: ['background.js'] },
+  'mcp-boost-mute': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-boost-gain': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-boost-stop': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-boost-result': { send: ['offscreen.js'], receive: ['background.js', 'popup.js'] },

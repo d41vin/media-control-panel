@@ -75,7 +75,13 @@
       };
       return { stream: { getTracks: () => [track] }, track };
     }
-    const fakeParam = () => ({ value: 1, setTargetAtTime() {} });
+    const fakeParam = () => ({
+      value: 1,
+      targets: [],
+      setTargetAtTime(v) {
+        this.targets.push(v);
+      },
+    });
     const audioNodes = [];
     function fakeNode(kind) {
       const node = {
@@ -1038,6 +1044,26 @@
     assert('navigation never restarts or tears down the capture pipeline',
       startForwards(4) === forwardsAtStart && stopsAfter === stopsAtStart,
       `forwards=${startForwards(4)}/${forwardsAtStart} stops=${stopsAfter}/${stopsAtStart}`);
+
+    // (f2) the browser's tab mute is mirrored into the boosted chain: the
+    // captured stream does not reliably carry it, so the offscreen gain is
+    // silenced on mute and restored to the user's boost on unmute.
+    const boostGainNode = audioNodes.filter((node) => node.kind === 'gain').at(-1);
+    const muteMark = offscreenMsgs.length;
+    mock.tabs.get(4).mutedInfo = { muted: true, reason: 'user' };
+    mock.fireUpdated(4, { mutedInfo: mock.tabs.get(4).mutedInfo });
+    const muteMirrored = await until(() =>
+      offscreenMsgs.slice(muteMark).some((m) => m.type === 'mcp-boost-offscreen-muted' && m.tabId === 4 && m.muted === true));
+    const silenced = boostGainNode.gain.targets.at(-1) === 0;
+    mock.tabs.get(4).mutedInfo = { muted: false, reason: '' };
+    mock.fireUpdated(4, { mutedInfo: mock.tabs.get(4).mutedInfo });
+    const unmuteMirrored = await until(() =>
+      offscreenMsgs.slice(muteMark).some((m) => m.type === 'mcp-boost-offscreen-muted' && m.tabId === 4 && m.muted === false));
+    const restored = boostGainNode.gain.targets.at(-1) === 2; // 200 % gain
+    assert('browser tab mute silences the boosted chain and unmute restores its gain',
+      muteMirrored && silenced && unmuteMirrored && restored,
+      `mirrored=${muteMirrored}/${unmuteMirrored} targets=${JSON.stringify(boostGainNode.gain.targets)}`);
+
     mock.fireMessage({ type: 'mcp-boost-stop', tabId: 4 });
     await until(() => cleared(4));
 
