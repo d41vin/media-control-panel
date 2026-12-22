@@ -860,19 +860,25 @@ function sendBoostMute(tabId, muted) {
 }
 
 async function syncBoostMute(tabId) {
-  const state = boosts[tabId];
-  if (!state) return;
+  const seq = boosts[tabId]?.muteSeq ?? 0;
+  if (!boosts[tabId]) return;
   let tabMuted = false;
   try {
     tabMuted = !!(await chrome.tabs.get(tabId))?.mutedInfo?.muted;
   } catch {
     return; // tab gone; tab removal owns the cleanup
   }
-  if (state.mutedExplicit !== true && state.muted !== tabMuted) {
-    boosts[tabId] = { ...state, muted: tabMuted };
+  // Re-read after the await: an explicit popup mute may have landed meanwhile
+  // (muteSeq advanced) and must win over this older browser event.
+  const state = boosts[tabId];
+  if (!state || (state.muteSeq ?? 0) !== seq) return;
+  // Browser mute is one-way into the chain: Chrome reverts tab mutes on
+  // captured tabs, so a browser unmute must never clear a mute the user chose.
+  if (tabMuted && state.mutedExplicit !== true && state.muted !== true) {
+    boosts[tabId] = { ...state, muted: true };
     await writeBoosts();
   }
-  await sendBoostMute(tabId, boosts[tabId].muted === true);
+  await sendBoostMute(tabId, boosts[tabId]?.muted === true);
 }
 
 // --- extension messages ------------------------------------------------------------
@@ -1050,7 +1056,13 @@ async function routeMessage(msg, sender) {
       // revert the browser tab mute on a captured tab, and that revert must
       // not undo the user's choice.
       if (boosts[tabId]) {
-        boosts[tabId] = { ...boosts[tabId], muted: target, mutedExplicit: target };
+        boosts[tabId] = {
+          ...boosts[tabId],
+          muted: target,
+          mutedExplicit: target,
+          // invalidates browser-event syncs that were already in flight
+          muteSeq: (boosts[tabId].muteSeq ?? 0) + 1,
+        };
         await writeBoosts();
       }
       await sendBoostMute(tabId, target);
