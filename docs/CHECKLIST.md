@@ -52,7 +52,7 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 | 28 | Empty state | Nothing playing | Big `0`, "NOTHING PLAYING" |
 | 29 | Appearance | Settings → Appearance: click System, Light, Dark | The whole popup repaints immediately (cards, popovers, switches, disabled controls); System is the default; the choice survives close/reopen. No theme-coloured gap around the square browser frame |
 | 30 | Cross-origin embed / plan 033 | Open the fixture's real cross-origin YouTube embed manually when network and consent permit; follow docs/FRAME_ORIGIN_ADAPTER_SPIKE.md's smallest observation | Generic iframe media may be counted/controlled. Record that embedded document's frameId+documentId/getFrame URL, actual Previous/Next eligible/hidden/disabled states and feature-detected private methods. Runtime adapter selection is unchanged and **PENDING operator acceptance**: neither supported nor proven infeasible; absent surfaces stay disabled/element-only. Do not infer support from top-level YouTube or local mocks |
-| 31 | Settings panel | Click the gear in the header | Panel opens: Appearance + three toggles + "stored on this device only"; `Esc` closes it |
+| 31 | Settings view | Click the gear in the header | Settings replaces the media list as its own view with a back button: Appearance + three toggles in **General**, service/key/status/shortcut in **Song identification**; `Esc` and back return to the list |
 | 32 | Auto-pause on open | Enable the toggle, play media in a tab, reopen the popup | Every playing tab pauses as the list appears; badge drops accordingly |
 | 33 | Badge toggle | Play media, toggle the badge off / on | Badge disappears and reappears immediately, without reopening the popup |
 | 34 | Recently-playing toggle | Toggle off while paused media cards are listed | Those cards leave immediately; next open lists only sound/muted/pinned tabs |
@@ -123,6 +123,32 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 | 62 | Two boosts | Boost a tab, switch to another media tab, boost it too | Each tab's audio scales independently; exactly one offscreen document serves both |
 | 63 | Long pause | Boost a tab, pause its media for minutes, resume | The pipeline survives the pause (offscreen uses the USER_MEDIA reason — no 30 s silence shutdown) and the resumed audio is boosted |
 
+## Song identification
+
+| # | Feature | How to test | Expected |
+|---|---|---|---|
+| 64 | Identify button | Look at the header | A music-note icon sits immediately left of the gear (same size/stroke); it opens the Songs view over the list; back returns |
+| 65 | Auto listen | Play audio in the current tab, click the note icon | Listening starts on open: tab title, small animated bars (static with reduced motion), `Listening… N of 12 s`, Cancel |
+| 66 | Listen row | Current tab silent, open Songs | An `Identify this tab` row with a Listen button; clicking it starts listening |
+| 67 | Match card | Identify a well-known song | Highlighted card with artwork, title, artist, album; Copy (primary), YouTube, Spotify, Apple Music |
+| 68 | History | Identify two different songs | Rows newest first: artwork, title, artist, `time · site`, `⋯` |
+| 69 | Row actions | Expand a history row | Copy `Artist – Title`, YouTube, Spotify, Apple Music, Shazam (when the service returned one), Source (reopens the page; YouTube adds `t=`), Delete |
+| 70 | Dedupe | Identify the same song twice in the same tab within 10 min | The existing entry updates (no duplicate row) |
+| 71 | Search / Export | Type in the search field; run Export CSV, JSON and Copy as text | The list filters on title/artist/album/site; CSV quotes every field and defuses `= + - @` prefixes, JSON is the entry array, text copies readable lines |
+| 72 | Clear all | Click `Clear all` | An inline confirm appears; Clear empties the history, Cancel keeps it |
+| 73 | Empty history | Fresh profile, open Songs | `No songs yet` |
+| 74 | No match / Nothing audible | Identify an unknown jingle, then silence | Two distinct results: `No match` (Retry) and `Nothing audible` (Retry) |
+| 75 | Service error | Disconnect the network (or use a bad AudD key) and identify | `Service not responding` with Details; `Try with AudD` appears only when an AudD key is saved (never automatic) |
+| 76 | Capture refused | Start identification without the toolbar invocation grant (e.g. programmatically) | The exact Chrome refusal message is shown; never a fake listening state |
+| 77 | Boost during identify | Start listening, then start a boost on the same tab | Boost wins: identification is cancelled, its tracks released, then the boost capture starts |
+| 78 | Popup close mid-listen | Start listening, close the popup, reopen Songs | Progress or the result is still shown (session state); the run finished on its own and a match is in history |
+| 79 | Badge while listening | Start listening with media playing | Toolbar badge shows `…`; after the run it returns to the playing count |
+| 80 | Identify shortcut | Press `Alt+Shift+I` on a playing tab | Identification runs without the popup; the result lands in history and the badge returns |
+| 81 | Service setting | Settings → Service: pick AudD before saving a key | AudD is disabled until a key exists; Shazam is the default and the choice persists |
+| 82 | AudD key | Save a key, reopen settings, remove it | The key is never shown again (masked); Remove clears it and the service returns to Shazam |
+| 83 | Status + Test | After an identification, open Settings | Last success or error with its time; Test jumps to Songs and listens to the current tab |
+| 84 | Shortcut row | Settings → Song identification | Shows `Alt+Shift+I`; `chrome://extensions/shortcuts` can remap it |
+
 **Known caveats:** DRM sites may refuse element-level seek; closed shadow
 roots and WebAudio-only playback are invisible to every extension in this
 category; `chrome://` pages can be muted but not controlled; MediaStream
@@ -148,4 +174,9 @@ truthful while the site keeps its own indicator. Verify YouTube's
 menu/indicator sync by hand (#45b, #45c). The action popup's outer frame is
 browser-owned and square on Chrome; the document paints the theme paper edge to
 edge (no gap) and the rounded cards/popovers are the inner surface. Verify
-visually with the extension loaded, in both themes.
+visually with the extension loaded, in both themes. Song identification is
+current-tab only (the same `activeTab` rule as boost) unless the tab is already
+boosted, and runs one capture at a time. Shazam's endpoint is unofficial: it
+may break, rate-limit or be against its terms, and only the fingerprint is
+sent. AudD is the official option with your own key: it receives a short audio
+clip and spends quota, so it is never used automatically.

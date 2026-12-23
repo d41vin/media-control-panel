@@ -7,31 +7,38 @@ tab audio, seek, per-tab volume, Picture-in-Picture, and a keyboard command
 surface. Built as pure HTML/CSS/JS: no framework, no build step, one bundled
 font, nothing to compile.
 
-**Implementation status.** v2.1 plus the integrated correction plans through
-036 and the 2026-12-22 maintenance pass (wheel control, boost-owned mute,
-Resume for Pause all, render/idle efficiency). Current verification is in
-[Testing](#testing) below and [REVIEW-STATUS.txt](REVIEW-STATUS.txt):
-`npm test` passes and the mock harness was executed on Edge, with its popup,
-adapter, race and restart groups green and two pre-existing background
-assertions still failing; real-browser E2E was deliberately not run. Chrome is
-the primary target; Edge is an optional secondary target.
+**Implementation status.** v2.3 adds song identification (Shazam-compatible
+fingerprinting, optional AudD, history and export) on top of v2.1 plus the
+integrated correction plans through 036 and the maintenance pass (wheel
+control, boost-owned mute, Resume for Pause all, render/idle efficiency).
+Current verification is in [Testing](#testing) below and
+[REVIEW-STATUS.txt](REVIEW-STATUS.txt): `npm test` passes and the mock harness
+was executed on Chrome, with its popup, adapter, race, identify and restart
+groups green and two pre-existing background assertions still failing.
+Chrome is the primary target; Edge is an optional secondary target.
 
-There are no accounts, analytics or application upload endpoints. Audio boost
-processing is on-device and never leaves it. Separately, the popup loads
-page-provided mediaSession artwork and tab favicons from HTTP(S)/data URLs
+There are no accounts or analytics. Audio never leaves the device for the
+boost: its processing is on-device. Song identification is the one explicit
+exception: when you ask it to name a song, only the derived Shazam fingerprint
+(or, with AudD, a short audio clip) is sent, never your real location.
+Separately, the popup loads page-provided mediaSession artwork and tab
+favicons from HTTP(S)/data URLs
 without a same-origin restriction, so page-chosen or cross-origin image hosts
 may receive those ordinary image requests. Persistent state is the pinned
 target and the recently-playing list
 (`chrome.storage.session`, cleared when the browser closes), preferences
-(including Appearance) and the global speed (`chrome.storage.local`),
-per-page speed overrides (`chrome.storage.session`, cleared on navigation or
-browser exit), and the active boost state (`chrome.storage.session`; never
-restored after a browser restart). Speed overrides are scoped to the
+(including Appearance), the global speed, the song history, the optional AudD
+key and the last identification status (`chrome.storage.local`),
+per-page speed overrides and the running identification
+(`chrome.storage.session`, cleared on navigation or browser exit), and the
+active boost state (`chrome.storage.session`; never restored after a browser
+restart). Speed overrides are scoped to the
 committed document of each tab and iframe — the current committed URL and
 `documentId` of each tab (and iframe) are held in `chrome.storage.session`
 (replaced on every navigation, cleared when the browser closes) because that
 identity is what scopes per-page overrides and validates frame report
-provenance; nothing is logged and nothing leaves the device.
+provenance; nothing is logged and nothing leaves the device except the
+identification payload described above.
 
 | Light | Dark |
 |---|---|
@@ -47,7 +54,7 @@ in a tab. A CDP capture contains the popup's *content* surface; the bubble's
 outer frame, shadow and window decorations are drawn by the browser and are
 not part of the image. Regenerate them with `npm run shots`.
 
-## Features (v2.1)
+## Features (v2.3)
 
 - **Media cards** — one rounded card per media tab: artwork (from the page's
   media session when available, favicon or letter tile otherwise), media title,
@@ -158,6 +165,14 @@ not part of the image. Regenerate them with `npm run shots`.
   everything: tracks, partial nodes, an unused AudioContext, pending state,
   and the offscreen document itself when no pipeline remains (the error state
   also closes it on its auto-clear).
+- **Song identification** — the note button in the header (or `Alt+Shift+I`)
+  names the song in the current tab: capture in the offscreen document,
+  Shazam-compatible fingerprinting at 4/8/12 s, first match wins. A match card
+  offers Copy and YouTube/Spotify/Apple Music searches; every result lands in
+  the Songs history (search, CSV/JSON/text export, source/Shazam links,
+  delete, clear all). Optional AudD with your own key. Shazam's endpoint is
+  unofficial; AudD is official and receives a short clip. See
+  [Song identification](#song-identification).
 - **Pause all / Mute all** in the header; Pause all turns into **Resume** and
   plays back exactly the tabs it paused (tracked per element, never every
   paused tab), and Mute all flips to Unmute all right after the command.
@@ -183,6 +198,38 @@ not part of the image. Regenerate them with `npm run shots`.
 - **Appearance** — System follows the OS/browser; Light and Dark force the
   token set on the whole popup surface. System is the default.
 
+## Song identification
+
+The note button in the header identifies the song in the current tab and opens
+the Songs view; the history lives there too, newest first, with search and CSV
+/ JSON / text export. `Alt+Shift+I` identifies the current tab without the
+popup, and the toolbar badge shows `…` while listening.
+
+How it works: the service worker coordinates, the offscreen document captures
+the current tab (or taps an existing boost chain without a second capture),
+and a 16 kHz AudioWorklet turns the stream into PCM. The worker fingerprints
+the same growing buffer at 4, 8 and 12 s with the Shazam-compatible algorithm
+in `extension/lib/signature.js` (a SongRec port), stops at the first match and
+records the result. Zero-peak audio is "Nothing audible" and is never sent.
+A boost started during identification cancels it (boost wins) and releases its
+tracks first. Running state is mirrored in `chrome.storage.session`, so the
+popup can close mid-listen; history is `chrome.storage.local` `songHistory`
+(1000 max, deduped per tab+song within 10 minutes).
+
+- **Shazam** (default) is unofficial: the endpoint has no public
+  documentation or support, it may break, rate-limit or reject requests at any
+  time, and using it may be against Shazam's terms of service. Use it at your
+  own discretion. It receives only the audio fingerprint (hashed peaks), the
+  fixed placeholder geolocation and `UTC` — never audio or your real location.
+- **AudD** is the official option and needs your own API key (Settings → Song
+  identification; stored in this profile only, never logged or exported). It
+  receives a short 16 kHz WAV clip and is charged per request, so it is never
+  used automatically: after a Shazam service error the popup offers "Try with
+  AudD" only when a key is saved, and AudD itself gets one attempt at 12 s.
+
+From the service-worker console (debug): `await mcpIdentify()` identifies the
+active tab, `await mcpIdentify(tabId)` any tab.
+
 ## Install (unpacked)
 
 1. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, select the
@@ -206,8 +253,9 @@ command matrix plus the speed-policy and boost state machines.
 
 The browser-based commands below require **Node.js 22+** (they use Node's global `WebSocket`).
 
-- `npm test` — static checks (module syntax, manifest sanity, icons, references, and a guard
-  that injected functions stay serialization-safe).
+- `npm test` — static checks (module syntax, manifest sanity, icons, references, a guard
+  that injected functions stay serialization-safe, and the Shazam fingerprint regression:
+  fixed peak count and SHA-256 on a deterministic signal).
 - `npm run serve-check` — verifies the loopback fixture server's Host validation, fixture-only
   file exposure, documented imports, and MIME/content behavior; refuses an occupied test port.
 - `npm run harness` — runs separate mock groups in headless Chrome (Edge via
@@ -267,13 +315,13 @@ checking both standard system locations and per-user installs under `%LOCALAPPDA
 For a custom install, set `MCP_BROWSER_PATH` to an existing `chrome.exe` or `msedge.exe`;
 it must match `MCP_BROWSER` when that is set, or its filename selects the family otherwise.
 
-### Current verification status — 2026-12-22
+### Current verification status — 2026-12-23
 
 | Command / layer | Current status |
 |---|---|
-| `npm test` | **Passed** after this maintenance pass |
-| `npm run harness` | **Executed on Edge 159.0.4402.72.** Popup-mock, adapter, race, cold-race and restart groups pass. The background group still fails 2 pre-existing assertions (a reused-chain track-bookkeeping check and one same-rev global fan-out ordering case); the same assertions failed at the previous commit, before this pass |
-| `npm run e2e` | **Not run** — real-browser E2E was deliberately skipped for this pass; manual acceptance is the operator's |
+| `npm test` | **Passed** in the v2.3 pass (static checks + the fingerprint regression) |
+| `npm run harness` | **Executed on Chrome 159.0.8154.108.** Popup-mock, adapter, race, cold-race, restart and identification mock groups pass (match, no match, service error, silence, cancel, boost-during-identification, popup-closed mid-listen, history dedupe, CSV escaping). The background group still fails the same 2 pre-existing assertions (a reused-chain track-bookkeeping check and one same-rev global fan-out ordering case) |
+| `npm run e2e` | **Executed on Chrome 159.0.8154.108**: PASS=152 FAIL=8 SKIP=13 (TOTAL=173). The 8 failures are pre-existing popup-observation cases (a site rate change not reflected in one card readout) and the primary-switch fixture (readout/volume/PiP timing); none involve identification. The 13 skips are headless audibility/capture gates plus the `ServiceWorker` CDP domain, which this Chrome build no longer exposes |
 | `npm run e2e:headed` | **Not run**; toolbar capture grant remains manual (#59d) |
 | `npm run youtube-check` | **Not run.** Only the script's mute/player/rate/readout assertions and explicit playlist SKIP behavior are described above; menu/indicator sync stays manual |
 | `npm run verify-capture` | **Not run**; toolbar grant, audibility and audio quality stay manual |
@@ -319,10 +367,10 @@ Permissions, exactly:
 
 | Permission | Why |
 |---|---|
-| `scripting` | inject the control functions and the conditional speed manager into media tabs |
-| `storage` | settings + global speed (local); pinned target, recent list, page overrides, boost state (session) |
-| `tabCapture` | capture the audio of a tab you explicitly boost, for local gain processing only |
-| `offscreen` | host the offscreen audio-processing document while a boost is active |
+| `scripting` | inject the control functions and the conditional speed manager into media tabs; read the playback position for identification history |
+| `storage` | settings + global speed + song history + AudD key (local); pinned target, recent list, page overrides, boost state, identification state (session) |
+| `tabCapture` | capture the audio of a tab you explicitly boost or identify, for local gain processing or fingerprinting |
+| `offscreen` | host the offscreen audio document while a boost or identification is active |
 | `activeTab` | the documented grant `tabCapture.getMediaStreamId({targetTabId})` requires on the target tab; invoking the toolbar action grants it to the viewed tab (no install-time warning) |
 | `webNavigation` | tell a committed navigation (override cleared) from a same-document transition (override kept); supplies the `documentId` that scopes overrides |
 | `<all_urls>` (host) | `executeScript` into arbitrary tabs; also unlocks tab titles |
@@ -349,7 +397,7 @@ created at 100 %, and moving back to 100 % stops it).
 
 ## Design
 
-Quiet neutral greys with one burgundy accent: an 8 px grid, 1 px hairlines,
+Linear's quiet neutrals with one burgundy accent: an 8 px grid, 1 px hairlines,
 12 px-radius cards on a 440 px stage. Burgundy only ever marks live or chosen
 state (playing, muted, boosted, overridden, pinned, focused); coral is reserved
 for destructive or failed actions. Inter Variable is bundled with the extension
@@ -361,19 +409,26 @@ component vocabulary and interaction specs live in
 
 ```
 extension/
-  manifest.json    MV3 — scripting+storage+tabCapture+offscreen, <all_urls>, 3 commands
-  popup.html/css/js  the whole UI; exists only while open
+  manifest.json    MV3 — scripting+storage+tabCapture+offscreen, <all_urls>, 4 commands
+  popup.html/css/js  the whole UI (media list, Songs, Settings views); exists only while open
   background.js    badge + keyboard commands + speed policy authority + boost routing
+                   + identification coordination (capture, attempts, history)
   lib/page.js      injected functions (probe/ping/toggle/pause/seek/volume/mute/PiP)
   lib/manager.js   injected page-level speed manager (event-driven, self-removing)
   lib/speed.js     shared speed model: range/stepping/format + storage helpers
   lib/adapters.js  per-site capabilities: next/prev track (YouTube, Spotify, SoundCloud)
                    + YouTube private-player sync (MAIN world, host-gated, feature-detected)
   lib/settings.js  settings model shared by popup and background (chrome.storage.local)
-  offscreen.html/js  audio boost pipeline: capture -> gain -> limiter -> output
-scripts/           icon generator, static checks (npm test), browser selection
-                   helper (Chrome default, MCP_BROWSER=edge), harness runner, E2E rig,
-                   real-site YouTube check, screenshot generator
+  lib/identify.js  shared identification model: history, dedupe, search links, CSV/JSON/text
+  lib/signature.js Shazam-compatible fingerprint (SongRec port, GPL-3.0-or-later)
+  lib/providers.js Shazam (unofficial) and AudD (official, keyed) behind one interface
+  lib/pcm-worklet.js 16 kHz PCM tap used by the offscreen capture
+  brand/           official brand wordmarks (SVG, fetched on demand by the popup)
+  offscreen.html/js  audio boost pipeline (capture -> gain -> limiter -> output) and
+                   identification PCM tap
+scripts/           icon generator, static checks (npm test), signature regression,
+                   browser selection helper (Chrome default, MCP_BROWSER=edge),
+                   harness runner, E2E rig, real-site YouTube check, screenshot generator
 test/              chrome mock, popup harness, background harness, media fixtures
 docs/              RESEARCH.md (why), DESIGN.md (look), PLAN.md (roadmap), CHECKLIST.md (manual pass)
 ```
@@ -397,6 +452,13 @@ is built the way it is.
 - Media inside closed shadow roots, DRM-protected pages and WebAudio-only playback can't be
   reached by any extension in this category (Chrome's internal media session service is not
   exposed to extensions).
+- Song identification captures only the current tab (the `activeTab` grant) or an
+  already boosted tab, one capture at a time. Shazam's endpoint is unofficial and
+  may break or rate-limit; AudD needs a key and spends quota. Tabs Chrome refuses
+  to capture cannot be identified (the popup shows its message).
+- Identification needs a few seconds of recognizable audio: very short clips,
+  speech, silence and heavily processed audio may produce "No match" or
+  "Nothing audible".
 - Next/previous track only exists on sites with an adapter (YouTube, Spotify, SoundCloud); other
   sites expose no next/prev control an extension could drive.
 - Native player UI synchronization is implemented only for YouTube, through the player's
@@ -442,3 +504,14 @@ is built the way it is.
   (square on Chrome); CSS styles only the internal surface. The document paints the theme
   colour edge to edge, so there is no gap, and the cards/popovers keep their rounded internal
   surface. Screenshots capture the popup content, not the browser-owned frame.
+
+## Licence and credits
+
+This repository is licensed under the GNU General Public License v3.0
+(GPL-3.0); see [LICENSE](LICENSE).
+
+The Shazam-compatible audio signature in `extension/lib/signature.js` is a
+JavaScript port of the Python implementation in
+[SongRec](https://github.com/marin-m/SongRec) (GPL-3.0), © its authors. Credit
+for the original fingerprinting algorithm and implementation goes to the
+SongRec project.

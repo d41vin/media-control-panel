@@ -1,7 +1,7 @@
-# Design — v2.2 "Quiet media cards"
+# Design — v2.3 "Quiet media cards"
 
 A compact control surface for a 440 px toolbar popup. The reference is Chrome's
-Global Media Controls for *behavior*; the look is quiet and neutral: neutral
+Global Media Controls for *behavior*; the look is quiet and neutral: Linear's
 greys, one burgundy accent, short radii and a single type family (bundled
 Inter). Cards carry full control surfaces on every row, so the surface stays
 calm while the controls stay visible.
@@ -29,7 +29,12 @@ native player choices, see R5).
 | Element echo suppression | page manager (in-page) | `echoCredits` + `__mcpRate` markers |
 | Player-settling window | page manager (in-page) | `settleUntil` WeakMap |
 | Boost state `{[tabId]: {gain, state}}` | background worker | `storage.session` `boosts` |
-| Settings (incl. appearance) | popup writes / worker reads | `storage.local` `settings` |
+| Identification run (capture + attempts) | background worker | in memory |
+| Identification running state / last result | background worker | `storage.session` `identify` |
+| Song history | background worker | `storage.local` `songHistory` |
+| AudD token | popup writes / worker reads | `storage.local` `auddKey` |
+| Last service status | background worker | `storage.local` `identifyStatus` |
+| Settings (incl. appearance, service) | popup writes / worker reads | `storage.local` `settings` |
 | Popup display mirror | popup (memory + storage events) | never written by the popup |
 
 ### The policy revision (rev)
@@ -199,6 +204,37 @@ Boost is a **tab** setting, not a document setting.
 - **B6.** Element volume, tab mute and boost are independent controls whose
   effects multiply at playback; moving one never changes another.
 
+## Song identification lifecycle (normative)
+
+The worker coordinates, the offscreen document captures, and only a derived
+payload leaves the device. One run per tab at a time; capture is the current
+tab only (B1's `activeTab` rule), except that an already boosted tab is tapped
+from its existing chain stream (no second capture, boost graph untouched).
+
+- **S1 (boost wins).** Starting a boost cancels a running identification for
+  that tab and waits until its tracks and contexts are released before the
+  boost capture is requested. A cold worker loads boost state before deciding
+  whether to tap or capture.
+- **S2 (attempts).** The same growing PCM buffer is tried at 4, 8 and 12 s and
+  stops at the first match. A zero-peak signature is `Nothing audible` and
+  never calls a service. AudD gets one attempt (at 12 s) because it charges per
+  request; it is never tried automatically after a Shazam failure.
+- **S3 (state).** The in-memory run owns capture; `storage.session` `identify`
+  mirrors it per tab so the popup can close and reopen mid-run. A worker
+  restart has no runs: startup converges any listening entry to `interrupted`
+  and tells the offscreen document to drop surviving taps (no orphan).
+- **S4 (history).** `storage.local` `songHistory` keeps at most 1000 entries,
+  newest first: `{id, title, artist, album, art, links, service, sourceUrl,
+  tabTitle, positionSec, at}`. The same song from the same tab within 10
+  minutes updates the existing entry (keeping its id).
+- **S5 (keys).** The AudD token lives on its own `storage.local` key
+  (`auddKey`), never inside `settings` (whose normalize drops it), and is never
+  logged, exported or committed. Shazam receives the fingerprint plus fixed
+  placeholder geolocation and `UTC`; AudD receives a short WAV clip.
+- **S6 (export).** CSV quotes every field, prefixes `= + - @` values with an
+  apostrophe, and has the columns Title, Artist, Album, Identified at, Source
+  URL, Link; JSON is the entry array; text is readable lines.
+
 ## Truthful tab state (mute)
 
 The popup renders the EFFECTIVE tab mute and never invents a state: the
@@ -334,8 +370,9 @@ shadow belong to the browser and are not styled by the extension.
 
 ## Principles
 
-1. **Type is the interface.** No icons where a word works, no decoration that
-   doesn't inform. One display moment per state (the bar mark when empty).
+1. **Type leads.** Words carry actions; a recognizable brand mark may sit
+   beside a label, never replace it. No decoration that doesn't inform. One
+   display moment per state (the bar mark when empty).
 2. **The grid is non-negotiable.** 8 px baseline, 12–14 px gutters, 8 px card
    gap. Everything aligns to it.
 3. **Neutral + one accent.** Burgundy means *live or chosen by the user*:
@@ -426,7 +463,7 @@ dirs, just the pattern:
 
 ```
 ┌────────────────────────────────────────────────┐
-│ ▮▮ Media Control                             ⚙ │  44 px header (mark + name)
+│ ▮▮ Media Control                            ♪ ⚙ │  44 px header (mark + name, tools)
 │ Speed ·2  [−] 1.00× [+] ↺   Pause all  Mute all │  28 px command row
 ├────────────────────────────────────────────────┤
 │ ┌────────────────────────────────────────────┐ │
@@ -488,10 +525,28 @@ popovers inside.
   at the default). Speeds above a site player's own menu cap still play —
   YouTube's menu stops at 2.00× while the media runs at up to 16×; the card
   always shows the element's actual rate.
-- **Settings panel**: the appearance segmented control plus three toggle
-  rows (label + one-line description + pill switch), then the shortcut
-  hints and "Settings are stored on this device only". `Esc` closes;
-  `inert` while closed; the gear turns burgundy while it is open.
+- **Settings view**: the gear replaces the list with a full-height scrolling
+  view (same back button as Songs): **General** holds the appearance segmented
+  control and three toggle rows (label + one-line description + pill switch);
+  **Song identification** holds the service choice, the masked AudD key with
+  Save/Remove and a link to its dashboard, the last status with Test, and the
+  shortcut. `Esc` and back return to the list; the gear turns burgundy while
+  the view is open.
+- **Songs view**: the note button next to the gear replaces the list with the
+  identification and history surface (back button + title). Listening is an
+  accent-bordered card: `tab title · site`, a centered animated waveform
+  (static under reduced motion), then `Listening… N of 12 s` and Cancel. A
+  match is a burgundy-bordered card with artwork, title, artist, album and
+  Copy (primary) / brand-marked YouTube / Spotify / Apple Music. Errors are
+  distinct cards: `No match` and
+  `Nothing audible` (both Retry), `Service not responding` (Details, and
+  `Try with AudD` only when a key exists), and capture refusal with Chrome's
+  own message. Below: a `History` header with the always-visible search field
+  (magnifier + `Search`) and the Export menu (CSV / JSON / copy as text);
+  newest-first rows (artwork, title, artist, `time · site`, ⋯) expand on a
+  click anywhere on the row, and the expanded panel is one wrapping row of
+  actions (Copy, YouTube, Spotify, Apple Music, Shazam when known, Source,
+  Delete). `Clear all` keeps its inline confirm. Empty: `No songs yet`.
 - **Icons**: one glyph per meaning on a 24×24 grid at 1.75 stroke; transport
   glyphs are solid. mute = speaker / struck speaker · volume = faders ·
   boost = bolt · ±10 s = circular arrows carrying the 10. There is no second
@@ -521,6 +576,12 @@ popovers inside.
 - **Boost**: chip quiet at 100 %, burgundy + percentage while active, `…`
   while starting, honest error text in coral inside the popover if capture
   failed (and a timestamped auto-clear so a failure never sticks).
+- **Identification**: listening shows the tab title, animated bars (static
+  under reduced motion), `Listening… N of 12 s` and Cancel; a match is the
+  burgundy-bordered card; the failures stay distinct — `No match` and
+  `Nothing audible` (Retry), `Service not responding` (Details, and
+  `Try with AudD` only when a key exists), capture refusal with Chrome's own
+  message, and `interrupted` after a worker restart.
 - **Dark**: `light-dark()` tokens driven by `color-scheme`; the `data-theme`
   attribute overrides System. No second stylesheet.
 - **Focus**: every control has a `:focus-visible` ring in `--accent-text`;
@@ -542,4 +603,4 @@ disabled under `prefers-reduced-motion`.
 card's other controls natively), `Home`/`End` jump, and `←`/`→` seek ±10 s on
 the focused card. While a slider has focus, all four arrows belong to the
 slider — native adjustment, no card navigation, no ±10 s seek. `Esc` closes
-any open popover first, then settings.
+any open popover first, then returns from Songs or Settings to the media list.
