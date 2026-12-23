@@ -110,6 +110,7 @@
         this.destination = { kind: 'destination' };
         this.resumeCalls = 0;
         this.closeCalls = 0;
+        this.audioWorklet = { addModule: async () => {} };
         audioContexts.push(this);
       }
       async resume() {
@@ -162,6 +163,29 @@
       },
     });
     window.AudioContext = FakeAudioContext;
+
+    // The identify tap builds an AudioWorkletNode; the test pushes PCM blocks
+    // through its port exactly like the real worklet would.
+    const workletNodes = [];
+    class FakeAudioWorkletNode {
+      constructor(context, name, options) {
+        this.context = context;
+        this.name = name;
+        this.options = options;
+        this.connections = [];
+        this.disconnectCalls = 0;
+        this.port = { onmessage: null };
+        workletNodes.push(this);
+      }
+      connect(n) {
+        this.connections.push(n);
+        return n;
+      }
+      disconnect() {
+        this.disconnectCalls++;
+      }
+    }
+    window.AudioWorkletNode = FakeAudioWorkletNode;
 
     // record what the offscreen document receives and reports
     const offscreenMsgs = [];
@@ -1925,6 +1949,220 @@
       `equal=${JSON.stringify(equalManagerResult)} newer=${JSON.stringify(newerManagerResult)} rate=${directElement.playbackRate}`);
     await chrome.tabs.sendMessage(directTab.id, { type: 'mcp-speed-disconnect' });
     await chrome.tabs.remove(directTab.id);
+
+    // --- song identification ------------------------------------------------------
+    // The real worker/offscreen pair runs the identify pipeline against the
+    // stubs: PCM blocks are pushed through the fake AudioWorklet's port, and
+    // fetch is stubbed per scenario (match / no match / service error).
+    const identifyTarget = mock.addTab({
+      title: 'Identify target — YouTube',
+      url: 'https://www.youtube.com/watch?v=identify',
+      elements: [{ tag: 'VIDEO', playing: true, time: 30, duration: 300 }],
+    });
+    // deterministic chord signal, 12 s (the signature test's generator)
+    const chord = (() => {
+      let seed = 1;
+      const rand = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+      const s = new Int16Array(192000);
+      for (let a = 0; a < s.length; a += 4000) {
+        const hz = [rand(), rand(), rand()].map((r) => 260 + r * 5140);
+        for (let i = a; i < a + 4000; i++) {
+          s[i] = Math.round(hz.reduce((v, f) => v + 3000 * Math.sin((2 * Math.PI * f * i) / 16000), 0));
+        }
+      }
+      return s;
+    })();
+    const pcmBlocks = (samples) => {
+      const blocks = [];
+      for (let i = 0; i < samples.length; i += 1600) {
+        const block = new Float32Array(1600);
+        for (let j = 0; j < 1600 && i + j < samples.length; j++) block[j] = samples[i + j] / 32768;
+        blocks.push(block);
+      }
+      return blocks;
+    };
+    const feed = (blocks) => {
+      const port = workletNodes.at(-1)?.port;
+      for (const block of blocks) port?.onmessage?.({ data: block });
+    };
+
+    let fetchMode = 'match';
+    const shazamCalls = [];
+    window.fetch = async (url, init) => {
+      shazamCalls.push({ url: String(url), init });
+      if (fetchMode === 'error') return new Response('upstream down', { status: 503 });
+      if (fetchMode === 'none') return new Response(JSON.stringify({ matches: [] }), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          matches: [
+            {
+              track: {
+                title: 'Mock Song',
+                subtitle: 'Mock Artist',
+                key: 'k1',
+                url: 'https://www.shazam.com/track/k1',
+                images: { coverart: 'https://img.example/a.jpg' },
+                sections: [{ type: 'SONG', metadata: [{ title: 'Album', text: 'Mock Album' }] }],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+
+    const identifyStateFor = async (tabId = identifyTarget.id) =>
+      (await chrome.storage.session.get('identify')).identify?.[tabId];
+    async function startIdentifyAndTap() {
+      const gumBefore = gumCalls.length;
+      const workletsBefore = workletNodes.length;
+      await chrome.runtime.sendMessage({ type: 'mcp-identify-start', tabId: identifyTarget.id });
+      const held = await until(() => gumCalls.length > gumBefore);
+      gumCalls.at(-1)?.resolve();
+      const built = await until(() => workletNodes.length > workletsBefore);
+      // the tap is registered after its context resumes; the real worklet's
+      // first block only arrives 100 ms in, so settle before feeding PCM
+      await new Promise((r) => setTimeout(r, 150));
+      return { gum: gumCalls.at(-1), held, built };
+    }
+
+    {
+      fetchMode = 'match';
+      const callsBefore = shazamCalls.length;
+      const { gum, held, built } = await startIdentifyAndTap();
+      assert('identification starts through the offscreen tap', held && built, `held=${held} built=${built}`);
+      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s
+      const matched = await until(async () => (await identifyStateFor())?.state === 'matched');
+      const history = (await chrome.storage.local.get('songHistory')).songHistory ?? [];
+      assert(
+        'a match is recorded with no popup open (popup closed mid-listen)',
+        matched &&
+          history[0]?.title === 'Mock Song' &&
+          history[0]?.artist === 'Mock Artist' &&
+          history[0]?.album === 'Mock Album' &&
+          history[0]?.service === 'shazam' &&
+          history[0]?.links?.shazam === 'https://www.shazam.com/track/k1',
+        `state=${JSON.stringify(await identifyStateFor())} history=${JSON.stringify(history[0])}`,
+      );
+      assert('the match tap released its capture', await until(() => gum.track.stopCalls === 1), `stops=${gum.track.stopCalls}`);
+      assert('one Shazam request produced the match', shazamCalls.length === callsBefore + 1, `calls=${shazamCalls.length - callsBefore}`);
+    }
+
+    {
+      fetchMode = 'none';
+      const callsBefore = shazamCalls.length;
+      await startIdentifyAndTap();
+      feed(pcmBlocks(chord)); // 12 s
+      const none = await until(async () => (await identifyStateFor())?.state === 'none');
+      assert(
+        'no match after the 4/8/12 s attempts',
+        none && shazamCalls.length - callsBefore === 3,
+        `state=${JSON.stringify(await identifyStateFor())} calls=${shazamCalls.length - callsBefore}`,
+      );
+    }
+
+    {
+      fetchMode = 'error';
+      await startIdentifyAndTap();
+      feed(pcmBlocks(chord.subarray(0, 64000)));
+      const errored = await until(async () => (await identifyStateFor())?.state === 'service-error');
+      const entry = await identifyStateFor();
+      assert(
+        'service error stops at the first failed request',
+        errored && /503/.test(entry?.errorDetails ?? ''),
+        `state=${JSON.stringify(entry)}`,
+      );
+    }
+
+    {
+      fetchMode = 'match';
+      const callsBefore = shazamCalls.length;
+      await startIdentifyAndTap();
+      feed(Array.from({ length: 120 }, () => new Float32Array(1600))); // 12 s of silence
+      const silent = await until(async () => (await identifyStateFor())?.state === 'silent');
+      assert(
+        'silence is Nothing audible and never calls the service',
+        silent && shazamCalls.length === callsBefore,
+        `state=${JSON.stringify(await identifyStateFor())} calls=${shazamCalls.length - callsBefore}`,
+      );
+    }
+
+    {
+      fetchMode = 'none';
+      const callsBefore = shazamCalls.length;
+      const { gum } = await startIdentifyAndTap();
+      feed(pcmBlocks(chord.subarray(0, 16000)));
+      await chrome.runtime.sendMessage({ type: 'mcp-identify-cancel', tabId: identifyTarget.id });
+      const cancelled = await until(async () => (await identifyStateFor())?.state === 'cancelled');
+      assert(
+        'cancel stops the run, releases the tap and makes no request',
+        cancelled && (await until(() => gum.track.stopCalls === 1)) && shazamCalls.length === callsBefore,
+        `state=${JSON.stringify(await identifyStateFor())} stops=${gum.track.stopCalls} calls=${shazamCalls.length - callsBefore}`,
+      );
+    }
+
+    {
+      fetchMode = 'none';
+      const { gum } = await startIdentifyAndTap();
+      feed(pcmBlocks(chord.subarray(0, 16000)));
+      const boostGumBefore = gumCalls.length;
+      const boostMessage = chrome.runtime.sendMessage({ type: 'mcp-boost-start', tabId: identifyTarget.id, gain: 200 });
+      await until(async () => (await identifyStateFor())?.state === 'cancelled');
+      // before the boost capture is even established, the identify tracks are gone
+      const releasedFirst = gum.track.stopCalls === 1;
+      await boostMessage;
+      await until(() => gumCalls.length > boostGumBefore);
+      gumCalls.at(-1).resolve();
+      const boostActive = await until(
+        async () => (await chrome.storage.session.get('boosts')).boosts?.[identifyTarget.id]?.state === 'active',
+      );
+      assert(
+        'boost wins: identification is cancelled and its tracks released before the boost capture',
+        releasedFirst && boostActive,
+        `releasedFirst=${releasedFirst} stops=${gum.track.stopCalls} boostActive=${boostActive}`,
+      );
+      await chrome.runtime.sendMessage({ type: 'mcp-boost-stop', tabId: identifyTarget.id });
+    }
+
+    {
+      const { addHistoryEntry, exportCsv } = await import(extBase + 'identify.js');
+      const base = {
+        title: 'Same Song',
+        artist: 'Same Artist',
+        album: null,
+        art: null,
+        links: {},
+        service: 'shazam',
+        sourceUrl: 'https://example.com/a',
+        tabTitle: 't',
+        positionSec: 1,
+      };
+      let h = addHistoryEntry([], { ...base, id: 'fixed-id', at: 1_000_000 });
+      h = addHistoryEntry(h, { ...base, at: 1_001_000 });
+      const deduped = h.length === 1 && h[0].id === 'fixed-id' && h[0].at === 1_001_000;
+      h = addHistoryEntry(h, { ...base, at: 1_001_000 + 10 * 60 * 1000 + 1 });
+      const outsideWindow = h.length === 2;
+      h = addHistoryEntry(h, { ...base, sourceUrl: 'https://example.com/b', at: 1_002_000 });
+      const otherTab = h.length === 3;
+      assert(
+        'history dedupes the same song from the same tab within 10 minutes',
+        deduped && outsideWindow && otherTab,
+        `h=${JSON.stringify(h.map((e) => [e.id, e.at, e.sourceUrl]))}`,
+      );
+
+      const csv = exportCsv([
+        { title: 'Hello, "world"', artist: '=SUM(A1)', album: '+x', at: 0, sourceUrl: '-danger', links: {} },
+      ]);
+      assert(
+        'CSV quotes fields and defuses formula prefixes',
+        csv.includes('"Hello, ""world"""') &&
+          csv.includes(`"'=SUM(A1)"`) &&
+          csv.includes(`"'+x"`) &&
+          csv.includes(`"'-danger"`) &&
+          csv.startsWith('"Title","Artist"'),
+        csv,
+      );
+    }
 
     // --- report ------------------------------------------------------------------
     for (const { name, ok, detail } of results) {

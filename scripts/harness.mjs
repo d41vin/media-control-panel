@@ -374,6 +374,108 @@ async function main() {
        })()`,
       true,
     );
+    // --- songs view UI smoke -----------------------------------------------------
+    // The view switch, history rendering, search filter, row actions, export
+    // menu and clear-all confirm all run against the real popup DOM.
+    const songsUi = await evalIn(
+      cdp,
+      pmSession,
+      `(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const now = Date.now();
+         await chrome.storage.local.set({ songHistory: [
+           { id: 's1', title: 'Song One', artist: 'Artist One', album: 'Album', art: null,
+             links: { shazam: 'https://www.shazam.com/track/1' }, service: 'shazam',
+             sourceUrl: 'https://www.youtube.com/watch?v=x', tabTitle: 'YouTube', positionSec: 12, at: now },
+           { id: 's2', title: '=Formula', artist: '@Artist', album: '', art: null, links: {},
+             service: 'shazam', sourceUrl: 'https://open.spotify.com/track/2', tabTitle: 'Spotify', positionSec: 0, at: now - 1000 },
+         ] });
+         await sleep(50);
+         document.getElementById('identify-toggle').click();
+         await sleep(50);
+         const open = !document.getElementById('songs-view').hidden && document.getElementById('media-view').hidden;
+         const rows = document.querySelectorAll('.song-row').length;
+         const firstTitle = document.querySelector('.song-row .song-title')?.textContent;
+         document.querySelector('.song-row .song-more').click();
+         const marks = await (async () => {
+           const end = Date.now() + 5000;
+           const read = () => [...document.querySelectorAll('.brandmark > svg')].map((s) => {
+             const sr = s.getBoundingClientRect();
+             const gr = (s.querySelector('g') ?? s.firstElementChild ?? s).getBoundingClientRect();
+             const visible =
+               Math.min(sr.right, gr.right) > Math.max(sr.left, gr.left) &&
+               Math.min(sr.bottom, gr.bottom) > Math.max(sr.top, gr.top);
+             return { rw: Math.round(sr.width), rh: Math.round(sr.height), hw: Math.round(s.parentElement?.getBoundingClientRect().width ?? 0), visible };
+           });
+           while (Date.now() < end) {
+             if (document.querySelectorAll('.brandmark > svg').length === 4) break;
+             await sleep(50);
+           }
+           return read();
+         })();
+         const themeColors = await (async () => {
+           const root = document.documentElement;
+           const out = {};
+           for (const theme of ['light', 'dark']) {
+             root.dataset.theme = theme;
+             await sleep(30);
+             const mark = document.querySelector('.brandmark svg');
+             const row = document.querySelector('.song-row');
+             out[theme] = {
+               mark: mark ? getComputedStyle(mark).color : null,
+               row: row ? getComputedStyle(row).backgroundColor : null,
+               card: getComputedStyle(document.querySelector('.match-card') ?? row).borderColor,
+             };
+           }
+           root.dataset.theme = 'system';
+           return out;
+         })();
+         await sleep(30);
+         const actions = [...document.querySelectorAll('.song-row .song-actions .menu-item')].map((b) => b.getAttribute('aria-label') ?? b.textContent.trim());
+         document.querySelector('.song-row .song-more').click();
+         const search = document.getElementById('songs-search');
+         search.value = 'Formula';
+         search.dispatchEvent(new Event('input', { bubbles: true }));
+         await sleep(30);
+         const filtered = document.querySelectorAll('.song-row').length;
+         document.getElementById('songs-export').click();
+         const exportOpen = !document.getElementById('songs-export-menu').hidden;
+         document.getElementById('songs-export').click();
+         document.getElementById('history-clear').click();
+         const confirmShown = !document.getElementById('history-confirm').hidden;
+         document.getElementById('history-clear-no').click();
+         document.getElementById('songs-back').click();
+         const back = !document.getElementById('media-view').hidden && document.getElementById('songs-view').hidden;
+         return { open, rows, firstTitle, marks, themeColors, filtered, actions, exportOpen, confirmShown, back };
+       })()`,
+      true,
+    );
+    const songsUiOk =
+      songsUi?.open === true &&
+      songsUi.rows === 2 &&
+      songsUi.firstTitle === 'Song One' &&
+      songsUi.filtered === 1 &&
+      songsUi.actions?.includes('Copy') &&
+      songsUi.actions?.includes('Shazam') &&
+      songsUi.actions?.includes('Source') &&
+      songsUi.actions?.includes('Delete') &&
+      songsUi.marks?.length === 4 &&
+      songsUi.marks.every((m) => m.visible === true && m.rw > 20 && m.rh > 5) &&
+      new Set(songsUi.marks.map((m) => m.hw)).size === 1 &&
+      songsUi.marks[0].hw > 20 &&
+      songsUi.themeColors?.light?.mark === 'rgb(15, 16, 17)' &&
+      songsUi.themeColors?.dark?.mark === 'rgb(229, 229, 230)' &&
+      songsUi.themeColors?.light?.row !== songsUi.themeColors?.dark?.row &&
+      songsUi.exportOpen === true &&
+      songsUi.confirmShown === true &&
+      songsUi.back === true;
+    if (!songsUiOk) {
+      failed = true;
+      console.error(`FAIL  popup songs view: ${JSON.stringify(songsUi)}`);
+    } else {
+      console.log(`  ok  popup songs view: switches views, renders/filters history, row actions, export menu and clear-all confirm (marks ${JSON.stringify(songsUi.marks)})`);
+    }
+
     // boost UI in its OWN evaluate (the belt-fairness scenario runs ~16 s in
     // the page — past the default CDP timeout for a single evaluate)
     const boost = await evalIn(

@@ -427,6 +427,10 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
         tabs.delete(id);
         for (const fn of onRemoved) fn(id);
       },
+      async create({ url } = {}) {
+        const tab = addTab({ title: url ?? 'New tab', url: url ?? 'about:blank' });
+        return { ...tab };
+      },
       async sendMessage(tabId, msg) {
         // deliver to a registered fake-page listener (the manager registers
         // chrome.runtime.onMessage in its frame) AND record for assertions —

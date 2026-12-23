@@ -14,6 +14,7 @@
     <video id="m1" muted playsinline loop title="Top B"></video>
     <iframe id="primary-frame" title="Primary switch child"></iframe>
     <script type="module">
+      import { finiteDuration } from './media/finite-duration.js';
       const IS_FRAME = new URLSearchParams(location.search).has('frame');
       document.body.dataset.title = IS_FRAME
         ? 'Primary Switch Frame — local frame media'
@@ -39,6 +40,8 @@
         el.playbackRate = index === 0 ? 1 : 1.25;
         el.load();
       }
+      // blob WebM can report Infinity duration in some Chrome builds
+      await Promise.all(els.map(finiteDuration));
       if (IS_FRAME) els[0].playbackRate = 1.5;
 
       window.mcpPrimary = {
@@ -62,6 +65,7 @@
           els[index] = replacement;
           replacement.src = MEDIA_URL;
           replacement.load();
+          await finiteDuration(replacement);
           await replacement.play();
           return { title: replacement.title, rate: replacement.playbackRate };
         },

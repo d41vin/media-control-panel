@@ -37,6 +37,7 @@
     <video id="canvas-video" width="480" controls muted></video>
 
     <script type="module">
+      import { finiteDuration } from './media/finite-duration.js';
       // The same reproducible WAV construction used by the deterministic speed
       // fixture. One shared 180 s Blob keeps seeking/native-rate checks finite
       // and long enough without adding a binary artifact or generation step.
@@ -100,18 +101,26 @@
         const metadata = (el) => {
           if (el.readyState >= 1 && Number.isFinite(el.duration)) return Promise.resolve();
           return new Promise((resolve, reject) => {
-            const loaded = () => {
-              el.removeEventListener('loadedmetadata', loaded);
-              el.removeEventListener('error', failed);
-              resolve();
-            };
             const failed = () => {
               el.removeEventListener('loadedmetadata', loaded);
               el.removeEventListener('error', failed);
               reject(new Error(`metadata failed for ${el.id}: ${el.error?.code ?? 'unknown'}`));
             };
+            let started = false;
+            const loaded = () => {
+              el.removeEventListener('loadedmetadata', loaded);
+              el.removeEventListener('error', failed);
+              if (started) return;
+              started = true;
+              if (Number.isFinite(el.duration)) return resolve();
+              // some Chrome builds report Infinity for blob-backed WebM until
+              // a far seek forces the demuxer to compute the real duration
+              finiteDuration(el).then(resolve);
+            };
             el.addEventListener('loadedmetadata', loaded, { once: true });
             el.addEventListener('error', failed, { once: true });
+            // metadata may already be in (with Infinity) before this runs
+            if (el.readyState >= 1) loaded();
           });
         };
         await Promise.all([...audio, ...finiteVideos].map(metadata));

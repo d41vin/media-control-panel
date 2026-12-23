@@ -29,6 +29,10 @@ for (const rel of [
   'lib/settings.js',
   'lib/speed.js',
   'lib/manager.js',
+  'lib/identify.js',
+  'lib/signature.js',
+  'lib/providers.js',
+  'lib/pcm-worklet.js',
   'offscreen.js',
 ]) {
   const file = join(ext, rel);
@@ -256,6 +260,7 @@ const extFiles = {
   'lib/manager.js': managerSrc,
   'lib/speed.js': readFileSync(join(ext, 'lib', 'speed.js'), 'utf8'),
   'lib/settings.js': readFileSync(join(ext, 'lib', 'settings.js'), 'utf8'),
+  'lib/identify.js': readFileSync(join(ext, 'lib', 'identify.js'), 'utf8'),
   'offscreen.js': readFileSync(join(ext, 'offscreen.js'), 'utf8'),
 };
 const MESSAGE_CONTRACT = {
@@ -275,6 +280,17 @@ const MESSAGE_CONTRACT = {
   'mcp-boost-offscreen-gain': { send: ['background.js'], receive: ['offscreen.js'] },
   'mcp-boost-offscreen-muted': { send: ['background.js'], receive: ['offscreen.js'] },
   'mcp-boost-offscreen-stop': { send: ['background.js'], receive: ['offscreen.js'] },
+  'mcp-identify-offscreen-start': { send: ['background.js'], receive: ['offscreen.js'] },
+  'mcp-identify-offscreen-stop': { send: ['background.js'], receive: ['offscreen.js'] },
+  'mcp-identify-offscreen-stop-all': { send: ['background.js'], receive: ['offscreen.js'] },
+  'mcp-identify-offscreen-muted': { send: ['background.js'], receive: ['offscreen.js'] },
+  'mcp-identify-pcm': { send: ['offscreen.js'], receive: ['background.js'] },
+  'mcp-identify-result': { send: ['offscreen.js'], receive: ['background.js'] },
+  'mcp-identify-ended': { send: ['offscreen.js'], receive: ['background.js'] },
+  'mcp-identify-start': { send: ['popup.js'], receive: ['background.js'] },
+  'mcp-identify-cancel': { send: ['popup.js'], receive: ['background.js'] },
+  'mcp-identify-history-delete': { send: ['popup.js'], receive: ['background.js'] },
+  'mcp-identify-history-clear': { send: ['popup.js'], receive: ['background.js'] },
 };
 const messageSides = {};
 for (const [type, sides] of Object.entries(MESSAGE_CONTRACT)) {
@@ -306,7 +322,10 @@ for (const [f, src] of Object.entries(extFiles)) {
 const STORAGE_KEYS = {
   local: {
     speed: ['lib/speed.js'],
-    settings: ['lib/settings.js'],
+    settings: ['lib/settings.js', 'popup.js'],
+    songHistory: ['lib/identify.js'],
+    auddKey: ['lib/identify.js'],
+    identifyStatus: ['lib/identify.js'],
   },
   session: {
     speedOverrides: ['background.js', 'lib/speed.js', 'popup.js'],
@@ -317,6 +336,7 @@ const STORAGE_KEYS = {
     boosts: ['background.js', 'popup.js'],
     recent: ['background.js', 'popup.js'],
     target: ['background.js', 'popup.js'],
+    identify: ['lib/identify.js'],
   },
 };
 const declaredKeys = new Map(); // 'key' -> Set(files)

@@ -17,7 +17,7 @@ import { mkdtempSync, existsSync } from 'node:fs';
 import { assertDebugPortFree, browserName, browserPath as browserPathOf, browserVersion, cleanupBrowserRig, ensureExtension, extensionArgs } from './browser.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // the repo keeps the extension in extension/; the packaged archive has it
@@ -202,6 +202,11 @@ async function main() {
         '--no-default-browser-check',
         ...extensionArgs(EXT),
         '--autoplay-policy=no-user-gesture-required',
+        // background tabs keep their media running: the fixtures are muted
+        // video-only media, which Chrome otherwise pauses to save power
+        '--disable-background-media-suspend',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
         // new headless renders audio to real speakers — mute the browser,
         // not the elements/tabs (assertions read those states). Headed mode
         // keeps audio live so the capture pipeline is real.
@@ -244,7 +249,26 @@ async function main() {
       } catch {}
     });
     cdp = new Cdp(ws);
-    await cdp.send('ServiceWorker.enable');
+
+    // A real action popup is visible; this rig opens popup pages as background
+    // tabs, where the popup deliberately stops its 1 Hz pings. Reporting them
+    // visible keeps observation-driven readouts faithful to the real popup.
+    const forcePopupVisible = (session) =>
+      evalIn(
+        cdp,
+        session,
+        `Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+         Object.defineProperty(document, 'hidden', { value: false, configurable: true });`,
+      );
+    let serviceWorkerDomain = true;
+    try {
+      await cdp.send('ServiceWorker.enable');
+    } catch (e) {
+      // CDP domains come and go between browser versions; the restart scenario
+      // below is the only consumer and reports itself as a skip without this.
+      serviceWorkerDomain = false;
+      note(`ServiceWorker domain unavailable (${e.message}): the real worker restart check will be skipped`);
+    }
     // Chrome: load the unpacked extension now (Edge: already loaded by flags)
     const loadedId = await ensureExtension((method, params) => cdp.send(method, params), EXT);
 
@@ -927,9 +951,9 @@ async function main() {
     await evalIn(cdp, popupSession, `document.getElementById('mute-all').click()`);
     await waitFor(() => evalIn(cdp, swSession, `chrome.tabs.query({muted:true}).then(t => t.length >= 1)`));
     const muteAllLabel = await evalIn(cdp, popupSession, `document.getElementById('mute-all').textContent`);
-    muteAllLabel === 'Unmute tabs'
-      ? ok('mute-tabs works and flips to Unmute tabs')
-      : bad('mute-tabs works and flips to Unmute tabs', `label="${muteAllLabel}"`);
+    muteAllLabel === 'Unmute all'
+      ? ok('mute-tabs works and flips to Unmute all')
+      : bad('mute-tabs works and flips to Unmute all', `label="${muteAllLabel}"`);
     await evalIn(cdp, popupSession, `document.getElementById('mute-all').click()`);
     await waitFor(() => evalIn(cdp, swSession, `chrome.tabs.query({muted:true}).then(t => t.length === 0)`));
     ok('unmute-all restores tabs');
@@ -1002,6 +1026,7 @@ async function main() {
     });
     popup2 = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
     popupSession2 = (await cdp.send('Target.attachToTarget', { targetId: popup2.targetId, flatten: true })).sessionId;
+    await forcePopupVisible(popupSession2);
     // Exact restored-card readiness: an attached target or an initially empty
     // popup says nothing about the persisted B override having been applied.
     await waitFor(() =>
@@ -1011,6 +1036,7 @@ async function main() {
         `[...document.querySelectorAll('.row')].findIndex(r => (r.querySelector('.rate-readout').textContent || '').startsWith('3.00')) >= 0`,
       ),
     ).catch(() => null);
+    await forcePopupVisible(popupSession2); // after the popup document loaded
     const reopenedRow = await evalIn(
       cdp,
       popupSession2,
@@ -1260,6 +1286,7 @@ async function main() {
         `[...document.querySelectorAll('.row')].some(r => r.querySelector('.t-title').textContent.includes('Volume Sync'))`,
       ),
     );
+    await forcePopupVisible(popupSession2); // the reload replaced the document
     const volSyncRow = `[...document.querySelectorAll('.row')].find(r => r.querySelector('.t-title').textContent.includes('Volume Sync'))`;
     await evalIn(cdp, popupSession2, `(${volSyncRow}).querySelector('.vol-btn').click()`);
     await evalIn(
@@ -1461,6 +1488,14 @@ async function main() {
     // generic two-way speed sync on the event-driven fixture: the site's own
     // rate choice is displayed exactly, and an extension step reaches the
     // site's readout through the standard ratechange event
+    // (an earlier section can leave a page override here, and a 1.00× override
+    // would pin the element and hide the site's own rate change)
+    await evalIn(
+      cdp,
+      popupSession2,
+      `(() => { const b = (${volSyncRow}).querySelector('.rate-reset'); if (b && !b.hidden) b.click(); })()`,
+    );
+    await sleep(300);
     await evalIn(cdp, volSyncSession, `mcpVolume.setSiteRate(1.1)`);
     const siteSpeedShown = await waitFor(
       () => evalIn(cdp, popupSession2, `(${volSyncRow}).querySelector('.rate-readout').textContent === '1.10×'`),
@@ -2255,10 +2290,11 @@ async function main() {
     const panelOpen = await evalIn(
       cdp,
       popupSession2,
-      `document.getElementById('settings').classList.contains('open') &&
-       document.getElementById('settings-toggle').getAttribute('aria-expanded') === 'true'`,
+      `!document.getElementById('settings').hidden &&
+       document.getElementById('settings-toggle').getAttribute('aria-expanded') === 'true' &&
+       document.getElementById('media-view').hidden`,
     );
-    panelOpen ? ok('settings panel opens from the header') : bad('settings panel opens from the header', 'panel not open');
+    panelOpen ? ok('settings view opens from the header') : bad('settings view opens from the header', 'panel not open');
 
     // --- appearance: System / Light / Dark, applied and persisted ----------------
     const defaultTheme = await evalIn(
@@ -2281,11 +2317,8 @@ async function main() {
            return {
              attr: document.documentElement.dataset.theme,
              stored: s.settings?.theme,
-             paper: getComputedStyle(document.documentElement).getPropertyValue('--paper').trim(),
-             card: getComputedStyle(document.documentElement).getPropertyValue('--card').trim(),
              htmlBg: getComputedStyle(document.documentElement).backgroundColor,
              bodyBg: getComputedStyle(document.body).backgroundColor,
-             bodyRadius: getComputedStyle(document.body).borderRadius,
              cardRadius: document.querySelector('.row .card') ? getComputedStyle(document.querySelector('.row .card')).borderRadius : null,
              disabledColor: prev ? getComputedStyle(prev).color : null,
              warnColor: getComputedStyle(document.querySelector('.row .boost-warn')).color,
@@ -2296,18 +2329,17 @@ async function main() {
       );
     };
     const lightTheme = await setTheme('light');
-    lightTheme.attr === 'light' && lightTheme.stored === 'light' && lightTheme.paper === '#ffffff' &&
-    lightTheme.card === '#ffffff' && lightTheme.disabledColor === 'rgb(181, 181, 181)' && lightTheme.checked === 'true' &&
-    lightTheme.htmlBg === 'rgb(255, 255, 255)' && lightTheme.bodyBg === lightTheme.htmlBg &&
-    lightTheme.bodyRadius === '14px' && lightTheme.cardRadius === '12px'
+    lightTheme.attr === 'light' && lightTheme.stored === 'light' &&
+    lightTheme.htmlBg === 'rgb(247, 248, 248)' && lightTheme.bodyBg === lightTheme.htmlBg &&
+    lightTheme.disabledColor === 'rgb(138, 143, 152)' && lightTheme.warnColor === 'rgb(98, 102, 109)' &&
+    lightTheme.checked === 'true' && lightTheme.cardRadius === '12px'
       ? ok('Light applies to the stage, cards and disabled controls (persisted); frame gap-free, inner surface rounded')
       : bad('Light applies to the stage, cards and disabled controls (persisted); frame gap-free, inner surface rounded', JSON.stringify(lightTheme));
     const darkTheme = await setTheme('dark');
-    darkTheme.attr === 'dark' && darkTheme.stored === 'dark' && darkTheme.paper === '#141414' &&
-    darkTheme.card === '#1b1b1b' && darkTheme.disabledColor === 'rgb(90, 90, 90)' &&
-    darkTheme.warnColor === 'rgb(154, 154, 154)' && darkTheme.checked === 'true' &&
-    darkTheme.htmlBg === 'rgb(20, 20, 20)' && darkTheme.bodyBg === darkTheme.htmlBg &&
-    darkTheme.bodyRadius === '14px' && darkTheme.cardRadius === '12px'
+    darkTheme.attr === 'dark' && darkTheme.stored === 'dark' &&
+    darkTheme.htmlBg === 'rgb(8, 9, 10)' && darkTheme.bodyBg === darkTheme.htmlBg &&
+    darkTheme.disabledColor === 'rgb(98, 102, 109)' && darkTheme.warnColor === 'rgb(138, 143, 152)' &&
+    darkTheme.checked === 'true' && darkTheme.cardRadius === '12px'
       ? ok('Dark applies to the stage, cards, popovers and disabled controls (persisted); frame gap-free, inner surface rounded')
       : bad('Dark applies to the stage, cards, popovers and disabled controls (persisted); frame gap-free, inner surface rounded', JSON.stringify(darkTheme));
     const systemTheme = await setTheme('system');
@@ -2351,12 +2383,12 @@ async function main() {
          return {
            attr: document.documentElement.dataset.theme,
            stored: s.settings?.theme,
-           paper: getComputedStyle(document.documentElement).getPropertyValue('--paper').trim(),
+           htmlBg: getComputedStyle(document.documentElement).backgroundColor,
          };
        })()`,
       true,
     );
-    reopenedTheme.attr === 'dark' && reopenedTheme.stored === 'dark' && reopenedTheme.paper === '#141414'
+    reopenedTheme.attr === 'dark' && reopenedTheme.stored === 'dark' && reopenedTheme.htmlBg === 'rgb(8, 9, 10)'
       ? ok('Dark preference survives popup close/reopen')
       : bad('Dark preference survives popup close/reopen', JSON.stringify(reopenedTheme));
     // return to the default so the rest of the run is appearance-neutral
@@ -3107,11 +3139,14 @@ async function main() {
         true,
         `mutation-discovery ${action} probe`,
       );
+      // A module worker cannot dynamic-import() by spec; the manager is
+      // self-contained, so its source is injected from Node instead.
+      const managerSource = (await import(pathToFileURL(join(EXT, 'lib', 'manager.js')).href)).installSpeedManager.toString();
       const installed = await evalIn(
         cdp,
         swSession,
         `(async () => {
-           const { installSpeedManager } = await import('./lib/manager.js');
+           const installSpeedManager = __MCP_MANAGER_SOURCE__;
            await chrome.scripting.executeScript({
              target: { tabId: ${discoveryTabId}, frameIds: [0] },
              func: () => {
@@ -3142,7 +3177,7 @@ async function main() {
              args: [{ rate: 2, adoptForeign: true, rev: 1 }],
            });
            return results[0]?.result ?? null;
-         })()`,
+         })()`.replace('__MCP_MANAGER_SOURCE__', () => managerSource),
         true,
         'install instrumented mutation-discovery manager',
       );
@@ -3252,6 +3287,9 @@ async function main() {
         url: `http://127.0.0.1:${SERVE_PORT}/test/primary-switch.html`,
       });
       const primarySession = (await cdp.send('Target.attachToTarget', { targetId: primaryTarget.targetId, flatten: true })).sessionId;
+      // keep the fixture in the foreground: Chrome pauses video-only media in
+      // background tabs to save power, which would leave both videos paused
+      await cdp.send('Target.activateTarget', { targetId: primaryTarget.targetId });
       await waitSync(() =>
         evalIn(
           cdp, primarySession,
@@ -3272,11 +3310,13 @@ async function main() {
       );
       await seedRecent(primaryTabId);
       await evalIn(cdp, primarySession, `mcpPrimary.only(0)`, true);
-      const primaryPopup = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html` });
+      const primaryPopup = await cdp.send('Target.createTarget', { url: `chrome-extension://${extId}/popup.html`, background: true });
       const primaryPopupSession = (await cdp.send('Target.attachToTarget', { targetId: primaryPopup.targetId, flatten: true })).sessionId;
+      await forcePopupVisible(primaryPopupSession);
       const primaryRow = (title, inner = 'true') =>
         `(function(){ const r=[...document.querySelectorAll('.row')].find(x => x.querySelector('.t-title').textContent === ${JSON.stringify(title)}); return r ? (${inner}) : null; })()`;
       await waitSync(() => evalIn(cdp, primaryPopupSession, primaryRow('Top A')));
+      await forcePopupVisible(primaryPopupSession); // after the popup document loaded
       await evalIn(cdp, primaryPopupSession, primaryRow('Top A', `r.querySelector('.vol-btn').click()`));
 
       // Same-frame A→B: title, time/rate and controls must leave A together.
@@ -3388,6 +3428,7 @@ async function main() {
     let restartPage = null;
     let restartPopup = null;
     try {
+      if (!serviceWorkerDomain) throw new Error('SKIP: the ServiceWorker CDP domain is unavailable in this browser build');
       // Use a freshly resolved lifecycle session rather than assuming the
       // suite's original worker generation is still current after many tests.
       const restartWorkerUrl = `chrome-extension://${extId}/background.js`;
@@ -3668,7 +3709,11 @@ async function main() {
       ok('real worker restart: post-wake page command advances revision and reset applies current global 1.75× without stale rollback');
     } catch (e) {
       note(`real-worker restart failure stack: ${e.stack ?? e.message}`);
-      bad('real service-worker restart lifecycle completed', e.message);
+      if (String(e.message).startsWith('SKIP:')) {
+        skip('real service-worker restart lifecycle completed', String(e.message).slice(5).trim());
+      } else {
+        bad('real service-worker restart lifecycle completed', e.message);
+      }
     } finally {
       for (const target of [restartPopup, restartPage]) {
         if (target) await cdp.send('Target.closeTarget', { targetId: target.targetId }).catch((e) => note(`restart fixture close: ${e.message}`));

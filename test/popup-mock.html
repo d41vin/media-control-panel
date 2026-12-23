@@ -58,76 +58,164 @@
   <div class="popup-frame" id="popup-frame">
     <header class="header">
       <h1 class="wordmark"><svg class="mark" viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="3.5"/><path d="M4 4.5v7M8 6.5v3M12 7.5v1"/></svg>Media Control</h1>
-      <button id="settings-toggle" class="icon-btn gear" type="button" title="Settings" aria-expanded="false" aria-controls="settings">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10.14 5.05 L10.50 2.52 L13.50 2.52 L13.86 5.05 L15.60 5.76 L17.64 4.23 L19.77 6.36 L18.24 8.40 L18.95 10.14 L21.48 10.50 L21.48 13.50 L18.95 13.86 L18.24 15.60 L19.77 17.64 L17.64 19.77 L15.60 18.24 L13.86 18.95 L13.50 21.48 L10.50 21.48 L10.14 18.95 L8.40 18.24 L6.36 19.77 L4.23 17.64 L5.76 15.60 L5.05 13.86 L2.52 13.50 L2.52 10.50 L5.05 10.14 L5.76 8.40 L4.23 6.36 L6.36 4.23 L8.40 5.76Z"/><circle cx="12" cy="12" r="2.75"/></g></svg>
-      </button>
+      <div class="header-tools">
+        <button id="identify-toggle" class="icon-btn identify" type="button" title="Identify song" aria-label="Identify song" aria-expanded="false" aria-controls="songs-view">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v12M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0M20 15a3 3 0 1 1-6 0 3 3 0 0 1 6 0"/></g></svg>
+        </button>
+        <button id="settings-toggle" class="icon-btn gear" type="button" title="Settings" aria-expanded="false" aria-controls="settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10.14 5.05 L10.50 2.52 L13.50 2.52 L13.86 5.05 L15.60 5.76 L17.64 4.23 L19.77 6.36 L18.24 8.40 L18.95 10.14 L21.48 10.50 L21.48 13.50 L18.95 13.86 L18.24 15.60 L19.77 17.64 L17.64 19.77 L15.60 18.24 L13.86 18.95 L13.50 21.48 L10.50 21.48 L10.14 18.95 L8.40 18.24 L6.36 19.77 L4.23 17.64 L5.76 15.60 L5.05 13.86 L2.52 13.50 L2.52 10.50 L5.05 10.14 L5.76 8.40 L4.23 6.36 L6.36 4.23 L8.40 5.76Z"/><circle cx="12" cy="12" r="2.75"/></g></svg>
+        </button>
+      </div>
     </header>
 
-    <nav class="commandbar" aria-label="Playback controls">
-      <div class="speed-group">
-        <span class="nav-label" title="Global speed — the default rate for tabs that inherit it; a card's own stepper overrides it for that page">Speed</span>
-        <span id="gspeed-note" class="speedbar-note" hidden></span>
-        <div class="speedbar-cluster">
-          <div class="stepper">
-            <button id="gspeed-dec" class="step-btn" type="button" title="Decrease global speed by 0.25&times;" aria-label="Decrease global speed"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 12h12"/></g></svg></button>
-            <span id="gspeed-value" class="speedbar-value" aria-live="polite">1.00&times;</span>
-            <button id="gspeed-inc" class="step-btn" type="button" title="Increase global speed by 0.25&times;" aria-label="Increase global speed"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v12M6 12h12"/></g></svg></button>
+    <div id="media-view" class="view media-view">
+      <nav class="commandbar" aria-label="Playback controls">
+        <div class="speed-group">
+          <span class="nav-label" title="Global speed — the default rate for tabs that inherit it; a card's own stepper overrides it for that page">Speed</span>
+          <span id="gspeed-note" class="speedbar-note" hidden></span>
+          <div class="speedbar-cluster">
+            <div class="stepper">
+              <button id="gspeed-dec" class="step-btn" type="button" title="Decrease global speed by 0.25&times;" aria-label="Decrease global speed"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 12h12"/></g></svg></button>
+              <span id="gspeed-value" class="speedbar-value" aria-live="polite">1.00&times;</span>
+              <button id="gspeed-inc" class="step-btn" type="button" title="Increase global speed by 0.25&times;" aria-label="Increase global speed"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v12M6 12h12"/></g></svg></button>
+            </div>
+            <button id="gspeed-reset" class="step-btn reset" type="button" title="Reset global speed to 1.00&times;" aria-label="Reset global speed to 1.00&times;"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9"/><path d="M4.5 4v5h5"/></g></svg></button>
           </div>
-          <button id="gspeed-reset" class="step-btn reset" type="button" title="Reset global speed to 1.00&times;" aria-label="Reset global speed to 1.00&times;"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9"/><path d="M4.5 4v5h5"/></g></svg></button>
         </div>
-      </div>
-      <div class="header-actions">
-        <button id="pause-all" class="text-btn" type="button" title="Pause media in every tab">Pause all</button>
-        <button id="mute-all" class="text-btn" type="button" title="Mute or unmute browser tab audio for every listed tab">Mute all</button>
-      </div>
-    </nav>
+        <div class="header-actions">
+          <button id="pause-all" class="text-btn" type="button" title="Pause media in every tab">Pause all</button>
+          <button id="mute-all" class="text-btn" type="button" title="Mute or unmute browser tab audio for every listed tab">Mute all</button>
+        </div>
+      </nav>
 
-  <section id="settings" class="settings" inert>
-    <div class="settings-inner">
-      <div class="setting">
-        <div class="setting-text">
-          <span id="set-theme-label" class="setting-label">Appearance</span>
-          <p>System follows your browser's theme.</p>
-        </div>
-        <div class="segmented" role="radiogroup" aria-labelledby="set-theme-label">
-          <button type="button" class="seg" data-theme-value="system" role="radio" aria-checked="true">System</button>
-          <button type="button" class="seg" data-theme-value="light" role="radio" aria-checked="false">Light</button>
-          <button type="button" class="seg" data-theme-value="dark" role="radio" aria-checked="false">Dark</button>
-        </div>
+      <ul id="list" class="list" aria-label="Tabs playing media"></ul>
+
+      <div id="empty" class="empty">
+        <div class="empty-mark" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M4 4.5v7M8 6.5v3M12 7.5v1"/></svg></div>
+        <p class="empty-label">Nothing playing</p>
+        <p class="empty-hint">Start a video or song in any tab&nbsp;&mdash; it appears here.</p>
       </div>
-      <div class="setting">
-        <div class="setting-text">
-          <label for="set-autopause">Auto-pause on open</label>
-          <p>Pauses every playing tab when the popup opens.</p>
-        </div>
-        <input type="checkbox" id="set-autopause" class="switch" />
-      </div>
-      <div class="setting">
-        <div class="setting-text">
-          <label for="set-badge">Playing-count badge</label>
-          <p>Toolbar icon shows how many tabs are making sound.</p>
-        </div>
-        <input type="checkbox" id="set-badge" class="switch" />
-      </div>
-      <div class="setting">
-        <div class="setting-text">
-          <label for="set-recent">Recently playing</label>
-          <p>Paused media tabs stay listed for this browser session.</p>
-        </div>
-        <input type="checkbox" id="set-recent" class="switch" />
-      </div>
-      <p id="settings-shortcuts" class="settings-shortcuts"></p>
-      <p class="settings-note">Settings are stored on this device only.</p>
     </div>
-  </section>
 
-    <ul id="list" class="list" aria-label="Tabs playing media"></ul>
+    <section id="songs-view" class="view songs-view" hidden aria-label="Song identification">
+      <div class="view-head">
+        <button id="songs-back" class="icon-btn back" type="button" aria-label="Back" title="Back"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></g></svg></button>
+        <h2 class="view-title">Songs</h2>
+      </div>
+      <div class="songs-scroll">
+        <div id="songs-listen" class="songs-listen"></div>
+        <div id="songs-results" class="songs-results"></div>
+          <div class="history-head">
+          <h3 class="history-title">History</h3>
+          <label class="search-wrap">
+            <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></g></svg>
+            <input id="songs-search" class="search" type="search" placeholder="Search" aria-label="Search songs" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="export-wrap">
+            <button id="songs-export" class="text-btn" type="button" aria-expanded="false" aria-controls="songs-export-menu">Export</button>
+            <div id="songs-export-menu" class="export-menu" hidden>
+              <button class="menu-item export-csv" type="button">Export as CSV</button>
+              <button class="menu-item export-json" type="button">Export as JSON</button>
+              <button class="menu-item export-text" type="button">Copy as text</button>
+            </div>
+          </div>
+        </div>
+        <ul id="history-list" class="history-list" aria-label="Song history"></ul>
+        <div id="history-empty" class="history-empty">No songs yet</div>
+        <div class="history-foot">
+          <button id="history-clear" class="text-btn danger" type="button">Clear all</button>
+          <span id="history-confirm" class="history-confirm" hidden>
+            <span class="history-confirm-text">Clear all songs?</span>
+            <button id="history-clear-yes" class="text-btn danger" type="button">Clear</button>
+            <button id="history-clear-no" class="text-btn" type="button">Cancel</button>
+          </span>
+        </div>
+      </div>
+    </section>
 
-    <div id="empty" class="empty">
-      <div class="empty-mark" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M4 4.5v7M8 6.5v3M12 7.5v1"/></svg></div>
-      <p class="empty-label">Nothing playing</p>
-      <p class="empty-hint">Start a video or song in any tab&nbsp;&mdash; it appears here.</p>
-    </div>
+    <section id="settings" class="view settings-view" hidden aria-label="Settings">
+      <div class="view-head">
+        <button id="settings-back" class="icon-btn back" type="button" aria-label="Back" title="Back"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></g></svg></button>
+        <h2 class="view-title">Settings</h2>
+      </div>
+      <div class="settings-scroll">
+        <h3 class="group-title">General</h3>
+        <div class="settings-inner">
+          <div class="setting">
+            <div class="setting-text">
+              <span id="set-theme-label" class="setting-label">Appearance</span>
+              <p>System follows your browser's theme.</p>
+            </div>
+            <div class="segmented" role="radiogroup" aria-labelledby="set-theme-label">
+              <button type="button" class="seg" data-theme-value="system" role="radio" aria-checked="true">System</button>
+              <button type="button" class="seg" data-theme-value="light" role="radio" aria-checked="false">Light</button>
+              <button type="button" class="seg" data-theme-value="dark" role="radio" aria-checked="false">Dark</button>
+            </div>
+          </div>
+          <div class="setting">
+            <div class="setting-text">
+              <label for="set-autopause">Auto-pause on open</label>
+              <p>Pauses every playing tab when the popup opens.</p>
+            </div>
+            <input type="checkbox" id="set-autopause" class="switch" />
+          </div>
+          <div class="setting">
+            <div class="setting-text">
+              <label for="set-badge">Playing-count badge</label>
+              <p>Toolbar icon shows how many tabs are making sound.</p>
+            </div>
+            <input type="checkbox" id="set-badge" class="switch" />
+          </div>
+          <div class="setting">
+            <div class="setting-text">
+              <label for="set-recent">Recently playing</label>
+              <p>Paused media tabs stay listed for this browser session.</p>
+            </div>
+            <input type="checkbox" id="set-recent" class="switch" />
+          </div>
+          <p id="settings-shortcuts" class="settings-shortcuts"></p>
+        </div>
+        <h3 class="group-title">Song identification</h3>
+        <div class="settings-inner">
+          <div class="setting">
+            <div class="setting-text">
+              <span id="set-service-label" class="setting-label">Service</span>
+              <p>Shazam is unofficial and may stop working; AudD is official and needs a key.</p>
+            </div>
+            <div class="segmented" role="radiogroup" aria-labelledby="set-service-label">
+              <button type="button" class="seg" data-service-value="shazam" role="radio" aria-checked="true">Shazam</button>
+              <button type="button" class="seg" data-service-value="audd" role="radio" aria-checked="false">AudD</button>
+            </div>
+          </div>
+          <div class="setting setting-stack">
+            <div class="setting-text">
+              <label for="audd-key">AudD API key</label>
+              <p>Stored on this device only. Get one at <button type="button" class="link-btn" data-open="https://dashboard.audd.io">dashboard.audd.io</button>.</p>
+            </div>
+            <div class="key-row">
+              <input id="audd-key" class="key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Not set" aria-label="AudD API key" />
+              <button id="audd-save" class="text-btn" type="button">Save</button>
+              <button id="audd-remove" class="text-btn danger" type="button" hidden>Remove</button>
+            </div>
+          </div>
+          <div class="setting">
+            <div class="setting-text">
+              <span class="setting-label">Status</span>
+              <p id="identify-status">No identification yet.</p>
+            </div>
+            <button id="identify-test" class="text-btn" type="button">Test</button>
+          </div>
+          <div class="setting">
+            <div class="setting-text">
+              <span class="setting-label">Shortcut</span>
+              <p>Identifies the current tab without opening the popup.</p>
+            </div>
+            <kbd>Alt+Shift+I</kbd>
+          </div>
+        </div>
+        <p class="settings-note">Settings are stored on this device only. Identified songs stay in this browser profile until you clear them.</p>
+      </div>
+    </section>
   </div>
 
   <div class="controls">
