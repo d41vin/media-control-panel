@@ -27,6 +27,16 @@ import { pagePause, pageProbe, pageToggle } from './lib/page.js';
 import { adapterFor } from './lib/adapters.js';
 import { installSpeedManager } from './lib/manager.js';
 import { loadSettings } from './lib/settings.js';
+import { makeSignature } from './lib/signature.js';
+import { recognize } from './lib/providers.js';
+import {
+  AUDD_KEY,
+  AUDD_ATTEMPTS,
+  HISTORY_KEY,
+  IDENTIFY_ATTEMPTS,
+  IDENTIFY_KEY,
+  addHistoryEntry,
+} from './lib/identify.js';
 import {
   BOOST_ERROR_CLEAR_MS,
   BOOST_MAX,
@@ -52,6 +62,12 @@ async function updateBadge() {
         lastCount = 0;
         await chrome.action.setBadgeText({ text: '' });
       }
+      return;
+    }
+    if ([...identifyRuns.values()].some((r) => !r.settled)) {
+      // identification owns the badge while it listens
+      await chrome.action.setBadgeText({ text: '…' });
+      lastCount = -1; // force the playing count to be re-written afterwards
       return;
     }
     const n = (await chrome.tabs.query({ audible: true })).length;
@@ -115,6 +131,7 @@ async function refreshSettings() {
   const badgeChanged = s.badge !== badgeEnabled;
   badgeEnabled = s.badge;
   recentEnabled = s.recentTabs;
+  identifyService = s.identifyService === 'audd' ? 'audd' : 'shazam';
   if (!s.recentTabs) void chrome.storage.session.remove('recent').catch(() => {});
   if (badgeChanged) void updateBadge();
 }
@@ -745,14 +762,14 @@ async function ensureOffscreen() {
     // would silently kill the pipeline while a boosted tab is merely paused.
     reasons: ['USER_MEDIA'],
     justification:
-      'Volume boost: consume the captured tab-audio stream and process it locally with a Web Audio gain node. No recording, no network.',
+      'Audio processing: tab volume boost (local Web Audio gain) and song identification (a short in-memory PCM tap; only the derived fingerprint is sent to the identification service you choose).',
   });
 }
 
 async function closeOffscreenIfIdle() {
-  // error entries are not pipelines: only a pending start or an active chain
-  // keeps the document alive
-  const busy = Object.values(boosts).some((b) => b && b.state !== 'error');
+  // error entries are not pipelines: only a pending start, an active chain or
+  // a running identification keeps the document alive
+  const busy = Object.values(boosts).some((b) => b && b.state !== 'error') || identifyRuns.size > 0;
   if (busy) return;
   try {
     const contexts = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
@@ -881,6 +898,422 @@ async function syncBoostMute(tabId) {
   await sendBoostMute(tabId, boosts[tabId]?.muted === true);
 }
 
+// --- song identification -----------------------------------------------------------
+//
+// State ownership:
+//   - the in-memory run (this worker) owns capture and the service call;
+//   - storage.session 'identify' mirrors it for the popup, which may close at
+//     any moment, so reopening shows progress or the result;
+//   - storage.local 'songHistory' is the durable result list (newest first,
+//     1000 max, deduped per tab+song within 10 minutes);
+//   - storage.local 'auddKey' holds the AudD token (never logged, exported or
+//     committed) and 'identifyStatus' the last service outcome.
+//
+// Capture is current-tab only (the activeTab rule of boost B1). A boosted tab's
+// existing chain stream is tapped instead of requesting a second capture.
+// Boost always wins: starting one cancels an identification and waits for its
+// tracks to be released first. Attempts run over the same growing buffer at
+// 4/8/12 s and stop at the first match; AudD gets one attempt only because it
+// charges per request.
+
+const identifyRuns = new Map(); // tabId -> run
+let identifyReqSeq = 0;
+let identifyService = 'shazam'; // settings mirror (refreshSettings)
+
+let identifyMirror = {}; // storage.session 'identify' as this worker last wrote it
+let identifyMirrorChain = Promise.resolve();
+let identifyStateReady = null;
+
+/**
+ * Load the session mirror once per worker life. A fresh worker owns no runs,
+ * so anything still marked listening/matching is stale by definition and
+ * converges to an honest interrupted result.
+ */
+function ensureIdentifyState() {
+  if (!identifyStateReady) {
+    identifyStateReady = (async () => {
+      try {
+        const { identify } = await chrome.storage.session.get(IDENTIFY_KEY);
+        identifyMirror = identify && typeof identify === 'object' ? identify : {};
+      } catch {
+        identifyMirror = {};
+      }
+      let changed = false;
+      for (const [id, entry] of Object.entries(identifyMirror)) {
+        if (entry && (entry.state === 'listening' || entry.state === 'matching')) {
+          identifyMirror[id] = {
+            ...entry,
+            state: 'interrupted',
+            error: 'Identification was interrupted',
+            updatedAt: Date.now(),
+          };
+          changed = true;
+        }
+      }
+      if (changed) await chrome.storage.session.set({ identify: identifyMirror }).catch(() => {});
+    })().catch(() => {
+      identifyStateReady = null; // retry on the next event
+    });
+  }
+  return identifyStateReady;
+}
+
+function queueIdentifyMirror(fn) {
+  const next = identifyMirrorChain.then(async () => {
+    await ensureIdentifyState();
+    identifyMirror = fn({ ...identifyMirror }) ?? identifyMirror;
+    try {
+      await chrome.storage.session.set({ identify: identifyMirror });
+    } catch {
+      // storage unavailable: the popup misses progress this worker life
+    }
+  });
+  identifyMirrorChain = next.catch(() => {});
+  return next;
+}
+
+function mirrorRun(run) {
+  const entry = {
+    reqId: run.reqId,
+    state: run.phase,
+    capturedSec: Math.min(IDENTIFY_ATTEMPTS.at(-1), Math.floor(run.total / 16000)),
+    targetSec: IDENTIFY_ATTEMPTS.at(-1),
+    service: run.service,
+    tabTitle: run.tabTitle,
+    sourceUrl: run.sourceUrl,
+    startedAt: run.startedAt,
+    updatedAt: Date.now(),
+  };
+  if (run.match) entry.match = run.match;
+  if (run.error) entry.error = run.error;
+  if (run.errorDetails) entry.errorDetails = run.errorDetails;
+  return queueIdentifyMirror((map) => {
+    map[run.tabId] = entry;
+    return map;
+  });
+}
+
+function identifySamples(run) {
+  const out = new Int16Array(run.total);
+  let at = 0;
+  for (const chunk of run.chunks) {
+    out.set(chunk, at);
+    at += chunk.length;
+  }
+  return out;
+}
+
+// History is read-modify-write from unsynchronized runs: one chain serializes
+// every mutation, exactly like the recent-tabs list.
+let historyChain = Promise.resolve();
+function mutateHistory(fn) {
+  const next = historyChain.then(async () => {
+    let current = [];
+    try {
+      current = (await chrome.storage.local.get(HISTORY_KEY))[HISTORY_KEY] ?? [];
+    } catch {
+      // storage unavailable: nothing durable to update
+    }
+    const result = fn(Array.isArray(current) ? current : []);
+    if (result === undefined) return;
+    try {
+      await chrome.storage.local.set({ [HISTORY_KEY]: result });
+    } catch {
+      // storage unavailable: the result is still shown from session state
+    }
+  });
+  historyChain = next.catch(() => {});
+  return next;
+}
+
+async function loadAuddKey() {
+  try {
+    const { auddKey } = await chrome.storage.local.get(AUDD_KEY);
+    return typeof auddKey === 'string' ? auddKey : '';
+  } catch {
+    return '';
+  }
+}
+
+async function writeIdentifyStatus(ok, service, text) {
+  try {
+    await chrome.storage.local.set({ identifyStatus: { ok, service, text, at: Date.now() } });
+  } catch {
+    // storage unavailable; the result still reaches the popup via session state
+  }
+}
+
+/** The primary media element's position, best effort (history metadata). */
+async function identifyPosition(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: pageProbe });
+    const frames = results.filter((r) => r.result?.elements?.length).map((r) => r.result);
+    if (!frames.length) return null;
+    const elements = frames.flatMap((f) => f.elements);
+    const element = elements.find((e) => e.playing) ?? elements[0];
+    return element && Number.isFinite(element.currentTime) ? Math.round(element.currentTime) : null;
+  } catch {
+    return null; // uninjectable tab: position is optional
+  }
+}
+
+async function recordIdentifyMatch(run, match) {
+  const positionSec = await identifyPosition(run.tabId);
+  await mutateHistory((history) =>
+    addHistoryEntry(history, {
+      title: match.title,
+      artist: match.artist,
+      album: match.album,
+      art: match.art,
+      links: match.links ?? {},
+      service: run.service,
+      sourceUrl: run.sourceUrl,
+      tabTitle: run.tabTitle,
+      positionSec,
+      at: Date.now(),
+    }),
+  );
+}
+
+function newIdentifyRun(tab, service) {
+  const run = {
+    tabId: tab.id,
+    reqId: ++identifyReqSeq,
+    service,
+    tabTitle: tab.title ?? '',
+    sourceUrl: tab.url ?? '',
+    startedAt: Date.now(),
+    tabMuted: tab.mutedInfo?.muted === true,
+    phase: 'listening',
+    chunks: [],
+    total: 0,
+    attempt: 0,
+    trying: false,
+    settled: false,
+    cancelled: false,
+    match: null,
+    error: null,
+    errorDetails: null,
+    lastMirrorSec: -1,
+    timer: undefined,
+    finished: null,
+  };
+  run.done = new Promise((resolve) => {
+    run.settle = resolve;
+  });
+  return run;
+}
+
+function finishIdentifyRun(run, { phase, error = null, errorDetails = null, match = null } = {}) {
+  if (run.settled) return;
+  run.settled = true;
+  run.phase = phase;
+  if (error) run.error = error;
+  if (errorDetails) run.errorDetails = errorDetails;
+  if (match) run.match = match;
+  if (run.timer !== undefined) clearTimeout(run.timer);
+  run.settle();
+}
+
+async function showIdentifyingBadge() {
+  lastCount = -1;
+  await updateBadge();
+}
+
+async function driveIdentify(run, tab) {
+  const attempts = run.service === 'audd' ? AUDD_ATTEMPTS : IDENTIFY_ATTEMPTS;
+  const maxSec = attempts.at(-1);
+  run.timer = setTimeout(
+    () => finishIdentifyRun(run, { phase: 'capture-error', error: 'Capture timed out' }),
+    (maxSec + 15) * 1000,
+  );
+  try {
+    await ensureIdentifyState();
+    await ensureBoostState(); // boosted tab? the in-memory map may be cold
+    void mirrorRun(run);
+    await showIdentifyingBadge();
+    if (run.service === 'audd' && !(await loadAuddKey())) {
+      finishIdentifyRun(run, {
+        phase: 'service-error',
+        error: 'Service not responding',
+        errorDetails: 'AudD needs an API key (Settings → Song identification)',
+      });
+      return;
+    }
+    await withOffscreenGate(ensureOffscreen);
+    if (run.cancelled) return;
+    const boosted = boosts[tab.id]?.state === 'active';
+    if (boosted) {
+      // tap the existing chain: no second capture, boost graph untouched
+      await chrome.runtime.sendMessage({
+        type: 'mcp-identify-offscreen-start',
+        tabId: tab.id,
+        reqId: run.reqId,
+        boosted: true,
+      });
+    } else {
+      // the popup click / shortcut invocation is the activeTab grant tabCapture needs
+      const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
+      if (run.cancelled) return;
+      await chrome.runtime.sendMessage({
+        type: 'mcp-identify-offscreen-start',
+        tabId: tab.id,
+        reqId: run.reqId,
+        streamId,
+        boosted: false,
+        muted: tab.mutedInfo?.muted === true,
+      });
+    }
+    await run.done;
+  } catch (e) {
+    finishIdentifyRun(run, { phase: 'capture-error', error: String(e?.message ?? e) });
+    await run.done;
+  } finally {
+    if (run.timer !== undefined) clearTimeout(run.timer);
+    await chrome.runtime.sendMessage({ type: 'mcp-identify-offscreen-stop', tabId: run.tabId, reqId: run.reqId }).catch(() => {});
+    await run.historyWrite?.catch(() => {});
+    // the run must leave the map BEFORE the idle check, or the document it
+    // was keeping alive could never be released
+    if (identifyRuns.get(run.tabId) === run) identifyRuns.delete(run.tabId);
+    await withOffscreenGate(closeOffscreenIfIdle);
+    // Chrome can revert a tab mute while the tab is captured: put it back
+    // unless a boost (which owns its own mute rules) took over the tab.
+    if (run.tabMuted) {
+      try {
+        const cur = await chrome.tabs.get(run.tabId);
+        if (cur?.mutedInfo?.muted === false && !boosts[run.tabId]) {
+          await chrome.tabs.update(run.tabId, { muted: true });
+        }
+      } catch {
+        // tab gone
+      }
+    }
+    void mirrorRun(run);
+    await updateBadge();
+  }
+}
+
+function startIdentifyRun(tab, service = identifyService) {
+  if (identifyRuns.has(tab.id)) cancelIdentifyRun(tab.id);
+  const run = newIdentifyRun(tab, service === 'audd' ? 'audd' : 'shazam');
+  identifyRuns.set(tab.id, run);
+  run.finished = driveIdentify(run, tab);
+  return run;
+}
+
+function cancelIdentifyRun(tabId) {
+  const run = identifyRuns.get(tabId);
+  if (!run) return null;
+  run.cancelled = true;
+  finishIdentifyRun(run, { phase: 'cancelled' });
+  return run;
+}
+
+/** Boost wins: wait until the identification released its tracks/contexts. */
+async function cancelIdentifyForBoost(tabId) {
+  const run = cancelIdentifyRun(tabId);
+  if (run?.finished) await run.finished.catch(() => {});
+}
+
+async function handleIdentifyPcm(msg) {
+  const run = identifyRuns.get(msg.tabId);
+  if (!run || run.reqId !== msg.reqId || run.settled) return; // a superseded tap owns nothing
+  if (!Array.isArray(msg.samples) || !msg.samples.length) return;
+  run.chunks.push(Int16Array.from(msg.samples));
+  run.total += msg.samples.length;
+  const sec = Math.floor(run.total / 16000);
+  if (sec !== run.lastMirrorSec) {
+    run.lastMirrorSec = sec;
+    void mirrorRun(run);
+  }
+  maybeAttemptIdentify(run);
+}
+
+/**
+ * Run the next staged attempt when enough audio has accumulated. Called on
+ * every PCM block AND after an attempt settles: a fast burst can deliver the
+ * whole 12 s before the first request finishes, and the later attempts must
+ * still run over the same growing buffer.
+ */
+function maybeAttemptIdentify(run) {
+  if (run.settled || run.trying) return;
+  const attempts = run.service === 'audd' ? AUDD_ATTEMPTS : IDENTIFY_ATTEMPTS;
+  const nextAt = attempts[run.attempt];
+  if (nextAt === undefined || run.total < nextAt * 16000) return;
+  run.trying = true;
+  run.attempt++;
+  run.phase = 'matching';
+  void mirrorRun(run);
+  void tryIdentifyMatch(run, attempts);
+}
+
+async function tryIdentifyMatch(run, attempts) {
+  const samples = identifySamples(run);
+  const isLast = run.attempt >= attempts.length;
+  // silence is decided before any request: a zero-peak signature is "Nothing
+  // audible", and AudD must never be charged for it
+  if (!makeSignature(samples).peaks) {
+    if (isLast) finishIdentifyRun(run, { phase: 'silent', error: 'Nothing audible' });
+    else {
+      run.phase = 'listening';
+      run.trying = false;
+      void mirrorRun(run);
+      maybeAttemptIdentify(run);
+    }
+    return;
+  }
+  try {
+    const auddKey = run.service === 'audd' ? await loadAuddKey() : '';
+    const match = await recognize(samples, { service: run.service, auddKey });
+    if (run.settled) return; // cancelled while the request was in flight
+    if (match) {
+      finishIdentifyRun(run, { phase: 'matched', match });
+      run.historyWrite = recordIdentifyMatch(run, match);
+      void writeIdentifyStatus(true, run.service, `Matched ${match.artist ?? '?'} – ${match.title ?? '?'}`);
+      return;
+    }
+    void writeIdentifyStatus(true, run.service, 'No match');
+    if (isLast) {
+      finishIdentifyRun(run, { phase: 'none', error: 'No match' });
+      return;
+    }
+    run.phase = 'listening';
+    run.trying = false;
+    void mirrorRun(run);
+    maybeAttemptIdentify(run);
+  } catch (e) {
+    if (run.settled) return;
+    const details = String(e?.message ?? e);
+    void writeIdentifyStatus(false, run.service, details);
+    finishIdentifyRun(run, { phase: 'service-error', error: 'Service not responding', errorDetails: details });
+  }
+}
+
+async function onIdentifyTabGone(tabId) {
+  const run = cancelIdentifyRun(tabId);
+  if (run?.finished) await run.finished.catch(() => {});
+  await queueIdentifyMirror((map) => {
+    delete map[tabId];
+    return map;
+  });
+}
+
+// Debug entry point for the service-worker console (module scope is not
+// reachable from the devtools console): mcpIdentify() / mcpIdentify(tabId).
+globalThis.mcpIdentify = (tabId) => identifyTab(tabId);
+
+/** Console helper: identify a tab without the popup (same path as the command). */
+async function identifyTab(tabId) {
+  const tab =
+    tabId === undefined
+      ? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]
+      : await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || typeof tab.id !== 'number') throw new Error('No tab to identify — pass one: mcpIdentify(tabId)');
+  const run = startIdentifyRun(tab);
+  await run.finished;
+  return run.match;
+}
+
 // --- extension messages ------------------------------------------------------------
 //
 // Senders: page managers (mcp-speed-report), the popup (speed + boost
@@ -989,6 +1422,9 @@ async function routeMessage(msg, sender) {
     case 'mcp-boost-start': {
       const { tabId, gain } = msg;
       if (typeof tabId !== 'number') return;
+      // boost wins over identification: cancel it and wait until its tracks
+      // and contexts are released before the boost capture is requested
+      await cancelIdentifyForBoost(tabId);
       if (boostStartsInFlight.has(tabId)) {
         // one capture attempt per tab at a time; remember what the user
         // asked for so the running attempt can end there
@@ -1163,6 +1599,48 @@ async function routeMessage(msg, sender) {
       await withOffscreenGate(closeOffscreenIfIdle);
       return;
     }
+
+    // --- identification: from the offscreen document -----------------------------
+    case 'mcp-identify-pcm':
+      await handleIdentifyPcm(msg);
+      return;
+    case 'mcp-identify-result': {
+      const run = identifyRuns.get(msg.tabId);
+      if (!run || run.reqId !== msg.reqId) return;
+      if (msg.ok === false) {
+        finishIdentifyRun(run, { phase: 'capture-error', error: String(msg.error ?? 'Capture failed') });
+      }
+      return;
+    }
+    case 'mcp-identify-ended': {
+      const run = identifyRuns.get(msg.tabId);
+      if (run && run.reqId === msg.reqId) finishIdentifyRun(run, { phase: 'capture-error', error: 'Capture ended' });
+      return;
+    }
+
+    // --- identification: from the popup ------------------------------------------
+    case 'mcp-identify-start': {
+      if (typeof msg.tabId !== 'number') return;
+      const tab = await chrome.tabs.get(msg.tabId).catch(() => null);
+      if (!tab || typeof tab.id !== 'number') return;
+      await ensureIdentifyState();
+      startIdentifyRun(tab, msg.service === 'audd' ? 'audd' : identifyService);
+      return;
+    }
+    case 'mcp-identify-cancel': {
+      if (typeof msg.tabId !== 'number') return;
+      cancelIdentifyRun(msg.tabId);
+      return;
+    }
+    case 'mcp-identify-history-delete': {
+      if (typeof msg.id !== 'string') return;
+      await mutateHistory((history) => history.filter((e) => e?.id !== msg.id));
+      return;
+    }
+    case 'mcp-identify-history-clear': {
+      await mutateHistory(() => []);
+      return;
+    }
   }
 }
 
@@ -1177,6 +1655,13 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   // syncBoostMute); the boost state may not be loaded yet on a cold worker
   if (info.mutedInfo !== undefined) {
     void ensureBoostState().then(() => syncBoostMute(tabId));
+    // a muting during identification silences its passthrough too (one-way:
+    // Chrome's mute revert must never un-silence it)
+    if (info.mutedInfo.muted === true && identifyRuns.has(tabId)) {
+      void chrome.runtime
+        .sendMessage({ type: 'mcp-identify-offscreen-muted', tabId, muted: true })
+        .catch(() => {});
+    }
   }
   // Boost is a tab-level setting: Chrome's tab capture continues across
   // navigations within the same tab, and the product promise is that a boost
@@ -1299,6 +1784,7 @@ async function onTabGone(tabId) {
   if (boosts[tabId] || boostStartsInFlight.has(tabId)) {
     await stopBoostForTab(tabId);
   }
+  await onIdentifyTabGone(tabId);
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -1343,6 +1829,13 @@ void (async () => {
   await refreshSettings();
   await ensureSpeedState();
   await ensureBoostState();
+  await ensureIdentifyState();
+  // a fresh worker owns no identification runs: any surviving tap in the
+  // offscreen document is an orphan and must release its capture
+  void chrome.runtime
+    .sendMessage({ type: 'mcp-identify-offscreen-stop-all' })
+    .catch(() => {})
+    .then(() => withOffscreenGate(closeOffscreenIfIdle));
   // A fresh worker: no startup can be in flight. Only reconcile when a boost
   // was recorded — otherwise there is nothing to check and no offscreen
   // document to look for (getContexts is another IPC round trip).
@@ -1395,6 +1888,17 @@ async function handleCommand(command) {
           void chrome.tabs.update(t.id, { muted: false }).catch(() => {});
         }
       }
+    }
+    return;
+  }
+
+  if (command === 'identify-song') {
+    // activeTab is granted by the shortcut invocation itself, so this works
+    // without the popup ever opening
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (tab?.id !== undefined) {
+      await ensureIdentifyState();
+      startIdentifyRun(tab, identifyService);
     }
     return;
   }

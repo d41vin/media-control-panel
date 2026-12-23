@@ -1,7 +1,8 @@
-// Offscreen audio pipeline for tab volume boost. Created on demand by the
-// background worker; lives only while at least one boost is active.
+// Offscreen audio document for tab volume boost and song identification.
+// Created on demand by the background worker; lives only while a boost or an
+// identification is active.
 //
-// One AudioContext, one chain per boosted tab:
+// Boost: one AudioContext, one chain per boosted tab:
 //
 //   tabCapture MediaStream -> MediaStreamAudioSourceNode -> GainNode (1.0–6.0)
 //     -> DynamicsCompressorNode (soft limiter) -> AudioContext.destination
@@ -9,8 +10,12 @@
 // Capture redirects the tab's audio into this graph — the tab itself goes
 // quiet and its sound reaches the speakers only through the gain chain, at
 // unity when boost is 100 % (which is why no pipeline is ever created at
-// 100 %) and amplified above that. Everything stays on-device: nothing is
-// recorded, buffered or sent anywhere.
+// 100 %) and amplified above that. Boost processing stays on-device: nothing
+// is recorded or sent anywhere.
+//
+// Identification (see the tap section at the bottom): a short PCM buffer is
+// held in memory only, and just the Shazam fingerprint derived from it is
+// sent to the identification service the user asked for.
 //
 // Gain changes adjust the existing GainNode (setTargetAtTime for a smooth,
 // click-free ramp) and never restart the capture. Resetting to 100 % stops
@@ -60,6 +65,8 @@ function stopTracks(stream) {
 }
 
 async function start(msg) {
+  // boost wins: a surviving identification tap for this tab releases first
+  if (taps.has(msg.tabId) || tapStarting.has(msg.tabId)) await stopIdentify(msg.tabId);
   const existing = chains.get(msg.tabId);
   if (existing) {
     // one pipeline per tab: reuse atomically transfers ownership BEFORE the
@@ -269,6 +276,179 @@ async function stop(tabId, reqId) {
   await maybeCloseCtx();
 }
 
+// --- song identification tap ---------------------------------------------------
+//
+// The worker coordinates; this document captures. For a tab that is not
+// boosted it consumes the worker's one-time stream id, connects the stream to
+// AudioContext.destination (the user keeps hearing the tab) and taps it into a
+// separate 16 kHz AudioContext whose AudioWorklet forwards PCM to the worker.
+// For a boosted tab it reads the existing boost chain's stream instead: no
+// second capture is requested and the boost graph is left untouched.
+// Every start carries the worker's request id; a stop cancels only the
+// matching tap, and a superseded start releases whatever stream it acquired.
+
+const taps = new Map(); // tabId -> { reqId, stream, ownsStream, pcmCtx, worklet, ... }
+const tapStarting = new Map(); // tabId -> { reqId, cancelled } — startup reservation
+
+function toInt16(block) {
+  const out = new Int16Array(block.length);
+  for (let i = 0; i < block.length; i++) {
+    const v = Math.max(-1, Math.min(1, block[i]));
+    out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  return out;
+}
+
+function disposeTap(tap) {
+  for (const track of tap.stream?.getTracks() ?? []) {
+    if (tap.onEnded) track.removeEventListener('ended', tap.onEnded);
+  }
+  if (tap.worklet) tap.worklet.port.onmessage = null;
+  for (const node of [tap.worklet, tap.workletSilence, tap.pcmSource, tap.passSource, tap.passGain]) {
+    try {
+      node?.disconnect();
+    } catch {
+      // already disconnected
+    }
+  }
+  // the boost pipeline owns its stream; a capture this tap created is released
+  if (tap.ownsStream && tap.stream) stopTracks(tap.stream);
+  void tap.pcmCtx?.close().catch(() => {});
+  void tap.passCtx?.close().catch(() => {});
+}
+
+async function startIdentify(msg) {
+  const tabId = msg.tabId;
+  if (typeof tabId !== 'number') return;
+  if (taps.has(tabId)) await stopIdentify(tabId);
+  if (tapStarting.has(tabId)) tapStarting.get(tabId).cancelled = true;
+  const req = { reqId: msg.reqId, cancelled: false };
+  tapStarting.set(tabId, req);
+  const stale = () => req.cancelled || tapStarting.get(tabId) !== req;
+  const fail = (error) => {
+    if (tapStarting.get(tabId) === req) tapStarting.delete(tabId);
+    if (!req.cancelled) {
+      send({ type: 'mcp-identify-result', tabId, ok: false, error: String(error), reqId: msg.reqId });
+    }
+  };
+
+  let stream;
+  let ownsStream = false;
+  if (msg.boosted) {
+    const chain = chains.get(tabId);
+    if (!chain) return fail('No boost pipeline to listen to');
+    stream = chain.stream;
+  } else {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: msg.streamId } },
+      });
+      ownsStream = true;
+    } catch (e) {
+      return fail(e?.message ?? e);
+    }
+  }
+  if (stale()) {
+    if (ownsStream) stopTracks(stream);
+    if (tapStarting.get(tabId) === req) tapStarting.delete(tabId);
+    return;
+  }
+
+  // always keep the stream reference (the ended listener is attached to its
+  // tracks); ownsStream alone decides whether disposal stops those tracks
+  const partial = { stream, ownsStream, onEnded: null };
+  try {
+    partial.pcmCtx = new AudioContext({ sampleRate: 16000 });
+    await partial.pcmCtx.audioWorklet.addModule('lib/pcm-worklet.js');
+    if (stale()) throw new Error('cancelled');
+    partial.pcmSource = partial.pcmCtx.createMediaStreamSource(stream);
+    // One output through a zero gain instead of a zero-output sink: Chrome
+    // does not continuously render a numberOfOutputs: 0 worklet (verified in
+    // a real browser: one block then silence), while the zero-gain path keeps
+    // it pulled and adds no audio.
+    partial.worklet = new AudioWorkletNode(partial.pcmCtx, 'pcm-tap', { numberOfOutputs: 1 });
+    partial.workletSilence = partial.pcmCtx.createGain();
+    partial.workletSilence.gain.value = 0;
+    partial.worklet.port.onmessage = (event) => {
+      if (taps.get(tabId)?.reqId !== msg.reqId) return;
+      // a plain array, not the Int16Array: extension messaging JSON-serializes
+      // the payload, and a typed array would arrive as a keyed object
+      send({ type: 'mcp-identify-pcm', tabId, reqId: msg.reqId, samples: Array.from(toInt16(event.data)) });
+    };
+    partial.pcmSource.connect(partial.worklet);
+    partial.worklet.connect(partial.workletSilence).connect(partial.pcmCtx.destination);
+    if (partial.pcmCtx.state === 'suspended') await partial.pcmCtx.resume().catch(() => {});
+
+    if (!msg.boosted) {
+      // keep the tab audible while it is captured; a muted tab stays silent
+      partial.passCtx = new AudioContext();
+      partial.passSource = partial.passCtx.createMediaStreamSource(stream);
+      partial.passGain = partial.passCtx.createGain();
+      partial.passGain.gain.value = msg.muted ? 0 : 1;
+      partial.passSource.connect(partial.passGain).connect(partial.passCtx.destination);
+      if (partial.passCtx.state === 'suspended') await partial.passCtx.resume().catch(() => {});
+    }
+    if (stale()) throw new Error('cancelled');
+  } catch (e) {
+    disposeTap(partial);
+    if (tapStarting.get(tabId) === req) tapStarting.delete(tabId);
+    if (!req.cancelled) {
+      send({ type: 'mcp-identify-result', tabId, ok: false, error: String(e?.message ?? e), reqId: msg.reqId });
+    }
+    return;
+  }
+
+  const tap = { ...partial, reqId: msg.reqId };
+  tap.onEnded = () => {
+    if (taps.get(tabId) !== tap) return;
+    taps.delete(tabId);
+    disposeTap(tap);
+    send({ type: 'mcp-identify-ended', tabId, reqId: tap.reqId });
+  };
+  for (const track of stream.getTracks()) track.addEventListener('ended', tap.onEnded);
+  taps.set(tabId, tap);
+  if (tapStarting.get(tabId) === req) tapStarting.delete(tabId);
+  send({ type: 'mcp-identify-result', tabId, ok: true, reqId: msg.reqId });
+}
+
+async function stopIdentify(tabId, reqId) {
+  // cancel a pending capture for THIS request only: a delayed stop belonging
+  // to an older request must not touch a newer attempt
+  const pendingReq = tapStarting.get(tabId);
+  if (pendingReq && (reqId === undefined || pendingReq.reqId === reqId)) {
+    pendingReq.cancelled = true;
+    tapStarting.delete(tabId);
+  }
+  const tap = taps.get(tabId);
+  if (!tap) return;
+  if (reqId !== undefined && tap.reqId !== reqId) return; // a newer tap owns the tab
+  taps.delete(tabId);
+  disposeTap(tap);
+}
+
+/** A fresh worker has no identification runs: every surviving tap is an orphan. */
+function stopAllIdentify() {
+  for (const tabId of [...tapStarting.keys()]) {
+    tapStarting.get(tabId).cancelled = true;
+    tapStarting.delete(tabId);
+  }
+  for (const tabId of [...taps.keys()]) {
+    const tap = taps.get(tabId);
+    taps.delete(tabId);
+    disposeTap(tap);
+  }
+}
+
+/**
+ * One-way: a browser mute silences the identify passthrough. Chrome may revert
+ * the tab mute while captured, and that revert must never un-silence it.
+ */
+function silenceIdentify(tabId) {
+  const tap = taps.get(tabId);
+  if (!tap?.passGain || !tap.passCtx) return;
+  tap.passGain.gain.setTargetAtTime(0, tap.passCtx.currentTime, 0.05);
+}
+
 chrome.runtime.onMessage.addListener((msg) => {
   if (!msg || typeof msg.type !== 'string') return;
   // ONLY offscreen-facing types are handled here. The popup's original
@@ -288,4 +468,8 @@ chrome.runtime.onMessage.addListener((msg) => {
       applyGain(chain);
     }
   } else if (msg.type === 'mcp-boost-offscreen-stop') void stop(msg.tabId, msg.reqId);
+  else if (msg.type === 'mcp-identify-offscreen-start') void startIdentify(msg);
+  else if (msg.type === 'mcp-identify-offscreen-stop') void stopIdentify(msg.tabId, msg.reqId);
+  else if (msg.type === 'mcp-identify-offscreen-stop-all') stopAllIdentify();
+  else if (msg.type === 'mcp-identify-offscreen-muted' && msg.muted === true) silenceIdentify(msg.tabId);
 });

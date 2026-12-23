@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Media Control Panel",
-  "version": "2.2.0",
-  "description": "Every tab playing media in one popup — play, pause, seek, volume, global and per-page speed, tab boost, mute.",
+  "version": "2.3.0",
+  "description": "Every tab playing media in one popup — play, pause, seek, volume, global and per-page speed, tab boost, mute, and song identification.",
   "minimum_chrome_version": "123",
   "permissions": ["scripting", "storage", "activeTab", "tabCapture", "offscreen", "webNavigation"],
   "host_permissions": ["<all_urls>"],
@@ -38,6 +38,10 @@
     "mute-all": {
       "suggested_key": { "default": "Alt+Shift+M" },
       "description": "Mute or unmute browser tab audio of every audible tab"
+    },
+    "identify-song": {
+      "suggested_key": { "default": "Alt+Shift+I" },
+      "description": "Identify the song playing in the current tab"
     }
   }
 }

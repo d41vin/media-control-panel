@@ -12,9 +12,12 @@ export const DEFAULT_SETTINGS = Object.freeze({
   recentTabs: true,
   // appearance: follow the OS/browser, or force light/dark
   theme: 'system',
+  // song-identification service (the AudD key lives on its own storage key)
+  identifyService: 'shazam',
 });
 
 export const THEMES = ['system', 'light', 'dark'];
+export const IDENTIFY_SERVICES = ['shazam', 'audd'];
 
 function normalize(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
@@ -23,6 +26,9 @@ function normalize(raw) {
     out[key] = typeof src[key] === 'boolean' ? src[key] : DEFAULT_SETTINGS[key];
   }
   out.theme = THEMES.includes(src.theme) ? src.theme : DEFAULT_SETTINGS.theme;
+  out.identifyService = IDENTIFY_SERVICES.includes(src.identifyService)
+    ? src.identifyService
+    : DEFAULT_SETTINGS.identifyService;
   return out;
 }
 

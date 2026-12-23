@@ -28,6 +28,18 @@ import {
 import { adapterFor } from './lib/adapters.js';
 import { DEFAULT_SETTINGS, THEMES, loadSettings, saveSettings } from './lib/settings.js';
 import {
+  AUDD_KEY,
+  HISTORY_KEY,
+  IDENTIFY_KEY,
+  STATUS_KEY,
+  exportCsv,
+  exportJson,
+  exportText,
+  searchLinks,
+  songLine,
+  sourceWithTime,
+} from './lib/identify.js';
+import {
   BOOST_ERROR_CLEAR_MS,
   BOOST_MAX,
   BOOST_MIN,
@@ -55,6 +67,28 @@ const pauseAllBtn = document.getElementById('pause-all');
 const muteAllBtn = document.getElementById('mute-all');
 const settingsBtn = document.getElementById('settings-toggle');
 const settingsEl = document.getElementById('settings');
+const mediaView = document.getElementById('media-view');
+const songsView = document.getElementById('songs-view');
+const identifyToggle = document.getElementById('identify-toggle');
+const songsBack = document.getElementById('songs-back');
+const settingsBack = document.getElementById('settings-back');
+const songsListen = document.getElementById('songs-listen');
+const songsResults = document.getElementById('songs-results');
+const songsSearch = document.getElementById('songs-search');
+const songsExport = document.getElementById('songs-export');
+const songsExportMenu = document.getElementById('songs-export-menu');
+const historyList = document.getElementById('history-list');
+const historyEmpty = document.getElementById('history-empty');
+const historyClear = document.getElementById('history-clear');
+const historyConfirm = document.getElementById('history-confirm');
+const historyClearYes = document.getElementById('history-clear-yes');
+const historyClearNo = document.getElementById('history-clear-no');
+const auddKeyInput = document.getElementById('audd-key');
+const auddSave = document.getElementById('audd-save');
+const auddRemove = document.getElementById('audd-remove');
+const identifyStatusEl = document.getElementById('identify-status');
+const identifyTest = document.getElementById('identify-test');
+const serviceButtons = [...document.querySelectorAll('[data-service-value]')];
 const settingInputs = {
   autoPauseOnOpen: document.getElementById('set-autopause'),
   badge: document.getElementById('set-badge'),
@@ -94,6 +128,7 @@ const ICONS = {
   minus: svg('<path d="M6 12h12"/>'),
   plus: svg('<path d="M12 6v12M6 12h12"/>'),
   reset: svg('<path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9"/><path d="M4.5 4v5h5"/>'),
+  note: svg('<path d="M9 18V5l11-2v12M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0M20 15a3 3 0 1 1-6 0 3 3 0 0 1 6 0"/>'),
 };
 
 function icon(name) {
@@ -108,7 +143,22 @@ function icon(name) {
 const rows = new Map();
 let pinnedTabId = null;
 let settings = { ...DEFAULT_SETTINGS };
-let settingsOpen = false;
+/** Which view is visible: 'media' | 'songs' | 'settings' (one at a time). */
+let currentView = 'media';
+
+// --- song identification state -------------------------------------------------
+/** tabId -> session mirror entry: running state or the last result. */
+let identifyStates = new Map();
+/** storage.local songHistory, newest first. */
+let songHistory = [];
+let auddKeySaved = false;
+let identifyStatus = null;
+let historySearch = '';
+let expandedSongId = null;
+let clearConfirming = false;
+let detailsOpen = false;
+let exportOpen = false;
+
 let globalSpeed = SPEED_DEFAULT;
 /** tabId -> { url, rate, at } — page speed overrides (session store mirror) */
 let overrides = new Map();
@@ -844,6 +894,7 @@ function syncPopover(rec) {
 document.addEventListener('click', (e) => {
   if (e.target.closest?.('.popover') || e.target.closest?.('.pop-opener')) return;
   for (const r of rows.values()) if (r.openPopover) closePopover(r);
+  if (exportOpen && !e.target.closest?.('.export-wrap')) setExportOpen(false);
 });
 
 // --- speed: global bar + per-page cluster ----------------------------------------------
@@ -2009,14 +2060,422 @@ function targetFor(rec) {
     : { tabId: rec.tab.id, allFrames: true };
 }
 
-// --- settings -----------------------------------------------------------------------
+// --- views: media list / songs / settings ----------------------------------------------
 
-function setSettingsOpen(open) {
-  settingsOpen = open;
-  settingsEl.classList.toggle('open', open);
-  settingsEl.toggleAttribute('inert', !open);
-  settingsBtn.setAttribute('aria-expanded', String(open));
-  settingsBtn.classList.toggle('on', open);
+function showView(name) {
+  currentView = name;
+  setHidden(mediaView, name !== 'media');
+  setHidden(songsView, name !== 'songs');
+  setHidden(settingsEl, name !== 'settings');
+  identifyToggle.classList.toggle('on', name === 'songs');
+  identifyToggle.setAttribute('aria-expanded', String(name === 'songs'));
+  settingsBtn.classList.toggle('on', name === 'settings');
+  settingsBtn.setAttribute('aria-expanded', String(name === 'settings'));
+  if (name === 'songs') renderSongs();
+  if (name === 'settings') renderSettings();
+}
+
+// --- songs view -----------------------------------------------------------------------
+
+function activeIdentifyState() {
+  return typeof activeTabId === 'number' ? identifyStates.get(activeTabId) : undefined;
+}
+
+function sendIdentify(message) {
+  return chrome.runtime.sendMessage(message).catch(() => {});
+}
+
+function startIdentifyOnActiveTab(service) {
+  if (typeof activeTabId !== 'number') return;
+  detailsOpen = false;
+  void sendIdentify({ type: 'mcp-identify-start', tabId: activeTabId, service });
+}
+
+/**
+ * Open the Songs view. If the current tab is playing audio, listening starts
+ * right away (the click that opened the view is the gesture tabCapture needs)
+ * unless a run or a fresh result is already on screen.
+ */
+function openSongs() {
+  showView('songs');
+  const state = activeIdentifyState();
+  if (state && (state.state === 'listening' || state.state === 'matching')) return;
+  if (state && state.state !== 'cancelled' && state.state !== 'interrupted') return;
+  if (rows.get(activeTabId)?.playing) startIdentifyOnActiveTab();
+}
+
+function renderSongs() {
+  renderListen();
+  renderResults();
+  renderHistory();
+}
+
+const BRAND_ASSETS = {
+  youtube: 'youtube.svg',
+  spotify: 'spotify.svg',
+  appleMusic: 'apple-music.svg',
+  shazam: 'shazam.svg',
+};
+const brandMarkup = new Map(); // brand -> { markup, aspect }
+
+/** Load the brand wordmarks once; a failed load falls back to the text label. */
+async function loadBrandAssets() {
+  await Promise.all(
+    Object.entries(BRAND_ASSETS).map(async ([brand, file]) => {
+      if (brandMarkup.has(brand)) return;
+      try {
+        const res = await fetch(new URL(`brand/${file}`, import.meta.url));
+        if (!res.ok) return;
+        const markup = await res.text();
+        const box = /viewBox="([^"]+)"/.exec(markup)?.[1]?.trim().split(/\s+/).map(Number);
+        const aspect = box?.length === 4 && box[2] > 0 && box[3] > 0 ? box[2] / box[3] : 1;
+        brandMarkup.set(brand, { markup, aspect });
+      } catch {
+        // offline or a partial package: the buttons keep their text label
+      }
+    }),
+  );
+}
+
+/** Common column width, as a multiple of the mark height. Chosen just above
+    the median wordmark so only the longest mark (Shazam) shrinks a little. */
+const BRAND_COLUMN_RATIO = 5.8;
+
+/** The shared brand column at this height. */
+function brandWidth(height) {
+  return Math.round(height * BRAND_COLUMN_RATIO);
+}
+
+/** A brand action's content: the real wordmark when loaded, its name otherwise. */
+function brandContent(brand, label, height = 13) {
+  const asset = brandMarkup.get(brand);
+  if (!asset) return el('span', 'menu-label', label);
+  const holder = el('span', 'brandmark');
+  const column = brandWidth(height);
+  holder.style.width = `${column}px`;
+  holder.innerHTML = asset.markup; // our own static asset, never service/page text
+  const svgEl = holder.querySelector('svg');
+  if (svgEl) {
+    // fit the artwork into the column: shorter marks keep the full height,
+    // a mark wider than the column scales down proportionally
+    const natural = height * asset.aspect;
+    const scale = Math.min(1, column / natural);
+    svgEl.removeAttribute('width');
+    svgEl.removeAttribute('height');
+    svgEl.style.height = `${(height * scale).toFixed(1)}px`;
+    svgEl.style.width = `${(natural * scale).toFixed(1)}px`;
+  }
+  return holder;
+}
+
+// Waveform heights for the listening card; the animation scales each bar.
+const LISTEN_WAVE = [10, 20, 14, 26, 18, 30, 16, 24, 12, 22, 8];
+/** The run whose listening card is on screen, so progress updates never
+    rebuild the waveform (a rebuild restarts its animations = visible jitter). */
+let listenCardKey = null;
+
+function listenProgress(state) {
+  const target = Number(state.targetSec) || 12;
+  const captured = Math.min(target, Number(state.capturedSec) || 0);
+  return state.state === 'matching' ? 'Matching…' : `Listening… ${captured} of ${target} s`;
+}
+
+function renderListen() {
+  const state = activeIdentifyState();
+  const rec = rows.get(activeTabId);
+  if (state && (state.state === 'listening' || state.state === 'matching')) {
+    const key = String(state.reqId);
+    const sub = songsListen.querySelector('.listen-sub');
+    if (listenCardKey === key && sub) {
+      // same run: move the progress only, leave the animated bars alone
+      setText(sub, listenProgress(state));
+      return;
+    }
+    listenCardKey = key;
+    songsListen.replaceChildren();
+    const card = el('div', 'listen-card');
+    const top = el('div', 'listen-top');
+    top.append(el('span', 'listen-title', state.tabTitle || rec?.tab.title || 'This tab'));
+    const site = hostOf(state.sourceUrl ?? rec?.tab.url);
+    if (site) top.append(el('span', 'listen-site', `· ${site}`));
+
+    const wave = el('div', 'listen-wave');
+    wave.setAttribute('aria-hidden', 'true');
+    LISTEN_WAVE.forEach((height, i) => {
+      const bar = el('i');
+      bar.style.height = `${height}px`;
+      bar.style.animationDelay = `${-i * 130}ms`;
+      wave.append(bar);
+    });
+
+    const foot = el('div', 'listen-foot');
+    foot.append(el('span', 'listen-sub', listenProgress(state)));
+    const cancel = el('button', 'text-btn', 'Cancel');
+    cancel.type = 'button';
+    cancel.addEventListener('click', () => {
+      if (typeof activeTabId === 'number') void sendIdentify({ type: 'mcp-identify-cancel', tabId: activeTabId });
+    });
+    foot.append(cancel);
+    card.append(top, wave, foot);
+    songsListen.append(card);
+    return;
+  }
+  listenCardKey = null;
+  songsListen.replaceChildren();
+  const row = el('div', 'identify-row');
+  const mark = el('span', 'identify-mark');
+  mark.append(icon('note'));
+  const text = el('div', 'identify-text');
+  text.append(el('span', 'identify-row-label', 'Identify this tab'));
+  if (rec?.tab.title) text.append(el('span', 'identify-row-sub', rec.tab.title));
+  const listen = el('button', 'text-btn primary', 'Listen');
+  listen.type = 'button';
+  listen.disabled = typeof activeTabId !== 'number';
+  listen.addEventListener('click', () => startIdentifyOnActiveTab());
+  row.append(mark, text, listen);
+  songsListen.append(row);
+}
+
+function artImage(url, cls) {
+  if (typeof url !== 'string' || !url.startsWith('https://')) return null;
+  const img = el('img', cls);
+  img.alt = '';
+  img.src = url;
+  img.addEventListener('error', () => img.remove());
+  return img;
+}
+
+function resultActions(actions) {
+  const box = el('div', 'error-actions');
+  for (const [label, fn] of actions) {
+    const b = el('button', 'text-btn', label);
+    b.type = 'button';
+    b.addEventListener('click', fn);
+    box.append(b);
+  }
+  return box;
+}
+
+function matchCard(match) {
+  const card = el('div', 'match-card');
+  const head = el('div', 'match-head');
+  const art = artImage(match.art, 'match-art');
+  if (art) head.append(art);
+  const stack = el('div', 'match-stack');
+  stack.append(el('div', 'match-title', match.title || 'Untitled'));
+  stack.append(el('div', 'match-artist', match.artist || 'Unknown artist'));
+  if (match.album) stack.append(el('div', 'match-album', match.album));
+  head.append(stack);
+  const actions = el('div', 'match-actions');
+  const copy = el('button', 'text-btn primary', 'Copy');
+  copy.type = 'button';
+  copy.addEventListener('click', () => void copyText(songLine(match)));
+  actions.append(copy);
+  const links = searchLinks(match.title, match.artist);
+  const brandButton = (brand, label, url, height) => {
+    const b = el('button', 'text-btn brand');
+    b.type = 'button';
+    b.setAttribute('aria-label', label);
+    b.title = label;
+    b.append(brandContent(brand, label, height));
+    b.addEventListener('click', () => openLink(url));
+    return b;
+  };
+  for (const [label, url, brand] of [
+    ['YouTube', links.youtube, 'youtube'],
+    ['Spotify', links.spotify, 'spotify'],
+    ['Apple Music', links.appleMusic, 'appleMusic'],
+  ]) {
+    actions.append(brandButton(brand, label, url, 15));
+  }
+  // the provider's own page, when it returned one (Shazam does)
+  if (typeof match.links?.shazam === 'string' && match.links.shazam.startsWith('https://')) {
+    actions.append(brandButton('shazam', 'Shazam', match.links.shazam, 15));
+  }
+  card.append(head, actions);
+  return card;
+}
+
+function renderResults() {
+  songsResults.replaceChildren();
+  const state = activeIdentifyState();
+  if (!state) return;
+  if (state.state === 'matched' && state.match) {
+    songsResults.append(matchCard(state.match));
+    return;
+  }
+  const card = el('div', 'result-card');
+  const retry = () => startIdentifyOnActiveTab();
+  if (state.state === 'none') {
+    card.append(el('div', 'result-title', 'No match'), resultActions([['Retry', retry]]));
+  } else if (state.state === 'silent') {
+    card.append(el('div', 'result-title', 'Nothing audible'), resultActions([['Retry', retry]]));
+  } else if (state.state === 'service-error') {
+    card.append(el('div', 'result-title error', 'Service not responding'));
+    const actions = [['Details', () => {
+      detailsOpen = !detailsOpen;
+      renderResults();
+    }]];
+    // AudD is never automatic: it spends quota, so it is only offered here
+    if (auddKeySaved) actions.push(['Try with AudD', () => startIdentifyOnActiveTab('audd')]);
+    card.append(resultActions(actions));
+    if (detailsOpen && state.errorDetails) card.append(el('p', 'result-detail', state.errorDetails));
+  } else if (state.state === 'capture-error') {
+    card.append(
+      el('div', 'result-title error', 'Could not capture this tab'),
+      el('p', 'result-detail', state.error ?? 'Capture failed'),
+      resultActions([['Retry', retry]]),
+    );
+  } else if (state.state === 'interrupted') {
+    card.append(
+      el('div', 'result-title error', 'Identification was interrupted'),
+      resultActions([['Retry', retry]]),
+    );
+  } else {
+    return; // cancelled: nothing to show
+  }
+  songsResults.append(card);
+}
+
+function fmtWhen(at) {
+  if (!Number.isFinite(at)) return '';
+  const d = new Date(at);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay
+    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString();
+}
+
+function filteredHistory() {
+  const q = historySearch.trim().toLowerCase();
+  if (!q) return songHistory;
+  return songHistory.filter((e) =>
+    [e.title, e.artist, e.album, e.tabTitle, e.sourceUrl].some((v) =>
+      String(v ?? '').toLowerCase().includes(q),
+    ),
+  );
+}
+
+function historyActions(entry) {
+  const box = el('div', 'song-actions');
+  const add = (label, fn, { brand, danger } = {}) => {
+    const b = el('button', `menu-item${danger ? ' danger' : ''}${brand ? ' brand-item' : ''}`);
+    b.type = 'button';
+    if (brand) {
+      b.setAttribute('aria-label', label);
+      b.title = label;
+      b.append(brandContent(brand, label));
+    } else {
+      b.append(el('span', 'menu-label', label));
+    }
+    b.addEventListener('click', fn);
+    box.append(b);
+  };
+  add('Copy', () => void copyText(songLine(entry)));
+  const links = searchLinks(entry.title, entry.artist);
+  add('YouTube', () => openLink(links.youtube), { brand: 'youtube' });
+  add('Spotify', () => openLink(links.spotify), { brand: 'spotify' });
+  add('Apple Music', () => openLink(links.appleMusic), { brand: 'appleMusic' });
+  if (typeof entry.links?.shazam === 'string' && entry.links.shazam.startsWith('https://')) {
+    add('Shazam', () => openLink(entry.links.shazam), { brand: 'shazam' });
+  }
+  const source = sourceWithTime(entry.sourceUrl, entry.positionSec);
+  if (source) add('Source', () => openLink(source));
+  add('Delete', () => {
+    expandedSongId = null;
+    songHistory = songHistory.filter((e) => e.id !== entry.id);
+    renderHistory();
+    void chrome.runtime.sendMessage({ type: 'mcp-identify-history-delete', id: entry.id }).catch(() => {});
+  }, { danger: true });
+  return box;
+}
+
+function historyRow(entry) {
+  const li = el('li', 'song-row');
+  const expanded = expandedSongId === entry.id;
+  const main = el('button', 'song-main');
+  main.type = 'button';
+  main.setAttribute('aria-expanded', String(expanded));
+  const art = artImage(entry.art, 'song-art');
+  if (art) main.append(art);
+  else main.append(el('span', 'song-art', (entry.title || entry.artist || '?').charAt(0).toUpperCase()));
+  const info = el('div', 'song-info');
+  info.append(el('div', 'song-title', entry.title || 'Untitled'));
+  info.append(el('div', 'song-artist', entry.artist || 'Unknown artist'));
+  info.append(
+    el('div', 'song-meta', [fmtWhen(entry.at), hostOf(entry.sourceUrl) || entry.service].filter(Boolean).join(' · ')),
+  );
+  const more = el('span', `song-more${expanded ? ' on' : ''}`);
+  more.setAttribute('aria-hidden', 'true');
+  more.replaceChildren(icon('menu'));
+  main.append(info, more);
+  main.addEventListener('click', () => {
+    expandedSongId = expanded ? null : entry.id;
+    renderHistory();
+  });
+  li.append(main);
+  if (expanded) li.append(historyActions(entry));
+  return li;
+}
+
+function renderHistory() {
+  const entries = filteredHistory();
+  historyList.replaceChildren(...entries.map(historyRow));
+  setHidden(historyEmpty, entries.length > 0);
+  historyEmpty.textContent = songHistory.length ? 'No matching songs' : 'No songs yet';
+  setHidden(historyClear, songHistory.length === 0 || clearConfirming);
+  setHidden(historyConfirm, !clearConfirming);
+  songsExport.disabled = entries.length === 0;
+  if (!entries.length) setExportOpen(false);
+}
+
+function setExportOpen(open) {
+  exportOpen = open;
+  songsExportMenu.hidden = !open;
+  songsExport.setAttribute('aria-expanded', String(open));
+}
+
+function download(name, content, mime) {
+  const url = URL.createObjectURL(new Blob([content], { type: mime }));
+  const a = el('a');
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function copyText(value) {
+  if (typeof value !== 'string' || !value) return;
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    // clipboard unavailable in this context; the action is a no-op
+  }
+}
+
+function openLink(url) {
+  if (typeof url !== 'string' || !url.startsWith('https://')) return;
+  void chrome.tabs.create({ url }).catch(() => {});
+}
+
+// --- settings view ----------------------------------------------------------------------
+
+function renderSettings() {
+  for (const btn of serviceButtons) {
+    const value = btn.dataset.serviceValue;
+    const available = value !== 'audd' || auddKeySaved;
+    btn.setAttribute('aria-checked', String(settings.identifyService === value));
+    btn.disabled = !available;
+    btn.title = available ? '' : 'Save an AudD API key first';
+  }
+  auddKeyInput.placeholder = auddKeySaved ? 'Saved key (masked)' : 'Not set';
+  auddRemove.hidden = !auddKeySaved;
+  identifyStatusEl.textContent = identifyStatus
+    ? `${identifyStatus.service === 'audd' ? 'AudD' : 'Shazam'} · ${identifyStatus.ok ? '' : 'Error: '}${identifyStatus.text} · ${new Date(identifyStatus.at).toLocaleString()}`
+    : 'No identification yet.';
+  identifyStatusEl.classList.toggle('error', identifyStatus?.ok === false);
 }
 
 /** Turning the recent list off drops the rows that existed only because of it. */
@@ -2242,13 +2701,25 @@ document.addEventListener('keydown', (e) => {
       for (const r of rows.values()) closePopover(r);
       return;
     }
-    if (settingsOpen) {
+    if (exportOpen) {
       e.preventDefault();
-      setSettingsOpen(false);
+      setExportOpen(false);
+      return;
+    }
+    if (expandedSongId) {
+      e.preventDefault();
+      expandedSongId = null;
+      renderHistory();
+      return;
+    }
+    if (currentView !== 'media') {
+      e.preventDefault();
+      showView('media');
       return;
     }
   }
   if (e.altKey || e.ctrlKey || e.metaKey) return;
+  if (currentView !== 'media') return;
   const recs = rowRecords();
   if (!recs.length) return;
 
@@ -2297,7 +2768,7 @@ function buildHints() {
   const hintsEl = document.getElementById('settings-shortcuts');
   if (!hintsEl) return;
   if (/Mac/.test(navigator.userAgent)) {
-    hintsEl.textContent = 'Shortcuts: ⌥⇧P pause all · ⌥⇧M mute all';
+    hintsEl.textContent = 'Shortcuts: ⌥⇧P pause all · ⌥⇧M mute all · ⌥⇧I identify song';
     return;
   }
   hintsEl.replaceChildren(
@@ -2306,9 +2777,11 @@ function buildHints() {
       'Alt+Shift+P',
       ' pause all · ',
       'Alt+Shift+M',
-      ' mute all',
+      ' mute all · ',
+      'Alt+Shift+I',
+      ' identify song',
     ].map((t, i) =>
-      i === 1 || i === 3
+      i % 2 === 1
         ? Object.assign(document.createElement('kbd'), { textContent: t })
         : document.createTextNode(t),
     ),
@@ -2317,16 +2790,22 @@ function buildHints() {
 
 async function init() {
   buildHints();
+  await loadBrandAssets();
   pauseAllBtn.addEventListener('click', () => void (pausedByAll ? resumeAll() : pauseAll()));
   muteAllBtn.addEventListener('click', () => void muteAll());
-  const [tabs, stored] = await Promise.all([
+  const [tabs, stored, local] = await Promise.all([
     chrome.tabs.query({}),
-    chrome.storage.session.get(['target', 'recent', 'speedOverrides', 'boosts']).catch(() => ({})),
+    chrome.storage.session.get(['target', 'recent', 'speedOverrides', 'boosts', IDENTIFY_KEY]).catch(() => ({})),
+    chrome.storage.local.get([HISTORY_KEY, AUDD_KEY, STATUS_KEY]).catch(() => ({})),
   ]);
   settings = await loadSettings();
   applyTheme(settings.theme);
   renderTheme();
   globalSpeed = await loadGlobalSpeed();
+  identifyStates = new Map(Object.entries(stored.identify ?? {}).map(([k, v]) => [Number(k), v]));
+  songHistory = Array.isArray(local[HISTORY_KEY]) ? local[HISTORY_KEY] : [];
+  auddKeySaved = typeof local[AUDD_KEY] === 'string' && !!local[AUDD_KEY];
+  identifyStatus = local[STATUS_KEY] ?? null;
   overrides = new Map(
     Object.entries(
       stored.speedOverrides && typeof stored.speedOverrides === 'object' ? stored.speedOverrides : {},
@@ -2337,7 +2816,10 @@ async function init() {
       stored.boosts && typeof stored.boosts === 'object' ? stored.boosts : {},
     ).map(([k, v]) => [Number(k), v]),
   );
-  settingsBtn.addEventListener('click', () => setSettingsOpen(!settingsOpen));
+  identifyToggle.addEventListener('click', openSongs);
+  songsBack.addEventListener('click', () => showView('media'));
+  settingsBtn.addEventListener('click', () => showView(currentView === 'settings' ? 'media' : 'settings'));
+  settingsBack.addEventListener('click', () => showView('media'));
   for (const [key, input] of Object.entries(settingInputs)) {
     input.checked = settings[key];
     input.addEventListener('change', () => void changeSetting(key, input.checked));
@@ -2361,6 +2843,67 @@ async function init() {
   gspeedReset.addEventListener('click', () => void changeGlobalSpeed(SPEED_DEFAULT));
   renderGlobalSpeed();
 
+  // songs view + identification settings
+  songsSearch.addEventListener('input', () => {
+    historySearch = songsSearch.value;
+    renderHistory();
+  });
+  songsExport.addEventListener('click', () => setExportOpen(!exportOpen));
+  songsExportMenu.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    const entries = filteredHistory();
+    if (!btn || !entries.length) return;
+    if (btn.classList.contains('export-csv')) download('media-control-songs.csv', exportCsv(entries), 'text/csv');
+    else if (btn.classList.contains('export-json')) download('media-control-songs.json', exportJson(entries), 'application/json');
+    else if (btn.classList.contains('export-text')) void copyText(exportText(entries));
+    setExportOpen(false);
+  });
+  historyClear.addEventListener('click', () => {
+    clearConfirming = true;
+    renderHistory();
+  });
+  historyClearNo.addEventListener('click', () => {
+    clearConfirming = false;
+    renderHistory();
+  });
+  historyClearYes.addEventListener('click', () => {
+    clearConfirming = false;
+    songHistory = [];
+    renderHistory();
+    void chrome.runtime.sendMessage({ type: 'mcp-identify-history-clear' }).catch(() => {});
+  });
+  for (const btn of serviceButtons) {
+    btn.addEventListener('click', () => {
+      const value = btn.dataset.serviceValue;
+      if (btn.disabled || settings.identifyService === value) return;
+      settings = { ...settings, identifyService: value };
+      renderSettings();
+      void changeSetting('identifyService', value);
+    });
+  }
+  auddSave.addEventListener('click', () => {
+    const value = auddKeyInput.value.trim();
+    if (!value) return;
+    auddKeyInput.value = ''; // the key is never rendered back
+    void chrome.storage.local.set({ [AUDD_KEY]: value }).catch(() => {});
+  });
+  auddRemove.addEventListener('click', () => {
+    void chrome.storage.local.remove(AUDD_KEY).catch(() => {});
+    // AudD is not selectable without a key: fall back to Shazam
+    if (settings.identifyService === 'audd') {
+      settings = { ...settings, identifyService: 'shazam' };
+      renderSettings();
+      void changeSetting('identifyService', 'shazam');
+    }
+  });
+  identifyTest.addEventListener('click', () => {
+    showView('songs');
+    startIdentifyOnActiveTab();
+  });
+  for (const link of document.querySelectorAll('[data-open]')) {
+    link.addEventListener('click', () => openLink(link.dataset.open));
+  }
+
   pinnedTabId = typeof stored.target === 'number' ? stored.target : null;
   const recentIds = Array.isArray(stored.recent)
     ? stored.recent.filter((n) => typeof n === 'number')
@@ -2377,6 +2920,7 @@ async function init() {
         applyTheme(s.theme);
         renderTheme();
         for (const [key, input] of Object.entries(settingInputs)) input.checked = s[key];
+        if (currentView === 'settings') renderSettings();
       });
     }
     if (area === 'local' && changes.speed) {
@@ -2411,6 +2955,24 @@ async function init() {
       );
       for (const r of rows.values()) updateRow(r);
     }
+    if (area === 'session' && changes.identify) {
+      identifyStates = new Map(
+        Object.entries(changes.identify.newValue ?? {}).map(([k, v]) => [Number(k), v]),
+      );
+      if (currentView === 'songs') renderSongs();
+    }
+    if (area === 'local' && changes.songHistory) {
+      songHistory = Array.isArray(changes.songHistory.newValue) ? changes.songHistory.newValue : [];
+      if (currentView === 'songs') renderHistory();
+    }
+    if (area === 'local' && changes.auddKey) {
+      auddKeySaved = typeof changes.auddKey.newValue === 'string' && !!changes.auddKey.newValue;
+      if (currentView === 'settings') renderSettings();
+    }
+    if (area === 'local' && changes.identifyStatus) {
+      identifyStatus = changes.identifyStatus.newValue ?? null;
+      if (currentView === 'settings') renderSettings();
+    }
     if (area !== 'session' || !('target' in changes)) return;
     const v = changes.target.newValue;
     const next = typeof v === 'number' ? v : null;
@@ -2433,6 +2995,7 @@ async function init() {
   chrome.tabs.onActivated?.addListener?.(({ tabId }) => {
     activeTabId = tabId;
     for (const r of rows.values()) updateRow(r);
+    if (currentView === 'songs') renderSongs();
   });
 
   // ask the background to reconcile speed enforcement and the boost pipeline
