@@ -155,6 +155,7 @@
             };
             entry.reject = (e) => {
               entry.settled = true;
+              entry.rejected = true; // a refused getUserMedia produces no track
               reject(e);
             };
             gumCalls.push(entry);
@@ -1248,7 +1249,7 @@
       reuseStops.length === 1 && reuseStops[0].reqId === reuseNewReq &&
         reuseOriginalCall.track.stopCalls === 1 &&
         gumCalls.reduce((n, call) => n + call.track.stopCalls, 0) === reuseTrackStops + 1 &&
-        gumCalls.every((call) => !call.settled || call.track.stopped || call.track.ended),
+        gumCalls.every((call) => !call.settled || call.rejected || call.track.stopped || call.track.ended),
       `stops=${JSON.stringify(reuseStops)} trackStops=${reuseOriginalCall.track.stopCalls} live=${gumCalls.filter((call) => !call.track.stopped && !call.track.ended).length}`);
     assert('reused source→gain→limiter→destination graph disconnects exactly once',
       reuseNodes[0].kind === 'source' && reuseNodes[1].kind === 'gain' && reuseNodes[2].kind === 'limiter' &&
@@ -1719,6 +1720,8 @@
     assert('a warm popup-open sync applies the in-memory override, not the stale storage snapshot',
       lastApply?.msg?.rate === 2.5,
       `lastApply=${JSON.stringify(lastApply?.msg)} (memory clobbered by the stale read)`);
+    mock.fireMessage({ type: 'mcp-speed-reset', tabId: 1 });
+    await until(async () => !((await chrome.storage.session.get('speedOverrides')).speedOverrides ?? {})[1]);
     await chrome.storage.local.set({ speed: 1 });
     await until(async () => ((await chrome.storage.session.get('speedManaged')).speedManaged ?? []).length === 0);
 
@@ -1746,6 +1749,8 @@
     assert('a page-reported rate is clamped to the supported range (0 -> 0.25×)',
       clamped?.rate === 0.25,
       `override=${JSON.stringify(clamped)}`);
+    mock.fireMessage({ type: 'mcp-speed-reset', tabId: 1 });
+    await until(async () => !((await chrome.storage.session.get('speedOverrides')).speedOverrides ?? {})[1]);
     await chrome.storage.local.set({ speed: 1 });
     await until(async () => ((await chrome.storage.session.get('speedManaged')).speedManaged ?? []).length === 0);
 
@@ -1990,6 +1995,10 @@
     const shazamCalls = [];
     window.fetch = async (url, init) => {
       shazamCalls.push({ url: String(url), init });
+      if (fetchMode === 'timeout') {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      }
+      if (fetchMode === 'network') throw new TypeError('Failed to fetch');
       if (fetchMode === 'error') return new Response('upstream down', { status: 503 });
       if (fetchMode === 'none') return new Response(JSON.stringify({ matches: [] }), { status: 200 });
       return new Response(
@@ -2154,14 +2163,190 @@
         { title: 'Hello, "world"', artist: '=SUM(A1)', album: '+x', at: 0, sourceUrl: '-danger', links: {} },
       ]);
       assert(
-        'CSV quotes fields and defuses formula prefixes',
+        'CSV starts with a UTF-8 BOM, quotes fields and defuses formula prefixes',
         csv.includes('"Hello, ""world"""') &&
           csv.includes(`"'=SUM(A1)"`) &&
           csv.includes(`"'+x"`) &&
           csv.includes(`"'-danger"`) &&
-          csv.startsWith('"Title","Artist"'),
-        csv,
+          csv.startsWith('\uFEFF"Title","Artist"'),
+        JSON.stringify(csv.slice(0, 20)),
       );
+    }
+
+    // Provider request timeout: both services pass a timeout signal and turn a
+    // TimeoutError/AbortError into a service error, never a capture timeout.
+    {
+      const { shazamRecognize, auddRecognize } = await import(extBase + 'providers.js');
+      const failure = async (fn) => {
+        try {
+          await fn();
+          return null;
+        } catch (e) {
+          return String(e?.message ?? e);
+        }
+      };
+      fetchMode = 'timeout';
+      const shazamTimedOut = await failure(() => shazamRecognize(chord));
+      const shazamSignal = shazamCalls.at(-1)?.init?.signal;
+      const auddTimedOut = await failure(() => auddRecognize(chord, 'test-token'));
+      const auddSignal = shazamCalls.at(-1)?.init?.signal;
+      fetchMode = 'network';
+      const shazamNetwork = await failure(() => shazamRecognize(chord));
+      const auddNetwork = await failure(() => auddRecognize(chord, 'test-token'));
+      fetchMode = 'match';
+      assert(
+        'both providers pass a timeout signal and report timeouts/network failures as service errors',
+        shazamTimedOut === 'Shazam request timed out' &&
+          auddTimedOut === 'AudD request timed out' &&
+          shazamSignal instanceof AbortSignal &&
+          auddSignal instanceof AbortSignal &&
+          shazamSignal !== auddSignal &&
+          shazamNetwork === 'Shazam network error: Failed to fetch' &&
+          auddNetwork === 'AudD network error: Failed to fetch',
+        `shazam=${shazamTimedOut} audd=${auddTimedOut} net=${shazamNetwork}/${auddNetwork} signals=${shazamSignal instanceof AbortSignal}/${auddSignal instanceof AbortSignal}`,
+      );
+
+      fetchMode = 'timeout';
+      await startIdentifyAndTap();
+      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s
+      const timedOut = await until(async () => (await identifyStateFor())?.state === 'service-error');
+      const timedOutEntry = await identifyStateFor();
+      const statusTimedOut = await until(async () => {
+        const status = (await chrome.storage.local.get('identifyStatus')).identifyStatus;
+        return status?.ok === false && /request timed out/.test(status?.error ?? '');
+      });
+      assert(
+        'a provider timeout lands as a timed-out service error, not Capture timed out',
+        timedOut &&
+          timedOutEntry?.error === 'Service not responding' &&
+          /Shazam request timed out/.test(timedOutEntry?.errorDetails ?? '') &&
+          !/capture/i.test(timedOutEntry?.errorDetails ?? '') &&
+          statusTimedOut,
+        `state=${JSON.stringify(timedOutEntry)} status=${JSON.stringify((await chrome.storage.local.get('identifyStatus')).identifyStatus)}`,
+      );
+      fetchMode = 'match';
+    }
+
+    // Shortcut feedback: … while listening (even with the count badge off),
+    // ✓ on match, ! otherwise, then the count returns after 4 s. Invocation
+    // also records a timestamp the popup uses to open on Songs.
+    {
+      mock.fireActivated(identifyTarget.id);
+      await until(async () => (await chrome.tabs.query({ active: true }))[0]?.id === identifyTarget.id);
+      const badAudible = (await chrome.tabs.query({ audible: true })).length;
+      const expectedCountBadge = badAudible ? String(badAudible) : '';
+      fetchMode = 'match';
+      const gumBefore = gumCalls.length;
+      const workletsBefore = workletNodes.length;
+      mock.fireCommand('identify-song');
+      const shortcutTapStarted = await until(() => gumCalls.length > gumBefore);
+      const shortcutBadgeListening = await until(() => mock.badgeText() === '…');
+      const shortcutStamp = (await chrome.storage.session.get('identifyShortcutAt')).identifyShortcutAt;
+      gumCalls.at(-1)?.resolve();
+      const shortcutBuilt = await until(() => workletNodes.length > workletsBefore);
+      await new Promise((r) => setTimeout(r, 150));
+      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s
+      const shortcutMatched = await until(async () => (await identifyStateFor())?.state === 'matched');
+      const matchBadge = await until(() => mock.badgeText() === '✓');
+      assert(
+        'shortcut shows … while listening and records a timestamp for the popup',
+        shortcutTapStarted &&
+          shortcutBuilt &&
+          shortcutBadgeListening &&
+          Number.isFinite(shortcutStamp) &&
+          Math.abs(Date.now() - shortcutStamp) < 2000,
+        `tap=${shortcutTapStarted} built=${shortcutBuilt} listeningBadge=${shortcutBadgeListening} stamp=${shortcutStamp}`,
+      );
+      assert(
+        'shortcut match paints ✓ and the playing count returns after 4 s',
+        shortcutMatched && matchBadge && (await until(() => mock.badgeText() === expectedCountBadge, 6000)),
+        `matched=${shortcutMatched} badgeNow=${mock.badgeText()} expected=${JSON.stringify(expectedCountBadge)}`,
+      );
+
+      // Count badge off: identification still owns the badge (…, then ! for a
+      // failed shortcut run), then the badge clears instead of showing a count.
+      await chrome.storage.local.set({
+        settings: {
+          autoPauseOnOpen: false,
+          badge: false,
+          recentTabs: true,
+          theme: 'system',
+          identifyService: 'shazam',
+        },
+      });
+      const badgeOffCleared = await until(() => mock.badgeText() === '');
+      fetchMode = 'error';
+      const gumBeforeOff = gumCalls.length;
+      const workletsBeforeOff = workletNodes.length;
+      mock.fireCommand('identify-song');
+      const offTapStarted = await until(() => gumCalls.length > gumBeforeOff);
+      const offListeningBadge = await until(() => mock.badgeText() === '…');
+      gumCalls.at(-1)?.resolve();
+      const offBuilt = await until(() => workletNodes.length > workletsBeforeOff);
+      await new Promise((r) => setTimeout(r, 150));
+      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s -> 503 service error
+      const offErrored = await until(async () => (await identifyStateFor())?.state === 'service-error');
+      const failureBadge = await until(() => mock.badgeText() === '!');
+      assert(
+        'with the count badge off, identification still shows … then ! for a failed shortcut',
+        badgeOffCleared && offTapStarted && offBuilt && offListeningBadge && offErrored && failureBadge,
+        `cleared=${badgeOffCleared} tap=${offTapStarted} built=${offBuilt} listening=${offListeningBadge} err=${offErrored} badgeNow=${mock.badgeText()}`,
+      );
+      assert(
+        'shortcut feedback clears after 4 s when the count badge is off',
+        await until(() => mock.badgeText() === '', 6000),
+        `badge="${mock.badgeText()}"`,
+      );
+      await chrome.storage.local.set({
+        settings: {
+          autoPauseOnOpen: false,
+          badge: true,
+          recentTabs: true,
+          theme: 'system',
+          identifyService: 'shazam',
+        },
+      });
+      await until(() => mock.badgeText() === expectedCountBadge);
+      fetchMode = 'match';
+    }
+
+    // History position is the match-time position rewound by the captured
+    // audio span in media time (captured seconds × playback rate), floored at 0.
+    {
+      const targetEl = mock.tabs.get(identifyTarget.id)._elements[0];
+      await chrome.storage.local.set({ songHistory: [] });
+      targetEl.currentTime = 50;
+      targetEl.playbackRate = 2;
+      await startIdentifyAndTap();
+      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s captured -> 8 media seconds
+      const rewound = await until(async () => {
+        const history = (await chrome.storage.local.get('songHistory')).songHistory ?? [];
+        return history[0]?.positionSec === 42;
+      });
+      const rewoundEntry = (await chrome.storage.local.get('songHistory')).songHistory?.[0];
+      assert(
+        'history position rewinds by captured seconds × playback rate (50 - 4×2 = 42)',
+        rewound && rewoundEntry?.positionSec === 42,
+        `entry=${JSON.stringify(rewoundEntry)}`,
+      );
+
+      await chrome.storage.local.set({ songHistory: [] });
+      targetEl.currentTime = 3;
+      targetEl.playbackRate = 1.5;
+      await startIdentifyAndTap();
+      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s -> 6 media seconds; 3 - 6 floors at 0
+      const floored = await until(async () => {
+        const history = (await chrome.storage.local.get('songHistory')).songHistory ?? [];
+        return history.length > 0 && history[0]?.positionSec === 0;
+      });
+      const flooredEntry = (await chrome.storage.local.get('songHistory')).songHistory?.[0];
+      assert(
+        'history position floors at 0 when the captured span exceeds the match-time position',
+        floored && flooredEntry?.positionSec === 0,
+        `entry=${JSON.stringify(flooredEntry)}`,
+      );
+      targetEl.currentTime = 30;
+      targetEl.playbackRate = 1;
     }
 
     // --- report ------------------------------------------------------------------

@@ -374,106 +374,478 @@ async function main() {
        })()`,
       true,
     );
-    // --- songs view UI smoke -----------------------------------------------------
-    // The view switch, history rendering, search filter, row actions, export
-    // menu and clear-all confirm all run against the real popup DOM.
+    // --- songs view UI + v2.3.1 regression checks --------------------------------
+    // Exercises the real popup DOM: status card states, error translations,
+    // history layout/dates/actions, art fallbacks, focus restoration, settings
+    // shortcuts, AudD key save, and the identify-storage render isolation.
     const songsUi = await evalIn(
       cdp,
       pmSession,
       `(async () => {
          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-         const now = Date.now();
-         await chrome.storage.local.set({ songHistory: [
+         const until = async (fn, label, ms = 5000) => {
+           const end = Date.now() + ms;
+           let last;
+           while (Date.now() < end) {
+             last = await fn();
+             if (last) return last;
+             await sleep(25);
+           }
+           throw new Error(label + ' timed out; last=' + JSON.stringify(last));
+         };
+         const failures = [];
+         const expect = (name, ok, detail) => {
+           if (!ok) failures.push(detail === undefined ? name : name + ': ' + JSON.stringify(detail));
+         };
+         const text = (node) => (node ? node.textContent.trim() : '');
+         const buttonTexts = (root) => root ? [...root.querySelectorAll('button')].map((b) => text(b)) : [];
+
+         const createdUrls = [];
+         const originalTabsCreate = chrome.tabs.create;
+         chrome.tabs.create = async (props) => {
+           createdUrls.push(props?.url);
+           return { id: 9999 };
+         };
+         const clipboardWrites = [];
+         const originalClipboardDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+         try {
+           Object.defineProperty(navigator, 'clipboard', {
+             configurable: true,
+             value: { writeText: async (value) => { clipboardWrites.push(value); } },
+           });
+         } catch {}
+
+         const tab1 = chrome._mock.tabs.get(1);
+         const now = new Date();
+         const nowMs = Date.now();
+         const expectedToday = new Date(nowMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+         const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 15, 4).getTime();
+         const otherMonth = now.getMonth() === 0 ? 6 : 0;
+         const sameYearDate = new Date(now.getFullYear(), otherMonth, 14, 12, 0);
+         const sameYearMs = sameYearDate.getTime();
+         const expectedSameYear = sameYearDate.toLocaleDateString([], { month: 'short', day: 'numeric' });
+         const prevYearDate = new Date(now.getFullYear() - 1, 5, 14, 12, 0);
+         const prevYearMs = prevYearDate.getTime();
+         const expectedPrevYear = prevYearDate.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+         const baseHistory = [
            { id: 's1', title: 'Song One', artist: 'Artist One', album: 'Album', art: null,
              links: { shazam: 'https://www.shazam.com/track/1' }, service: 'shazam',
-             sourceUrl: 'https://www.youtube.com/watch?v=x', tabTitle: 'YouTube', positionSec: 12, at: now },
-           { id: 's2', title: '=Formula', artist: '@Artist', album: '', art: null, links: {},
-             service: 'shazam', sourceUrl: 'https://open.spotify.com/track/2', tabTitle: 'Spotify', positionSec: 0, at: now - 1000 },
-         ] });
+             sourceUrl: 'https://www.youtube.com/watch?v=x', tabTitle: 'YouTube', positionSec: 12, at: nowMs },
+           { id: 's2', title: 'Yesterday Song', artist: 'Artist Two', album: '', art: null, links: {},
+             service: 'shazam', sourceUrl: 'https://open.spotify.com/track/2', tabTitle: 'Spotify', positionSec: 0, at: yesterday },
+           { id: 's3', title: 'Older Song', artist: 'Artist Three', album: '', art: null, links: {},
+             service: 'shazam', sourceUrl: 'https://vimeo.com/3', tabTitle: 'Vimeo', positionSec: 0, at: sameYearMs },
+           { id: 's4', title: '=Formula', artist: '@Artist', album: '', art: null, links: {},
+             service: 'shazam', sourceUrl: 'https://open.spotify.com/track/4', tabTitle: 'Spotify', positionSec: 0, at: prevYearMs },
+         ];
+         await chrome.storage.local.set({ songHistory: baseHistory });
          await sleep(50);
+
+         // Open Songs from Settings (the popup harness starts on the settings view after theme checks)
          document.getElementById('identify-toggle').click();
-         await sleep(50);
-         const open = !document.getElementById('songs-view').hidden && document.getElementById('media-view').hidden;
-         const rows = document.querySelectorAll('.song-row').length;
-         const firstTitle = document.querySelector('.song-row .song-title')?.textContent;
-         document.querySelector('.song-row .song-more').click();
-         const marks = await (async () => {
-           const end = Date.now() + 5000;
-           const read = () => [...document.querySelectorAll('.brandmark > svg')].map((s) => {
-             const sr = s.getBoundingClientRect();
-             const gr = (s.querySelector('g') ?? s.firstElementChild ?? s).getBoundingClientRect();
-             const visible =
-               Math.min(sr.right, gr.right) > Math.max(sr.left, gr.left) &&
-               Math.min(sr.bottom, gr.bottom) > Math.max(sr.top, gr.top);
-             return { rw: Math.round(sr.width), rh: Math.round(sr.height), hw: Math.round(s.parentElement?.getBoundingClientRect().width ?? 0), visible };
-           });
-           while (Date.now() < end) {
-             if (document.querySelectorAll('.brandmark > svg').length === 4) break;
-             await sleep(50);
-           }
-           return read();
-         })();
-         const themeColors = await (async () => {
-           const root = document.documentElement;
-           const out = {};
-           for (const theme of ['light', 'dark']) {
-             root.dataset.theme = theme;
-             await sleep(30);
-             const mark = document.querySelector('.brandmark svg');
-             const row = document.querySelector('.song-row');
-             out[theme] = {
-               mark: mark ? getComputedStyle(mark).color : null,
-               row: row ? getComputedStyle(row).backgroundColor : null,
-               card: getComputedStyle(document.querySelector('.match-card') ?? row).borderColor,
-             };
-           }
-           root.dataset.theme = 'system';
-           return out;
-         })();
-         await sleep(30);
-         const actions = [...document.querySelectorAll('.song-row .song-actions .menu-item')].map((b) => b.getAttribute('aria-label') ?? b.textContent.trim());
-         document.querySelector('.song-row .song-more').click();
+         await until(() => !document.getElementById('songs-view').hidden, 'songs view opens');
+         expect('note button opens songs', !document.getElementById('songs-view').hidden && document.getElementById('media-view').hidden);
+         expect('note button marks expanded', document.getElementById('identify-toggle').getAttribute('aria-expanded') === 'true' && document.getElementById('identify-toggle').classList.contains('on'));
+         expect('opening songs focuses Back', document.activeElement === document.getElementById('songs-back'), text(document.activeElement));
+         expect('idle status card is the single status card', !!document.querySelector('#songs-status .identify-row') && !document.querySelector('#songs-status .match-card') && !document.querySelector('#songs-status .result-card'));
+         expect('idle card offers Identify this tab + Listen', text(document.querySelector('#songs-status .identify-row-label')) === 'Identify this tab' && !!document.querySelector('#songs-status .identify-row .text-btn'));
+
+         // History: single container, divider rows, dates, 11px muted meta
+         const historyRows = [...document.querySelectorAll('#history-list .song-row')];
+         expect('history renders all four rows', historyRows.length === 4 && !document.getElementById('history-list').hidden, historyRows.length);
+         expect('history footer count', text(document.getElementById('history-count')) === '4 songs', text(document.getElementById('history-count')));
+         expect('history search and export visible', !document.getElementById('songs-search-wrap').hidden && !document.getElementById('songs-export-wrap').hidden);
+         expect('history empty state hidden', document.getElementById('history-empty').hidden);
+         const metaOf = (title) => {
+           const row = [...document.querySelectorAll('#history-list .song-row')].find((r) => text(r.querySelector('.song-title')) === title);
+           return row ? text(row.querySelector('.song-meta')) : '';
+         };
+         const metaStyle = getComputedStyle(document.querySelector('#history-list .song-meta'));
+         expect('history meta is 11px', metaStyle.fontSize === '11px', metaStyle.fontSize);
+         expect('today meta shows time + host', metaOf('Song One') === expectedToday + ' \u00b7 youtube.com', metaOf('Song One'));
+         expect('yesterday meta shows Yesterday', metaOf('Yesterday Song') === 'Yesterday \u00b7 open.spotify.com', metaOf('Yesterday Song'));
+         expect('older meta shows same-year date', metaOf('Older Song') === expectedSameYear + ' \u00b7 vimeo.com', metaOf('Older Song'));
+         expect('previous-year meta includes the year', metaOf('=Formula') === expectedPrevYear + ' \u00b7 open.spotify.com', metaOf('=Formula'));
+         const fallbackLetters = [...document.querySelectorAll('#history-list .song-art')].map((n) => text(n));
+         expect('no-art history rows use letter tiles', fallbackLetters.includes('S') && fallbackLetters.includes('Y') && fallbackLetters.includes('O'), fallbackLetters);
+
+         // Expand the first row: 3-column action grid + right-aligned danger Delete
+         document.querySelector('#history-list .song-row .song-main').click();
+         await until(() => !!document.querySelector('#history-list .song-row .song-expanded'), 'row expands');
+         const expanded = document.querySelector('#history-list .song-row .song-expanded');
+         const actionButtons = [...expanded.querySelectorAll('.song-actions .text-btn')].map((b) => text(b));
+         expect('expanded actions are the six plain text buttons', JSON.stringify(actionButtons) === JSON.stringify(['Copy', 'YouTube', 'Spotify', 'Apple Music', 'Shazam', 'Source']), actionButtons);
+         const gridColumns = getComputedStyle(expanded.querySelector('.song-actions')).gridTemplateColumns.split(' ').filter(Boolean).length;
+         expect('expanded actions use a 3-column grid', gridColumns === 3, gridColumns);
+         const del = expanded.querySelector('.song-delete .text-btn');
+         const actionsRect = expanded.querySelector('.song-actions').getBoundingClientRect();
+         const deleteWrapRect = expanded.querySelector('.song-delete').getBoundingClientRect();
+         const delRect = del?.getBoundingClientRect();
+         const deleteAligned =
+           !!del && text(del) === 'Delete' &&
+           Math.abs(delRect.right - actionsRect.right) <= 1 &&
+           deleteWrapRect.top >= actionsRect.bottom &&
+           getComputedStyle(del).color !== getComputedStyle(expanded.querySelector('.song-actions .text-btn')).color;
+         expect('delete sits below right-aligned in danger style', deleteAligned, del ? { text: text(del), del: getComputedStyle(del).color, action: getComputedStyle(expanded.querySelector('.song-actions .text-btn')).color, delRight: Math.round(delRect.right), actionsRight: Math.round(actionsRect.right), deleteTop: Math.round(deleteWrapRect.top), actionsBottom: Math.round(actionsRect.bottom) } : null);
+         expect('history list is one rounded container', getComputedStyle(document.getElementById('history-list')).borderRadius !== '0px' && getComputedStyle(document.querySelector('#history-list .song-row')).borderRadius === '0px');
+
+         // Copy + Source actions
+         const actionByText = (label) => [...expanded.querySelectorAll('.song-actions .text-btn')].find((b) => text(b) === label);
+         actionByText('Copy').click();
+         await until(() => clipboardWrites.length > 0, 'copy writes clipboard');
+         expect('expanded Copy copies Artist – Title', clipboardWrites.at(-1) === 'Artist One \u2013 Song One', clipboardWrites.at(-1));
+         actionByText('Source').click();
+         await until(() => createdUrls.some((u) => u && u.includes('youtube.com/watch')), 'source opens');
+         expect('Source link carries the rewinded position', createdUrls.at(-1) === 'https://www.youtube.com/watch?v=x&t=12s', createdUrls.at(-1));
+
+         // Bug 2: identify progress ticks must not rebuild history or steal focus
          const search = document.getElementById('songs-search');
+         search.focus();
+         const listBefore = document.getElementById('history-list');
+         const rowBefore = listBefore.querySelector('.song-row');
+         const expandedBefore = rowBefore.querySelector('.song-expanded');
+         expect('setup: search focused and row expanded', document.activeElement === search && !!expandedBefore);
+
+         let reqSeq = 200;
+         const baseState = (extra = {}) => ({
+           reqId: ++reqSeq,
+           capturedSec: 0,
+           targetSec: 12,
+           service: 'shazam',
+           tabTitle: tab1.title,
+           sourceUrl: tab1.url,
+           startedAt: Date.now(),
+           updatedAt: Date.now(),
+           ...extra,
+         });
+         const seedIdentify = async (entry) => {
+           await chrome.storage.session.set({ identify: entry ? { 1: entry } : {} });
+           await sleep(30);
+         };
+
+         const progressRun = baseState({ state: 'listening', capturedSec: 2 });
+         await seedIdentify(progressRun);
+         await until(() => !!document.querySelector('#songs-status .listen-card'), 'listening card appears');
+         expect('listening card shows progress and Cancel', text(document.querySelector('.listen-sub')) === 'Listening\u2026 2 of 12 s' && buttonTexts(document.querySelector('.listen-card')).includes('Cancel'), text(document.querySelector('.listen-sub')));
+         expect('listening card replaces the idle card (no stacking)', !document.querySelector('#songs-status .identify-row'));
+         const waveBefore = document.querySelector('.listen-wave');
+         await seedIdentify({ ...progressRun, capturedSec: 3, updatedAt: Date.now() });
+         await until(() => text(document.querySelector('.listen-sub')) === 'Listening\u2026 3 of 12 s', 'listening progress tick');
+         const progressOnly = document.querySelector('.listen-wave') === waveBefore;
+         expect('progress tick updates the readout without rebuilding the waveform', progressOnly);
+         await seedIdentify({ ...progressRun, state: 'matching', capturedSec: 4, updatedAt: Date.now() });
+         await until(() => text(document.querySelector('.listen-sub')) === 'Matching\u2026', 'matching text');
+         expect('matching update keeps the same card node', document.querySelector('.listen-wave') === waveBefore);
+         expect('identify ticks preserve history DOM, expansion and search focus', document.getElementById('history-list') === listBefore && rowBefore.isConnected && rowBefore.querySelector('.song-expanded') === expandedBefore && document.activeElement === search, { list: document.getElementById('history-list') === listBefore, connected: rowBefore.isConnected, focused: document.activeElement === search });
+         document.querySelector('.listen-card .text-btn').click();
+         await until(() => chrome._mock.identifyMessages.some((m) => m.type === 'mcp-identify-cancel' && m.tabId === 1), 'cancel message');
+
+         // Bug 1: terminal states are URL-scoped and expire after 5 minutes
+         const match = { title: 'Midnight City', artist: 'M83', album: "Hurry Up, We're Dreaming", art: null, links: { shazam: 'https://www.shazam.com/track/2' } };
+         await seedIdentify(baseState({ state: 'matched', match, sourceUrl: 'https://www.youtube.com/watch?v=somewhere-else' }));
+         await until(() => !!document.querySelector('#songs-status .identify-row'), 'URL mismatch shows idle');
+         expect('stored match on another URL is not shown', !document.querySelector('.match-card'));
+         await seedIdentify(baseState({ state: 'matched', match, updatedAt: Date.now() - 5 * 60 * 1000 - 1000 }));
+         await until(() => !!document.querySelector('#songs-status .identify-row'), 'expired result shows idle');
+         expect('stored result older than 5 min is not shown', !document.querySelector('.match-card'));
+         await seedIdentify(baseState({ state: 'listening', capturedSec: 2, sourceUrl: 'https://other.example/page', updatedAt: Date.now() - 10 * 60 * 1000 }));
+         await until(() => !!document.querySelector('#songs-status .listen-card'), 'running state exempt from URL/TTL');
+         expect('running state stays visible regardless of URL/TTL', !!document.querySelector('.listen-card'));
+
+         // Match card: 56px art fallback, typography, buttons, link grid
+         const matchState = baseState({ state: 'matched', match });
+         await seedIdentify(matchState);
+         await until(() => !!document.querySelector('#songs-status .match-card'), 'match card appears');
+         const matchCard = document.querySelector('#songs-status .match-card');
+         expect('match card replaces idle/listen card', !document.querySelector('#songs-status .identify-row') && !document.querySelector('#songs-status .listen-card'));
+         const fallbackArt = matchCard.querySelector('.match-art-fallback');
+         expect('match without art uses note-icon tile', !!fallbackArt && !!fallbackArt.querySelector('svg'), !!fallbackArt);
+         const artBox = matchCard.querySelector('.match-art').getBoundingClientRect();
+         expect('match art is 56px', Math.round(artBox.width) === 56 && Math.round(artBox.height) === 56, { w: Math.round(artBox.width), h: Math.round(artBox.height) });
+         expect('match typography matches spec', text(matchCard.querySelector('.match-title')) === 'Midnight City' && getComputedStyle(matchCard.querySelector('.match-title')).fontSize === '15px' && getComputedStyle(matchCard.querySelector('.match-title')).fontWeight === '590' && getComputedStyle(matchCard.querySelector('.match-artist')).fontSize === '12px' && getComputedStyle(matchCard.querySelector('.match-album')).fontSize === '11px');
+         expect('match artist/album text', text(matchCard.querySelector('.match-artist')) === 'M83' && text(matchCard.querySelector('.match-album')) === "Hurry Up, We're Dreaming");
+         const primaryButtons = [...matchCard.querySelectorAll('.match-primary .text-btn')].map((b) => text(b));
+         expect('match row 1 is Copy (primary) + Listen again', JSON.stringify(primaryButtons) === JSON.stringify(['Copy', 'Listen again']) && matchCard.querySelector('.match-primary .text-btn').classList.contains('primary'), primaryButtons);
+         const linkButtons = [...matchCard.querySelectorAll('.match-links .text-btn')].map((b) => text(b));
+         expect('match row 2 links YouTube/Spotify/Apple Music/Shazam', JSON.stringify(linkButtons) === JSON.stringify(['YouTube', 'Spotify', 'Apple Music', 'Shazam']), linkButtons);
+         const linkColumns = getComputedStyle(matchCard.querySelector('.match-links')).gridTemplateColumns.split(' ').filter(Boolean).length;
+         expect('match links use equal-width auto-fit columns', linkColumns === 4, linkColumns);
+         matchCard.querySelector('.match-primary .text-btn').click();
+         await until(() => clipboardWrites.at(-1) === 'M83 \u2013 Midnight City', 'match Copy');
+         expect('match Copy copies Artist – Title', clipboardWrites.at(-1) === 'M83 \u2013 Midnight City', clipboardWrites.at(-1));
+         [...matchCard.querySelectorAll('.match-links .text-btn')].find((b) => text(b) === 'Shazam').click();
+         await until(() => createdUrls.at(-1) === 'https://www.shazam.com/track/2', 'match Shazam link');
+         const messagesBeforeAgain = chrome._mock.identifyMessages.length;
+         [...matchCard.querySelectorAll('.match-primary .text-btn')].find((b) => text(b) === 'Listen again').click();
+         await until(() => chrome._mock.identifyMessages.length > messagesBeforeAgain && chrome._mock.identifyMessages.at(-1).type === 'mcp-identify-start', 'Listen again sends start');
+
+         // Match without provider Shazam link: three links; broken artwork falls back
+         await seedIdentify(baseState({ state: 'matched', match: { title: 'No Art Song', artist: 'Someone', album: null, art: null, links: {} } }));
+         await until(() => text(document.querySelector('.match-title')) === 'No Art Song', 'second match');
+         const linkButtons3 = [...document.querySelectorAll('.match-links .text-btn')].map((b) => text(b));
+         expect('match without Shazam link has three links', JSON.stringify(linkButtons3) === JSON.stringify(['YouTube', 'Spotify', 'Apple Music']), linkButtons3);
+         const linkTracks3 = getComputedStyle(document.querySelector('.match-links')).gridTemplateColumns.split(' ').filter((v) => parseFloat(v) > 0);
+         const linkWidths3 = [...document.querySelectorAll('.match-links .text-btn')].map((b) => Math.round(b.getBoundingClientRect().width));
+         expect('three match links fill three equal columns', linkTracks3.length === 3 && new Set(linkWidths3).size === 1 && linkWidths3[0] > 100, { tracks: linkTracks3, widths: linkWidths3 });
+         await seedIdentify(baseState({ state: 'matched', match: { title: 'Broken Cover', artist: 'Artist', album: null, art: 'https://img.invalid/cover.jpg', links: {} } }));
+         await until(() => !!document.querySelector('#songs-status .match-card img.match-art'), 'broken art img appears');
+         document.querySelector('#songs-status img.match-art').dispatchEvent(new Event('error'));
+         await until(() => !!document.querySelector('#songs-status .match-art-fallback svg'), 'broken art falls back to note tile');
+         expect('failed match artwork falls back to note-icon tile', !document.querySelector('#songs-status img.match-art'));
+
+         // Errors and result cards
+         const verifyResult = async (label, extra, expected) => {
+           await seedIdentify(baseState(extra));
+           await until(() => text(document.querySelector('.result-title')) === expected.title && text(document.querySelector('.result-sentence')) === expected.sentence, label + ' result card');
+           const card = document.querySelector('.result-card');
+           expect(label + ': no idle row stacked', !document.querySelector('#songs-status .identify-row') && !document.querySelector('#songs-status .match-card'));
+           expect(label + ': title style', document.querySelector('.result-title').classList.contains('error') === expected.error);
+           const buttons = buttonTexts(card.querySelector('.error-actions'));
+           expect(label + ': actions', JSON.stringify(buttons) === JSON.stringify(expected.buttons), buttons);
+           if (expected.raw) {
+             const detail = card.querySelector('.result-detail');
+             expect(label + ': raw text hidden until Details', !!detail && detail.hidden && text(detail) === expected.raw && !card.textContent.replace(text(detail), '').includes(expected.raw), detail ? text(detail) : null);
+             const detailsBtn = [...card.querySelectorAll('.error-actions .text-btn')].find((b) => text(b) === 'Details');
+             detailsBtn.click();
+             expect(label + ': Details reveals raw text', !detail.hidden && detailsBtn.getAttribute('aria-expanded') === 'true');
+             detailsBtn.click();
+             expect(label + ': Details collapses again', detail.hidden && detailsBtn.getAttribute('aria-expanded') === 'false');
+           } else {
+             expect(label + ': no Details without raw text', !card.querySelector('.result-detail'));
+           }
+         };
+         await verifyResult('timeout', { state: 'service-error', service: 'shazam', error: 'Service not responding', errorDetails: 'Shazam request timed out' },
+           { title: 'Request timed out', sentence: 'Shazam took too long to respond. Try again in a moment.', error: true, raw: 'Shazam request timed out', buttons: ['Retry', 'Details'] });
+         await verifyResult('network', { state: 'service-error', service: 'shazam', error: 'Service not responding', errorDetails: 'Shazam network error: Failed to fetch' },
+           { title: 'Connection failed', sentence: "Couldn't reach Shazam. Check your connection and try again.", error: true, raw: 'Shazam network error: Failed to fetch', buttons: ['Retry', 'Details'] });
+         await verifyResult('429', { state: 'service-error', service: 'shazam', error: 'Service not responding', errorDetails: 'Shazam 429: rate limited' },
+           { title: 'Too many requests', sentence: 'Shazam is limiting requests. Try again shortly.', error: true, raw: 'Shazam 429: rate limited', buttons: ['Retry', 'Details'] });
+         await verifyResult('active stream', { state: 'capture-error', service: 'shazam', error: 'Capture failed', errorDetails: 'Cannot capture: active stream in use' },
+           { title: 'Tab already in use', sentence: 'Something else is capturing this tab.', error: true, raw: 'Cannot capture: active stream in use', buttons: ['Retry', 'Details'] });
+         await verifyResult('not invoked', { state: 'capture-error', service: 'shazam', error: 'Capture failed', errorDetails: 'tabCapture has not been invoked' },
+           { title: "Couldn't listen", sentence: 'Open Media Control while on this tab, then try again.', error: true, raw: 'tabCapture has not been invoked', buttons: ['Retry', 'Details'] });
+         await verifyResult('capture timeout', { state: 'capture-error', service: 'shazam', error: 'Capture failed', errorDetails: 'Capture timed out' },
+           { title: 'Listening timed out', sentence: "The recording didn't finish in time. Try again.", error: true, raw: 'Capture timed out', buttons: ['Retry', 'Details'] });
+         await verifyResult('silent', { state: 'silent', service: 'shazam', error: 'Nothing audible', errorDetails: null },
+           { title: 'Nothing audible', sentence: 'No sound was captured from this tab. Check that audio is playing, then try again.', error: false, buttons: ['Retry'] });
+         await verifyResult('no match', { state: 'none', service: 'shazam', error: 'No match', errorDetails: null },
+           { title: 'No match', sentence: "Couldn't recognize this audio with Shazam. Try again when the song is playing clearly.", error: false, buttons: ['Retry'] });
+
+         // Protected pages: URL decides even before raw text
+         chrome._mock.fireUpdated(1, { url: 'chrome://settings' });
+         await sleep(30);
+         await verifyResult('protected', { state: 'capture-error', service: 'shazam', error: 'Capture failed', errorDetails: 'Cannot access contents of this page', sourceUrl: 'chrome://settings' },
+           { title: "Can't listen to this page", sentence: "Chrome doesn't allow listening to this page.", error: true, raw: 'Cannot access contents of this page', buttons: ['Retry', 'Details'] });
+         chrome._mock.fireUpdated(1, { url: tab1.url });
+         await until(() => !!document.querySelector('#songs-status .identify-row'), 'restoring the URL clears the stale protected-page error');
+         expect('protected-page result hides once the tab leaves the protected URL', !document.querySelector('.result-card'));
+
+         // Retry re-fires identification on the active tab
+         await seedIdentify(baseState({ state: 'capture-error', service: 'shazam', error: 'Capture failed', errorDetails: 'Capture timed out' }));
+         await until(() => !!document.querySelector('.result-card'), 'retryable error card');
+         const retryBefore = chrome._mock.identifyMessages.length;
+         const retryCard = document.querySelector('.result-card');
+         const retryButton = [...retryCard.querySelectorAll('.error-actions .text-btn')].find((b) => text(b) === 'Retry');
+         retryButton.click();
+         await until(() => chrome._mock.identifyMessages.length > retryBefore, 'retry start');
+         expect('Retry starts identification', chrome._mock.identifyMessages.at(-1).type === 'mcp-identify-start' && chrome._mock.identifyMessages.at(-1).tabId === 1, chrome._mock.identifyMessages.at(-1));
+
+         // Search filters history; history DOM is rebuilt only on explicit history actions
+         await seedIdentify(baseState({ state: 'matched', match }));
+         await until(() => !!document.querySelector('.match-card'), 'match restored');
          search.value = 'Formula';
          search.dispatchEvent(new Event('input', { bubbles: true }));
          await sleep(30);
-         const filtered = document.querySelectorAll('.song-row').length;
+         expect('search filters history to one row', document.querySelectorAll('#history-list .song-row').length === 1 && text(document.querySelector('#history-list .song-title')) === '=Formula');
+         search.value = '';
+         search.dispatchEvent(new Event('input', { bubbles: true }));
+         await sleep(30);
+         expect('clearing search restores all rows', document.querySelectorAll('#history-list .song-row').length === 4);
+
+         // Export menu
          document.getElementById('songs-export').click();
-         const exportOpen = !document.getElementById('songs-export-menu').hidden;
+         expect('export menu opens', !document.getElementById('songs-export-menu').hidden && document.getElementById('songs-export').getAttribute('aria-expanded') === 'true');
          document.getElementById('songs-export').click();
+         expect('export menu closes', document.getElementById('songs-export-menu').hidden);
+
+         // Broken history artwork falls back to the letter tile
+         await chrome.storage.local.set({ songHistory: [
+           { id: 'broken', title: 'Broken Art', artist: 'Artist B', album: '', art: 'https://img.invalid/hist.jpg', links: {}, service: 'shazam',
+             sourceUrl: 'https://vimeo.com/broken', tabTitle: 'Vimeo', positionSec: 0, at: nowMs },
+         ] });
+         await until(() => !!document.querySelector('#history-list img.song-art'), 'broken history img');
+         document.querySelector('#history-list img.song-art').dispatchEvent(new Event('error'));
+         await until(() => !!document.querySelector('#history-list span.song-art'), 'history art fallback');
+         const histFallback = document.querySelector('#history-list span.song-art');
+         expect('failed history artwork falls back to letter tile', text(histFallback) === 'B' && !document.querySelector('#history-list img.song-art'), histFallback ? text(histFallback) : null);
+
+         // Clear all confirm -> empty state hides search/export/footer
          document.getElementById('history-clear').click();
-         const confirmShown = !document.getElementById('history-confirm').hidden;
+         expect('clear confirm appears', !document.getElementById('history-confirm').hidden && document.getElementById('history-clear').hidden);
          document.getElementById('history-clear-no').click();
+         expect('cancel returns to Clear all', document.getElementById('history-confirm').hidden && !document.getElementById('history-clear').hidden);
+         const clearMessages = chrome._mock.identifyMessages.length;
+         document.getElementById('history-clear').click();
+         document.getElementById('history-clear-yes').click();
+         await until(() => !document.getElementById('history-empty').hidden, 'empty history state');
+         expect('empty state copy', text(document.getElementById('history-empty-title')) === 'No songs yet' && text(document.getElementById('history-empty-hint')) === 'Press the note button while something is playing.');
+         expect('empty state hides search/export/footer and list', document.getElementById('songs-search-wrap').hidden && document.getElementById('songs-export-wrap').hidden && document.getElementById('history-foot').hidden && document.getElementById('history-list').hidden);
+         await until(() => chrome._mock.identifyMessages.length > clearMessages && chrome._mock.identifyMessages.at(-1).type === 'mcp-identify-history-clear', 'clear message');
+
+         // Navigation/focus: Back returns focus to the opener; note button toggles like gear
          document.getElementById('songs-back').click();
-         const back = !document.getElementById('media-view').hidden && document.getElementById('songs-view').hidden;
-         return { open, rows, firstTitle, marks, themeColors, filtered, actions, exportOpen, confirmShown, back };
+         await until(() => !document.getElementById('media-view').hidden, 'back to media');
+         expect('Back restores focus to note opener', document.activeElement === document.getElementById('identify-toggle'), text(document.activeElement));
+         expect('Back clears note expanded state', document.getElementById('identify-toggle').getAttribute('aria-expanded') === 'false' && !document.getElementById('identify-toggle').classList.contains('on'));
+         document.getElementById('identify-toggle').click();
+         await until(() => !document.getElementById('songs-view').hidden, 'note opens songs');
+         expect('note opens songs and focuses Back', document.activeElement === document.getElementById('songs-back'));
+         document.getElementById('identify-toggle').click();
+         await until(() => !document.getElementById('media-view').hidden, 'note toggles back to media');
+         expect('note button toggles its view closed like gear', document.getElementById('songs-view').hidden && document.activeElement === document.getElementById('identify-toggle'));
+         document.getElementById('settings-toggle').click();
+         await until(() => !document.getElementById('settings').hidden, 'settings opens');
+         expect('settings focuses Back', document.activeElement === document.getElementById('settings-back'));
+         await until(() => text(document.getElementById('shortcut-pause-all')) === 'Alt+Shift+P' && text(document.getElementById('shortcut-identify')) === 'Alt+Shift+I', 'shortcut labels');
+         expect('General shortcut line shows real bindings and excludes identify', text(document.getElementById('settings-shortcuts')).includes('Alt+Shift+P') && text(document.getElementById('settings-shortcuts')).includes('Alt+Shift+M') && !/identif/i.test(text(document.getElementById('settings-shortcuts'))) && !text(document.getElementById('settings-shortcuts')).includes('Alt+Shift+I'));
+         expect('Song identification shortcut shows real binding', text(document.getElementById('shortcut-identify')) === 'Alt+Shift+I' && text(document.getElementById('identify-test')) === 'Try now');
+         chrome._mock.setCommandShortcut('pause-all', '');
+         chrome._mock.setCommandShortcut('identify-song', 'Ctrl+Alt+S');
+         await until(() => text(document.getElementById('shortcut-pause-all')) === 'Not set' && text(document.getElementById('shortcut-identify')) === 'Ctrl+Alt+S', 'shortcut onChanged refresh');
+         expect('unset shortcut reads Not set and changed binding updates', text(document.getElementById('shortcut-mute-all')) === 'Alt+Shift+M');
+         chrome._mock.setCommandShortcut('pause-all', 'Alt+Shift+P');
+         chrome._mock.setCommandShortcut('identify-song', 'Alt+Shift+I');
+         await until(() => text(document.getElementById('shortcut-pause-all')) === 'Alt+Shift+P' && text(document.getElementById('shortcut-identify')) === 'Alt+Shift+I', 'shortcut restore');
+         const urlsBeforeChange = createdUrls.length;
+         document.getElementById('shortcuts-change-general').click();
+         document.getElementById('shortcuts-change-identify').click();
+         await until(() => createdUrls.length >= urlsBeforeChange + 2, 'shortcut change opens page');
+         expect('Change buttons open chrome://extensions/shortcuts', createdUrls.slice(urlsBeforeChange).every((u) => u === 'chrome://extensions/shortcuts'), createdUrls.slice(urlsBeforeChange));
+
+         // AudD key: Enter saves, Saved shows briefly, AudD becomes selectable
+         const keyInput = document.getElementById('audd-key');
+         keyInput.value = 'secret-test-key';
+         keyInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+         await until(async () => (await chrome.storage.local.get('auddKey')).auddKey === 'secret-test-key', 'audd key saved');
+         await until(() => !document.getElementById('audd-saved').hidden, 'audd saved badge');
+         expect('Enter saves the AudD key, clears input and shows Saved', keyInput.value === '' && keyInput.placeholder === 'Saved key (masked)' && !document.getElementById('audd-remove').hidden && !document.querySelector('[data-service-value="audd"]').disabled && text(document.getElementById('audd-saved')) === 'Saved');
+         await until(() => document.getElementById('audd-saved').hidden, 'Saved hides briefly', 4000);
+         expect('Saved badge hides after a brief delay', document.getElementById('audd-saved').hidden);
+
+         // Settings status copy
+         const atToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 22, 56).getTime();
+         const expectedStatusTime = new Date(atToday).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+         await chrome.storage.local.set({ identifyStatus: { ok: true, service: 'shazam', kind: 'match', title: 'Midnight City', artist: 'M83', at: atToday } });
+         await until(() => text(document.getElementById('identify-status')) === 'Last match: Midnight City, ' + expectedStatusTime, 'status match copy');
+         expect('settings status reads Last match: title, time', !document.getElementById('identify-status').classList.contains('error'));
+         await chrome.storage.local.set({ identifyStatus: { ok: false, service: 'shazam', kind: 'error', error: 'Shazam 429: rate limited', at: nowMs } });
+         await until(() => text(document.getElementById('identify-status')) === 'Shazam is limiting requests. Try again shortly.', 'status error copy');
+         expect('settings status error is one plain sentence', document.getElementById('identify-status').classList.contains('error'));
+
+         // Try now opens Songs (focus Back) and starts identification; Back falls back to note when opener is hidden in Settings
+         const tryBefore = chrome._mock.identifyMessages.length;
+         document.getElementById('identify-test').click();
+         await until(() => !document.getElementById('songs-view').hidden, 'Try now opens songs');
+         expect('Try now opens Songs with focus on Back', document.activeElement === document.getElementById('songs-back') && document.getElementById('media-view').hidden);
+         await until(() => chrome._mock.identifyMessages.length > tryBefore && chrome._mock.identifyMessages.at(-1).type === 'mcp-identify-start' && chrome._mock.identifyMessages.at(-1).tabId === 1, 'Try now starts identify');
+         expect('Try now starts identification on the active tab', chrome._mock.identifyMessages.at(-1).service === undefined);
+         document.querySelector('#songs-back').click();
+         await until(() => !document.getElementById('media-view').hidden, 'back from Try now');
+         expect('Back from hidden opener falls back to note toggle', document.activeElement === document.getElementById('identify-toggle'));
+
+         // With an AudD key saved, service errors offer Try with AudD
+         document.getElementById('identify-toggle').click();
+         await until(() => !document.getElementById('songs-view').hidden, 'songs reopened for AudD fallback');
+         await seedIdentify(baseState({ state: 'service-error', service: 'shazam', error: 'Service not responding', errorDetails: 'Shazam request timed out' }));
+         await until(() => !!document.querySelector('.result-card'), 'error card for AudD fallback');
+         expect('saved key adds Try with AudD to service errors', JSON.stringify(buttonTexts(document.querySelector('.error-actions'))) === JSON.stringify(['Retry', 'Try with AudD', 'Details']), buttonTexts(document.querySelector('.error-actions')));
+         const auddBefore = chrome._mock.identifyMessages.length;
+         [...document.querySelectorAll('.error-actions .text-btn')].find((b) => text(b) === 'Try with AudD').click();
+         await until(() => chrome._mock.identifyMessages.length > auddBefore, 'Try with AudD sends');
+         expect('Try with AudD starts the AudD service', chrome._mock.identifyMessages.at(-1).type === 'mcp-identify-start' && chrome._mock.identifyMessages.at(-1).service === 'audd' && chrome._mock.identifyMessages.at(-1).tabId === 1, chrome._mock.identifyMessages.at(-1));
+
+         // Remove the AudD key and return to Settings, then close Settings via gear (focus restores)
+         document.getElementById('settings-toggle').click();
+         await until(() => !document.getElementById('settings').hidden, 'settings reopened');
+         document.getElementById('audd-remove').click();
+         await until(async () => !(await chrome.storage.local.get('auddKey')).auddKey, 'audd key removed');
+         await sleep(40);
+         expect('Remove clears the key and disables AudD', document.getElementById('audd-remove').hidden && keyInput.placeholder === 'Not set' && document.querySelector('[data-service-value="audd"]').disabled);
+         document.getElementById('settings-toggle').click();
+         await until(() => !document.getElementById('media-view').hidden, 'settings closed via gear');
+         expect('gear toggles its view closed and restores focus', document.activeElement === document.getElementById('settings-toggle') && document.getElementById('settings').hidden);
+
+         chrome.tabs.create = originalTabsCreate;
+         if (originalClipboardDesc) Object.defineProperty(navigator, 'clipboard', originalClipboardDesc);
+         else {
+           try { delete navigator.clipboard; } catch {}
+         }
+         return { failures, notes: { copy: clipboardWrites.length, urls: createdUrls.length, messages: chrome._mock.identifyMessages.length } };
        })()`,
       true,
+      60000,
     );
-    const songsUiOk =
-      songsUi?.open === true &&
-      songsUi.rows === 2 &&
-      songsUi.firstTitle === 'Song One' &&
-      songsUi.filtered === 1 &&
-      songsUi.actions?.includes('Copy') &&
-      songsUi.actions?.includes('Shazam') &&
-      songsUi.actions?.includes('Source') &&
-      songsUi.actions?.includes('Delete') &&
-      songsUi.marks?.length === 4 &&
-      songsUi.marks.every((m) => m.visible === true && m.rw > 20 && m.rh > 5) &&
-      new Set(songsUi.marks.map((m) => m.hw)).size === 1 &&
-      songsUi.marks[0].hw > 20 &&
-      songsUi.themeColors?.light?.mark === 'rgb(15, 16, 17)' &&
-      songsUi.themeColors?.dark?.mark === 'rgb(229, 229, 230)' &&
-      songsUi.themeColors?.light?.row !== songsUi.themeColors?.dark?.row &&
-      songsUi.exportOpen === true &&
-      songsUi.confirmShown === true &&
-      songsUi.back === true;
+    const songsUiOk = songsUi?.failures?.length === 0;
     if (!songsUiOk) {
       failed = true;
-      console.error(`FAIL  popup songs view: ${JSON.stringify(songsUi)}`);
+      console.error(`FAIL  popup songs/settings UI: ${JSON.stringify(songsUi)}`);
     } else {
-      console.log(`  ok  popup songs view: switches views, renders/filters history, row actions, export menu and clear-all confirm (marks ${JSON.stringify(songsUi.marks)})`);
+      console.log('  ok  popup songs view: single status card, match/error cards and translations, 56px art fallback, history container/dates/actions, clear-all empty state, focus restoration');
+      console.log('  ok  popup v2.3.1 regressions: URL/TTL state scope, identify ticks keep history DOM/focus, settings shortcut bindings + Change page, AudD Enter save/Saved, status copy, Try with AudD');
+    }
+
+    // Bug 5 (popup half): a shortcut run timestamp under 60 s opens the popup
+    // directly on Songs; an older stamp leaves the media list in front.
+    const shortcutPopup = await (async () => {
+      const out = {};
+      for (const mode of ['recent', 'stale']) {
+        const target = await cdp.send('Target.createTarget', {
+          url: `http://127.0.0.1:${SERVE_PORT}/test/popup-mock.html?shortcut=${mode}`,
+        });
+        const session = (
+          await cdp.send('Target.attachToTarget', { targetId: target.targetId, flatten: true })
+        ).sessionId;
+        await cdp.send('Runtime.enable', {}, session);
+        await waitFor(
+          () =>
+            evalIn(
+              cdp,
+              session,
+              `!!chrome._mock && (document.getElementById('songs-view')?.hidden === false || document.querySelectorAll('.row').length >= 1)`,
+            ),
+          30000,
+        ).catch(() => false);
+        await sleep(250);
+        out[mode] = await evalIn(
+          cdp,
+          session,
+          `({
+             songsHidden: document.getElementById('songs-view').hidden,
+             mediaHidden: document.getElementById('media-view').hidden,
+             settingsHidden: document.getElementById('settings').hidden,
+             backFocused: document.activeElement === document.getElementById('songs-back'),
+             expanded: document.getElementById('identify-toggle').getAttribute('aria-expanded'),
+             starts: chrome._mock.identifyMessages.filter((m) => m.type === 'mcp-identify-start').length,
+           })`,
+        );
+      }
+      return out;
+    })();
+    const shortcutPopupOk =
+      shortcutPopup?.recent?.songsHidden === false &&
+      shortcutPopup.recent.mediaHidden === true &&
+      shortcutPopup.recent.settingsHidden === true &&
+      shortcutPopup.recent.backFocused === true &&
+      shortcutPopup.recent.expanded === 'true' &&
+      shortcutPopup.recent.starts === 0 &&
+      shortcutPopup?.stale?.songsHidden === true &&
+      shortcutPopup.stale.mediaHidden === false &&
+      shortcutPopup.stale.backFocused === false;
+    if (!shortcutPopupOk) {
+      failed = true;
+      console.error(`FAIL  popup shortcut view: ${JSON.stringify(shortcutPopup)}`);
+    } else {
+      console.log('  ok  popup shortcut landing: opens on Songs within 60 s without auto-starting; stale timestamp stays on media');
     }
 
     // boost UI in its OWN evaluate (the belt-fairness scenario runs ~16 s in

@@ -1994,7 +1994,8 @@ async function main() {
       swSession,
       `chrome.commands.getAll().then(c => c.map(x => x.name + '=' + (x.shortcut || 'unassigned')).join(', '))`, true,
     );
-    commands.includes('toggle-target') && commands.includes('pause-all') && commands.includes('mute-all')
+    commands.includes('toggle-target') && commands.includes('pause-all') && commands.includes('mute-all') &&
+    commands.includes('identify-song')
       ? ok(`keyboard commands registered (${commands})`)
       : bad('keyboard commands registered', commands);
 
@@ -2295,6 +2296,249 @@ async function main() {
        document.getElementById('media-view').hidden`,
     );
     panelOpen ? ok('settings view opens from the header') : bad('settings view opens from the header', 'panel not open');
+
+    // --- v2.3.1 settings: focus, real shortcut bindings, AudD key, status, Try now ---
+    {
+      const settingsFocus = await evalIn(cdp, popupSession2, `document.activeElement.id`);
+      settingsFocus === 'settings-back'
+        ? ok('settings view focuses its Back button on open')
+        : bad('settings view focuses its Back button on open', `activeElement=${settingsFocus}`);
+      await evalIn(cdp, popupSession2, `document.getElementById('settings-back').click()`);
+      const backToMedia = await evalIn(
+        cdp,
+        popupSession2,
+        `({ media: !document.getElementById('media-view').hidden, focus: document.activeElement.id })`,
+      );
+      backToMedia.media && backToMedia.focus === 'settings-toggle'
+        ? ok('leaving settings returns focus to the gear that opened it')
+        : bad('leaving settings returns focus to the gear that opened it', JSON.stringify(backToMedia));
+      await evalIn(cdp, popupSession2, `document.getElementById('settings-toggle').click()`);
+      await waitFor(() => evalIn(cdp, popupSession2, `!document.getElementById('settings').hidden && document.activeElement.id === 'settings-back'`));
+
+      const shortcutRows = await evalIn(
+        cdp,
+        popupSession2,
+        `(async () => {
+           const all = await chrome.commands.getAll();
+           const actual = Object.fromEntries(all.map((c) => [c.name, c.shortcut || '']));
+           return {
+             actual,
+             pause: document.getElementById('shortcut-pause-all').textContent,
+             mute: document.getElementById('shortcut-mute-all').textContent,
+             identify: document.getElementById('shortcut-identify').textContent,
+             buttons: ['shortcuts-change-general', 'shortcuts-change-identify'].map((id) => {
+               const b = document.getElementById(id);
+               return b ? b.textContent : null;
+             }),
+             generalText: document.getElementById('settings-shortcuts').textContent,
+           };
+         })()`,
+        true,
+      );
+      const expectedShortcut = (name) => shortcutRows.actual[name] || 'Not set';
+      shortcutRows.pause === expectedShortcut('pause-all') &&
+      shortcutRows.mute === expectedShortcut('mute-all') &&
+      shortcutRows.identify === expectedShortcut('identify-song') &&
+      shortcutRows.actual['identify-song'] !== undefined &&
+      shortcutRows.buttons.every((t) => t === 'Change') &&
+      !/identify-song/i.test(shortcutRows.generalText)
+        ? ok('settings shows real chrome.commands bindings (Not set when unassigned) and Change buttons')
+        : bad('settings shows real chrome.commands bindings (Not set when unassigned) and Change buttons', JSON.stringify(shortcutRows));
+
+      // chrome.tabs.query omits URLs of chrome:// tabs without the tabs
+      // permission, so observe the real target through CDP and the create call.
+      await evalIn(
+        cdp,
+        popupSession2,
+        `(() => {
+           window.__mcpShortcutCreates = [];
+           const orig = chrome.tabs.create.bind(chrome.tabs);
+           window.__mcpOrigTabsCreate = orig;
+           chrome.tabs.create = (props, cb) => {
+             window.__mcpShortcutCreates.push(props?.url ?? null);
+             return orig(props, cb);
+           };
+         })()`,
+      );
+      await evalIn(cdp, popupSession2, `document.getElementById('shortcuts-change-identify').click()`);
+      const shortcutsTarget = await waitFor(async () => {
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        return targetInfos.find((t) => t.type === 'page' && t.url.startsWith('chrome://extensions/shortcuts')) || null;
+      }, 8000).catch(() => null);
+      const shortcutCreateCalls = await evalIn(cdp, popupSession2, `window.__mcpShortcutCreates`);
+      if (shortcutsTarget) {
+        const targetUrlOk = shortcutsTarget.url.startsWith('chrome://extensions/shortcuts');
+        const createOk = shortcutCreateCalls.includes('chrome://extensions/shortcuts');
+        targetUrlOk && createOk
+          ? ok('Change opens chrome://extensions/shortcuts')
+          : bad('Change opens chrome://extensions/shortcuts', JSON.stringify({ target: shortcutsTarget.url, calls: shortcutCreateCalls }));
+        await cdp.send('Target.closeTarget', { targetId: shortcutsTarget.targetId });
+        await sleep(150);
+        await waitFor(() => evalIn(cdp, popupSession2, `!document.getElementById('settings').hidden`)).catch(() => {});
+      } else {
+        bad('Change opens chrome://extensions/shortcuts', `no shortcuts target was created; create calls=${JSON.stringify(shortcutCreateCalls)}`);
+      }
+
+      const auddDisabledBefore = await evalIn(
+        cdp,
+        popupSession2,
+        `document.querySelector('[data-service-value="audd"]').disabled`,
+      );
+      await evalIn(
+        cdp,
+        popupSession2,
+        `(() => { const input = document.getElementById('audd-key'); input.focus(); input.value = 'e2e-audd-key'; input.dispatchEvent(new Event('input', { bubbles: true })); })()`,
+      );
+      for (const type of ['keyDown', 'keyUp']) {
+        await cdp.send(
+          'Input.dispatchKeyEvent',
+          { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 },
+          popupSession2,
+        );
+      }
+      const auddSavedState = await waitFor(async () => {
+        const v = await evalIn(
+          cdp,
+          popupSession2,
+          `(async () => {
+             const s = await chrome.storage.local.get('auddKey');
+             return {
+               stored: s.auddKey ?? null,
+               input: document.getElementById('audd-key').value,
+               savedHidden: document.getElementById('audd-saved').hidden,
+               savedText: document.getElementById('audd-saved').textContent,
+               removeHidden: document.getElementById('audd-remove').hidden,
+               auddDisabled: document.querySelector('[data-service-value="audd"]').disabled,
+             };
+           })()`,
+          true,
+        );
+        return v.stored === 'e2e-audd-key' && !v.savedHidden ? v : null;
+      }, 5000).catch(() => null);
+      auddDisabledBefore && auddSavedState &&
+      auddSavedState.input === '' && auddSavedState.savedText === 'Saved' &&
+      !auddSavedState.removeHidden && !auddSavedState.auddDisabled
+        ? ok('AudD key: Enter saves, input clears, Saved shows, Remove and AudD service become available')
+        : bad('AudD key: Enter saves, input clears, Saved shows, Remove and AudD service become available', JSON.stringify({ auddDisabledBefore, auddSavedState }));
+      const savedHid = await waitFor(
+        () => evalIn(cdp, popupSession2, `document.getElementById('audd-saved').hidden`),
+        5000,
+      ).catch(() => false);
+      savedHid ? ok('AudD Saved confirmation hides after a short moment') : bad('AudD Saved confirmation hides after a short moment', 'still visible');
+
+      await evalIn(cdp, popupSession2, `document.querySelector('[data-service-value="audd"]').click()`);
+      const auddSelected = await waitFor(
+        () => evalIn(cdp, swSession, `chrome.storage.local.get('settings').then(s => s.settings?.identifyService === 'audd')`, true),
+        5000,
+      ).catch(() => false);
+      await evalIn(cdp, popupSession2, `document.getElementById('audd-remove').click()`);
+      const auddRemoved = await waitFor(async () => {
+        const v = await evalIn(
+          cdp,
+          popupSession2,
+          `(async () => {
+             const local = await chrome.storage.local.get(['auddKey', 'settings']);
+             return {
+               key: local.auddKey ?? null,
+               service: local.settings?.identifyService ?? null,
+               shazamChecked: document.querySelector('[data-service-value="shazam"]').getAttribute('aria-checked'),
+               auddDisabled: document.querySelector('[data-service-value="audd"]').disabled,
+               removeHidden: document.getElementById('audd-remove').hidden,
+             };
+           })()`,
+          true,
+        );
+        return v.key === null && v.service === 'shazam' && v.shazamChecked === 'true' && v.auddDisabled && v.removeHidden ? v : null;
+      }, 5000).catch(() => null);
+      auddSelected && auddRemoved
+        ? ok('AudD Remove clears the key and returns the service to Shazam')
+        : bad('AudD Remove clears the key and returns the service to Shazam', JSON.stringify({ auddSelected, auddRemoved }));
+
+      const statusMatch = await evalIn(
+        cdp,
+        swSession,
+        `chrome.storage.local.set({ identifyStatus: { ok: true, service: 'shazam', kind: 'match', title: 'Midnight City', artist: 'M83', at: Date.now() } })`,
+        true,
+      );
+      const matchStatusText = await waitFor(
+        () => evalIn(
+          cdp,
+          popupSession2,
+          `(() => { const t = document.getElementById('identify-status').textContent; return /^Last match: Midnight City, /.test(t) ? t : null; })()`,
+        ),
+        5000,
+      ).catch(() => null);
+      matchStatusText
+        ? ok('Settings status reads "Last match: <title>, <time>"')
+        : bad('Settings status reads "Last match: <title>, <time>"', JSON.stringify(await evalIn(cdp, popupSession2, `document.getElementById('identify-status').textContent`)));
+
+      await evalIn(
+        cdp,
+        swSession,
+        `chrome.storage.local.set({ identifyStatus: { ok: false, service: 'shazam', kind: 'error', title: null, artist: null, error: 'Shazam 429: rate limited', at: Date.now() } })`,
+        true,
+      );
+      const errorStatus = await waitFor(
+        () => evalIn(
+          cdp,
+          popupSession2,
+          `(() => {
+             const el = document.getElementById('identify-status');
+             return el.textContent === 'Shazam is limiting requests. Try again shortly.' && el.classList.contains('error')
+               ? { text: el.textContent, error: el.classList.contains('error') }
+               : null;
+           })()`,
+        ),
+        5000,
+      ).catch(() => null);
+      errorStatus
+        ? ok('Settings status translates a service error to a plain sentence')
+        : bad('Settings status translates a service error to a plain sentence', JSON.stringify(await evalIn(cdp, popupSession2, `document.getElementById('identify-status').textContent`)));
+      await evalIn(cdp, swSession, `chrome.storage.local.remove('identifyStatus')`, true);
+      await waitFor(() => evalIn(cdp, popupSession2, `document.getElementById('identify-status').textContent === 'No identification yet.'`), 5000).catch(() => {});
+
+      // The popup-as-page is its own active tab here; activate the media tab
+      // so Try now targets a real playing page like the action popup does.
+      const tryTabId = await evalIn(
+        cdp,
+        popupSession2,
+        `(async () => {
+           await chrome.tabs.update(${mediaTabId}, { active: true });
+           await new Promise((r) => setTimeout(r, 400));
+           return chrome.tabs.query({ active: true, currentWindow: true }).then(([t]) => t?.id ?? null);
+         })()`,
+        true,
+      );
+      await evalIn(cdp, popupSession2, `document.getElementById('identify-test').click()`);
+      const tryNowState = await waitFor(() => evalIn(
+        cdp,
+        popupSession2,
+        `(() => {
+           const view = !document.getElementById('songs-view').hidden;
+           const card = document.querySelector('#songs-status .listen-card, #songs-status .result-card, #songs-status .match-card');
+           return view && card ? { view, card: card.className, focus: document.activeElement.id } : null;
+         })()`,
+      ), 5000).catch(() => null);
+      tryTabId === mediaTabId && tryNowState && tryNowState.focus === 'songs-back'
+        ? ok('Try now opens Songs, focuses Back and starts identification')
+        : bad('Try now opens Songs, focuses Back and starts identification', JSON.stringify({ tryTabId, mediaTabId, tryNowState }));
+      if (typeof tryTabId === 'number') {
+        await evalIn(cdp, popupSession2, `chrome.runtime.sendMessage({ type: 'mcp-identify-cancel', tabId: ${tryTabId} }).catch(() => {})`, true).catch(() => {});
+      }
+      await sleep(250);
+      await evalIn(cdp, popupSession2, `document.getElementById('songs-back').click()`);
+      const tryBack = await evalIn(
+        cdp,
+        popupSession2,
+        `({ media: !document.getElementById('media-view').hidden, focus: document.activeElement.id })`,
+      );
+      tryBack.media && tryBack.focus === 'identify-toggle'
+        ? ok('Back from Try-now Songs falls back to the note toggle for focus')
+        : bad('Back from Try-now Songs falls back to the note toggle for focus', JSON.stringify(tryBack));
+      await evalIn(cdp, swSession, `Promise.all([chrome.storage.session.remove(['identify', 'identifyShortcutAt']), chrome.storage.local.remove(['auddKey', 'identifyStatus', 'songHistory'])])`, true);
+      await evalIn(cdp, popupSession2, `document.getElementById('settings-toggle').click()`);
+      await waitFor(() => evalIn(cdp, popupSession2, `!document.getElementById('settings').hidden && document.activeElement.id === 'settings-back'`));
+    }
 
     // --- appearance: System / Light / Dark, applied and persisted ----------------
     const defaultTheme = await evalIn(

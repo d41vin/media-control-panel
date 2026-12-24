@@ -31,6 +31,7 @@ import {
   AUDD_KEY,
   HISTORY_KEY,
   IDENTIFY_KEY,
+  SHORTCUT_KEY,
   STATUS_KEY,
   exportCsv,
   exportJson,
@@ -72,13 +73,18 @@ const songsView = document.getElementById('songs-view');
 const identifyToggle = document.getElementById('identify-toggle');
 const songsBack = document.getElementById('songs-back');
 const settingsBack = document.getElementById('settings-back');
-const songsListen = document.getElementById('songs-listen');
-const songsResults = document.getElementById('songs-results');
+const songsStatus = document.getElementById('songs-status');
 const songsSearch = document.getElementById('songs-search');
+const songsSearchWrap = document.getElementById('songs-search-wrap');
 const songsExport = document.getElementById('songs-export');
+const songsExportWrap = document.getElementById('songs-export-wrap');
 const songsExportMenu = document.getElementById('songs-export-menu');
 const historyList = document.getElementById('history-list');
 const historyEmpty = document.getElementById('history-empty');
+const historyEmptyTitle = document.getElementById('history-empty-title');
+const historyEmptyHint = document.getElementById('history-empty-hint');
+const historyFoot = document.getElementById('history-foot');
+const historyCount = document.getElementById('history-count');
 const historyClear = document.getElementById('history-clear');
 const historyConfirm = document.getElementById('history-confirm');
 const historyClearYes = document.getElementById('history-clear-yes');
@@ -86,8 +92,14 @@ const historyClearNo = document.getElementById('history-clear-no');
 const auddKeyInput = document.getElementById('audd-key');
 const auddSave = document.getElementById('audd-save');
 const auddRemove = document.getElementById('audd-remove');
+const auddSaved = document.getElementById('audd-saved');
 const identifyStatusEl = document.getElementById('identify-status');
 const identifyTest = document.getElementById('identify-test');
+const shortcutPauseAll = document.getElementById('shortcut-pause-all');
+const shortcutMuteAll = document.getElementById('shortcut-mute-all');
+const shortcutIdentify = document.getElementById('shortcut-identify');
+const shortcutsChangeGeneral = document.getElementById('shortcuts-change-general');
+const shortcutsChangeIdentify = document.getElementById('shortcuts-change-identify');
 const serviceButtons = [...document.querySelectorAll('[data-service-value]')];
 const settingInputs = {
   autoPauseOnOpen: document.getElementById('set-autopause'),
@@ -156,8 +168,18 @@ let identifyStatus = null;
 let historySearch = '';
 let expandedSongId = null;
 let clearConfirming = false;
-let detailsOpen = false;
+let detailsKey = null;
 let exportOpen = false;
+/** Stored identify states expire after this long unless the run is active. */
+const IDENTIFY_STATE_TTL_MS = 5 * 60 * 1000;
+/** A shortcut-started run brings the popup to Songs for this window. */
+const IDENTIFY_SHORTCUT_WINDOW_MS = 60 * 1000;
+const SHORTCUTS_URL = 'chrome://extensions/shortcuts';
+/** command name -> current real shortcut binding ('' when unassigned). */
+let commandShortcuts = new Map();
+let auddSavedTimer = null;
+/** The button that opened the current non-media view; focus returns to it. */
+let viewOpener = null;
 
 let globalSpeed = SPEED_DEFAULT;
 /** tabId -> { url, rate, at } — page speed overrides (session store mirror) */
@@ -210,6 +232,9 @@ let boostStates = new Map();
  * boost (reset, or reading its state) works from any card.
  */
 let activeTabId = null;
+/** Current URL/title of the viewed tab, for identify-state URL gating. */
+let activeTabUrl = null;
+let activeTabTitle = '';
 /**
  * tabId -> {frameId, elementId} | null for media that Pause all actually
  * paused. While non-null the header offers Resume, which resumes exactly
@@ -1127,6 +1152,13 @@ function applyTabState(rec, tab) {
   if (identityChanged) invalidateIdentity(rec);
   if (tab.url !== undefined) rec.tab.url = tab.url;
   if (tab.title !== undefined) rec.tab.title = tab.title;
+  if (rec.tab.id === activeTabId && (rec.tab.url !== undefined || rec.tab.title !== undefined)) {
+    const activeChanged =
+      (rec.tab.url ?? null) !== activeTabUrl || (rec.tab.title ?? '') !== activeTabTitle;
+    activeTabUrl = rec.tab.url ?? null;
+    activeTabTitle = rec.tab.title ?? '';
+    if (activeChanged && currentView === 'songs') renderStatus();
+  }
   if (tab.favIconUrl !== undefined) rec.tab.favIconUrl = tab.favIconUrl;
   if (tab.audible !== undefined) rec.tab.audible = tab.audible;
   if (tab.mutedInfo !== undefined) rec.tab.mutedInfo = tab.mutedInfo;
@@ -2062,8 +2094,20 @@ function targetFor(rec) {
 
 // --- views: media list / songs / settings ----------------------------------------------
 
-function showView(name) {
+function showView(name, opener = null) {
+  if (name === currentView) {
+    if (name === 'songs') {
+      renderSongs();
+      songsBack.focus();
+    } else if (name === 'settings') {
+      renderSettings();
+      void refreshCommandShortcuts();
+      settingsBack.focus();
+    }
+    return;
+  }
   currentView = name;
+  if (name !== 'media' && opener) viewOpener = opener;
   setHidden(mediaView, name !== 'media');
   setHidden(songsView, name !== 'songs');
   setHidden(settingsEl, name !== 'settings');
@@ -2072,13 +2116,40 @@ function showView(name) {
   settingsBtn.classList.toggle('on', name === 'settings');
   settingsBtn.setAttribute('aria-expanded', String(name === 'settings'));
   if (name === 'songs') renderSongs();
-  if (name === 'settings') renderSettings();
+  if (name === 'settings') {
+    renderSettings();
+    void refreshCommandShortcuts();
+  }
+  if (name !== 'media') {
+    (name === 'songs' ? songsBack : settingsBack).focus();
+  } else {
+    let target = viewOpener;
+    viewOpener = null;
+    // an opener inside another hidden view (Try now in Settings) cannot take
+    // focus: fall back to the note toggle that also opens Songs
+    if (target && (!document.contains(target) || target.closest('[hidden]'))) {
+      target = identifyToggle;
+    }
+    if (target && document.contains(target) && !target.closest('[hidden]')) target.focus();
+  }
 }
 
 // --- songs view -----------------------------------------------------------------------
 
+/**
+ * The stored state is trustworthy only for the URL it was recorded on and
+ * only while recent. In-flight runs stay visible regardless.
+ */
 function activeIdentifyState() {
-  return typeof activeTabId === 'number' ? identifyStates.get(activeTabId) : undefined;
+  if (typeof activeTabId !== 'number') return undefined;
+  const state = identifyStates.get(activeTabId);
+  if (!state) return undefined;
+  if (state.state === 'listening' || state.state === 'matching') return state;
+  if (!Number.isFinite(state.updatedAt) || Date.now() - state.updatedAt >= IDENTIFY_STATE_TTL_MS) {
+    return undefined;
+  }
+  if (typeof activeTabUrl !== 'string' || state.sourceUrl !== activeTabUrl) return undefined;
+  return state;
 }
 
 function sendIdentify(message) {
@@ -2087,7 +2158,7 @@ function sendIdentify(message) {
 
 function startIdentifyOnActiveTab(service) {
   if (typeof activeTabId !== 'number') return;
-  detailsOpen = false;
+  detailsKey = null;
   void sendIdentify({ type: 'mcp-identify-start', tabId: activeTabId, service });
 }
 
@@ -2097,7 +2168,11 @@ function startIdentifyOnActiveTab(service) {
  * unless a run or a fresh result is already on screen.
  */
 function openSongs() {
-  showView('songs');
+  if (currentView === 'songs') {
+    showView('media');
+    return;
+  }
+  showView('songs', identifyToggle);
   const state = activeIdentifyState();
   if (state && (state.state === 'listening' || state.state === 'matching')) return;
   if (state && state.state !== 'cancelled' && state.state !== 'interrupted') return;
@@ -2105,67 +2180,8 @@ function openSongs() {
 }
 
 function renderSongs() {
-  renderListen();
-  renderResults();
+  renderStatus();
   renderHistory();
-}
-
-const BRAND_ASSETS = {
-  youtube: 'youtube.svg',
-  spotify: 'spotify.svg',
-  appleMusic: 'apple-music.svg',
-  shazam: 'shazam.svg',
-};
-const brandMarkup = new Map(); // brand -> { markup, aspect }
-
-/** Load the brand wordmarks once; a failed load falls back to the text label. */
-async function loadBrandAssets() {
-  await Promise.all(
-    Object.entries(BRAND_ASSETS).map(async ([brand, file]) => {
-      if (brandMarkup.has(brand)) return;
-      try {
-        const res = await fetch(new URL(`brand/${file}`, import.meta.url));
-        if (!res.ok) return;
-        const markup = await res.text();
-        const box = /viewBox="([^"]+)"/.exec(markup)?.[1]?.trim().split(/\s+/).map(Number);
-        const aspect = box?.length === 4 && box[2] > 0 && box[3] > 0 ? box[2] / box[3] : 1;
-        brandMarkup.set(brand, { markup, aspect });
-      } catch {
-        // offline or a partial package: the buttons keep their text label
-      }
-    }),
-  );
-}
-
-/** Common column width, as a multiple of the mark height. Chosen just above
-    the median wordmark so only the longest mark (Shazam) shrinks a little. */
-const BRAND_COLUMN_RATIO = 5.8;
-
-/** The shared brand column at this height. */
-function brandWidth(height) {
-  return Math.round(height * BRAND_COLUMN_RATIO);
-}
-
-/** A brand action's content: the real wordmark when loaded, its name otherwise. */
-function brandContent(brand, label, height = 13) {
-  const asset = brandMarkup.get(brand);
-  if (!asset) return el('span', 'menu-label', label);
-  const holder = el('span', 'brandmark');
-  const column = brandWidth(height);
-  holder.style.width = `${column}px`;
-  holder.innerHTML = asset.markup; // our own static asset, never service/page text
-  const svgEl = holder.querySelector('svg');
-  if (svgEl) {
-    // fit the artwork into the column: shorter marks keep the full height,
-    // a mark wider than the column scales down proportionally
-    const natural = height * asset.aspect;
-    const scale = Math.min(1, column / natural);
-    svgEl.removeAttribute('width');
-    svgEl.removeAttribute('height');
-    svgEl.style.height = `${(height * scale).toFixed(1)}px`;
-    svgEl.style.width = `${(natural * scale).toFixed(1)}px`;
-  }
-  return holder;
 }
 
 // Waveform heights for the listening card; the animation scales each bar.
@@ -2173,6 +2189,8 @@ const LISTEN_WAVE = [10, 20, 14, 26, 18, 30, 16, 24, 12, 22, 8];
 /** The run whose listening card is on screen, so progress updates never
     rebuild the waveform (a rebuild restarts its animations = visible jitter). */
 let listenCardKey = null;
+/** Key of the card currently rendered in the single Songs status slot. */
+let statusCardKey = null;
 
 function listenProgress(state) {
   const target = Number(state.targetSec) || 12;
@@ -2180,170 +2198,319 @@ function listenProgress(state) {
   return state.state === 'matching' ? 'Matching…' : `Listening… ${captured} of ${target} s`;
 }
 
-function renderListen() {
-  const state = activeIdentifyState();
-  const rec = rows.get(activeTabId);
-  if (state && (state.state === 'listening' || state.state === 'matching')) {
-    const key = String(state.reqId);
-    const sub = songsListen.querySelector('.listen-sub');
-    if (listenCardKey === key && sub) {
-      // same run: move the progress only, leave the animated bars alone
-      setText(sub, listenProgress(state));
-      return;
-    }
-    listenCardKey = key;
-    songsListen.replaceChildren();
-    const card = el('div', 'listen-card');
-    const top = el('div', 'listen-top');
-    top.append(el('span', 'listen-title', state.tabTitle || rec?.tab.title || 'This tab'));
-    const site = hostOf(state.sourceUrl ?? rec?.tab.url);
-    if (site) top.append(el('span', 'listen-site', `· ${site}`));
+function buildListenCard(state, rec) {
+  const card = el('div', 'listen-card');
+  const top = el('div', 'listen-top');
+  top.append(el('span', 'listen-title', state.tabTitle || rec?.tab.title || activeTabTitle || 'This tab'));
+  const site = hostOf(state.sourceUrl ?? rec?.tab.url ?? activeTabUrl);
+  if (site) top.append(el('span', 'listen-site', `· ${site}`));
 
-    const wave = el('div', 'listen-wave');
-    wave.setAttribute('aria-hidden', 'true');
-    LISTEN_WAVE.forEach((height, i) => {
-      const bar = el('i');
-      bar.style.height = `${height}px`;
-      bar.style.animationDelay = `${-i * 130}ms`;
-      wave.append(bar);
-    });
+  const wave = el('div', 'listen-wave');
+  wave.setAttribute('aria-hidden', 'true');
+  LISTEN_WAVE.forEach((height, i) => {
+    const bar = el('i');
+    bar.style.height = `${height}px`;
+    bar.style.animationDelay = `${-i * 130}ms`;
+    wave.append(bar);
+  });
 
-    const foot = el('div', 'listen-foot');
-    foot.append(el('span', 'listen-sub', listenProgress(state)));
-    const cancel = el('button', 'text-btn', 'Cancel');
-    cancel.type = 'button';
-    cancel.addEventListener('click', () => {
-      if (typeof activeTabId === 'number') void sendIdentify({ type: 'mcp-identify-cancel', tabId: activeTabId });
-    });
-    foot.append(cancel);
-    card.append(top, wave, foot);
-    songsListen.append(card);
-    return;
-  }
-  listenCardKey = null;
-  songsListen.replaceChildren();
+  const foot = el('div', 'listen-foot');
+  foot.append(el('span', 'listen-sub', listenProgress(state)));
+  const cancel = el('button', 'text-btn', 'Cancel');
+  cancel.type = 'button';
+  cancel.addEventListener('click', () => {
+    if (typeof activeTabId === 'number') void sendIdentify({ type: 'mcp-identify-cancel', tabId: activeTabId });
+  });
+  foot.append(cancel);
+  card.append(top, wave, foot);
+  return card;
+}
+
+function buildIdleCard(rec) {
   const row = el('div', 'identify-row');
   const mark = el('span', 'identify-mark');
   mark.append(icon('note'));
   const text = el('div', 'identify-text');
   text.append(el('span', 'identify-row-label', 'Identify this tab'));
-  if (rec?.tab.title) text.append(el('span', 'identify-row-sub', rec.tab.title));
+  const title = rec?.tab.title || activeTabTitle || '';
+  if (title) text.append(el('span', 'identify-row-sub', title));
   const listen = el('button', 'text-btn primary', 'Listen');
   listen.type = 'button';
   listen.disabled = typeof activeTabId !== 'number';
   listen.addEventListener('click', () => startIdentifyOnActiveTab());
   row.append(mark, text, listen);
-  songsListen.append(row);
+  return row;
 }
 
-function artImage(url, cls) {
-  if (typeof url !== 'string' || !url.startsWith('https://')) return null;
+/**
+ * Render the one status card in the Songs view: idle, listening/matching,
+ * match, or error. Progress-only updates touch the readout; a stable card is
+ * never rebuilt (keeps focus, hover, the waveform animation and artwork).
+ */
+function renderStatus() {
+  const rec = rows.get(activeTabId);
+  const state = activeIdentifyState();
+  if (state && (state.state === 'listening' || state.state === 'matching')) {
+    const key = `run:${state.reqId}`;
+    if (statusCardKey === key && listenCardKey === String(state.reqId)) {
+      const sub = songsStatus.querySelector('.listen-sub');
+      if (sub) {
+        setText(sub, listenProgress(state));
+        return;
+      }
+    }
+    statusCardKey = key;
+    listenCardKey = String(state.reqId);
+    songsStatus.replaceChildren(buildListenCard(state, rec));
+    return;
+  }
+  listenCardKey = null;
+  if (state && state.state === 'matched' && state.match) {
+    const key = `match:${state.reqId}`;
+    if (statusCardKey === key) return;
+    statusCardKey = key;
+    detailsKey = null;
+    songsStatus.replaceChildren(matchCard(state.match));
+    return;
+  }
+  if (state) {
+    const copy = resultCopy(state);
+    if (copy) {
+      const raw = String(state.errorDetails ?? state.error ?? '');
+      const key = `result:${state.reqId}:${state.state}:${state.service ?? ''}:${raw}:${auddKeySaved}`;
+      if (statusCardKey === key) return;
+      statusCardKey = key;
+      songsStatus.replaceChildren(resultCard(state, copy, key));
+      return;
+    }
+  }
+  const title = rec?.tab.title || activeTabTitle || '';
+  const key = `idle:${activeTabId}:${activeTabUrl ?? ''}:${title}`;
+  if (statusCardKey === key) return;
+  statusCardKey = key;
+  detailsKey = null;
+  songsStatus.replaceChildren(buildIdleCard(rec));
+}
+
+function artWithFallback(url, cls, makeFallback) {
+  if (typeof url !== 'string' || !url.startsWith('https://')) return makeFallback();
   const img = el('img', cls);
   img.alt = '';
+  img.addEventListener('error', () => img.replaceWith(makeFallback()), { once: true });
   img.src = url;
-  img.addEventListener('error', () => img.remove());
   return img;
 }
 
-function resultActions(actions) {
-  const box = el('div', 'error-actions');
-  for (const [label, fn] of actions) {
-    const b = el('button', 'text-btn', label);
-    b.type = 'button';
-    b.addEventListener('click', fn);
-    box.append(b);
+function serviceLabel(service) {
+  return service === 'audd' ? 'AudD' : 'Shazam';
+}
+
+function isProtectedPage(url) {
+  return typeof url === 'string' && /^(?:chrome|chrome-extension|edge|devtools|view-source|about):/i.test(url);
+}
+
+function describeServiceFailure(raw, service) {
+  const svc = serviceLabel(service);
+  const details = String(raw ?? '');
+  const text = details.toLowerCase();
+  if (/request timed out|timed out|timeouterror|timeout/.test(text)) {
+    return { title: 'Request timed out', sentence: `${svc} took too long to respond. Try again in a moment.` };
   }
-  return box;
+  if (/network error|failed to fetch|networkerror|load failed|err_/.test(text)) {
+    return { title: 'Connection failed', sentence: `Couldn't reach ${svc}. Check your connection and try again.` };
+  }
+  if (/\b429\b/.test(details)) {
+    return { title: 'Too many requests', sentence: `${svc} is limiting requests. Try again shortly.` };
+  }
+  if (/needs an api key/i.test(text)) {
+    return { title: 'AudD key needed', sentence: 'Add an AudD API key in Settings, then try again.' };
+  }
+  if (/\b401\b|\b403\b/.test(details)) {
+    return {
+      title: 'Service refused the request',
+      sentence:
+        service === 'audd'
+          ? 'AudD rejected the API key. Check it in Settings, then try again.'
+          : `${svc} refused the request. Try again shortly.`,
+    };
+  }
+  if (/non-json|\b5\d\d\b/.test(text)) {
+    return { title: 'Service error', sentence: `${svc} returned an error. Try again shortly.` };
+  }
+  return { title: 'Service not responding', sentence: `${svc} didn't complete the request. Try again shortly.` };
+}
+
+function describeCaptureFailure(raw, tabUrl) {
+  const details = String(raw ?? '');
+  const text = details.toLowerCase();
+  if (isProtectedPage(tabUrl)) {
+    return { title: "Can't listen to this page", sentence: "Chrome doesn't allow listening to this page." };
+  }
+  if (text.includes('active stream')) {
+    return { title: 'Tab already in use', sentence: 'Something else is capturing this tab.' };
+  }
+  if (text.includes('has not been invoked')) {
+    return { title: "Couldn't listen", sentence: 'Open Media Control while on this tab, then try again.' };
+  }
+  if (
+    /chrome:\/\/|chrome-extension:\/\/|edge:\/\/|devtools:\/\/|view-source:|browser[- ]protected|cannot capture this tab|cannot access contents of this page|cannot be captured|not allowed/i.test(
+      details,
+    )
+  ) {
+    return { title: "Can't listen to this page", sentence: "Chrome doesn't allow listening to this page." };
+  }
+  if (text.includes('capture timed out')) {
+    return { title: 'Listening timed out', sentence: "The recording didn't finish in time. Try again." };
+  }
+  return { title: "Couldn't listen", sentence: 'Something stopped the recording. Try again.' };
+}
+
+function resultCopy(state) {
+  const service = state.service === 'audd' ? 'audd' : 'shazam';
+  const svc = serviceLabel(service);
+  if (state.state === 'none') {
+    return {
+      title: 'No match',
+      sentence: `Couldn't recognize this audio with ${svc}. Try again when the song is playing clearly.`,
+      error: false,
+      raw: '',
+    };
+  }
+  if (state.state === 'silent') {
+    return {
+      title: 'Nothing audible',
+      sentence: 'No sound was captured from this tab. Check that audio is playing, then try again.',
+      error: false,
+      raw: '',
+    };
+  }
+  if (state.state === 'service-error') {
+    const raw = String(state.errorDetails ?? state.error ?? '');
+    return { ...describeServiceFailure(raw, service), error: true, raw };
+  }
+  if (state.state === 'capture-error') {
+    const raw = String(state.errorDetails ?? state.error ?? '');
+    return { ...describeCaptureFailure(raw, activeTabUrl), error: true, raw };
+  }
+  if (state.state === 'interrupted') {
+    return {
+      title: 'Identification was interrupted',
+      sentence: "The tab changed or closed before a match was found. Try again on the page that's playing.",
+      error: true,
+      raw: '',
+    };
+  }
+  return null;
 }
 
 function matchCard(match) {
   const card = el('div', 'match-card');
   const head = el('div', 'match-head');
-  const art = artImage(match.art, 'match-art');
-  if (art) head.append(art);
+  head.append(
+    artWithFallback(match.art, 'match-art', () => {
+      const tile = el('div', 'match-art match-art-fallback');
+      tile.append(icon('note'));
+      return tile;
+    }),
+  );
   const stack = el('div', 'match-stack');
   stack.append(el('div', 'match-title', match.title || 'Untitled'));
   stack.append(el('div', 'match-artist', match.artist || 'Unknown artist'));
   if (match.album) stack.append(el('div', 'match-album', match.album));
   head.append(stack);
-  const actions = el('div', 'match-actions');
+
+  const primary = el('div', 'match-primary');
   const copy = el('button', 'text-btn primary', 'Copy');
   copy.type = 'button';
   copy.addEventListener('click', () => void copyText(songLine(match)));
-  actions.append(copy);
+  const again = el('button', 'text-btn', 'Listen again');
+  again.type = 'button';
+  again.addEventListener('click', () => startIdentifyOnActiveTab());
+  primary.append(copy, again);
+
   const links = searchLinks(match.title, match.artist);
-  const brandButton = (brand, label, url, height) => {
-    const b = el('button', 'text-btn brand');
+  const linkRow = el('div', 'match-links');
+  const addLink = (label, url) => {
+    const b = el('button', 'text-btn', label);
     b.type = 'button';
-    b.setAttribute('aria-label', label);
-    b.title = label;
-    b.append(brandContent(brand, label, height));
     b.addEventListener('click', () => openLink(url));
-    return b;
+    linkRow.append(b);
   };
-  for (const [label, url, brand] of [
-    ['YouTube', links.youtube, 'youtube'],
-    ['Spotify', links.spotify, 'spotify'],
-    ['Apple Music', links.appleMusic, 'appleMusic'],
-  ]) {
-    actions.append(brandButton(brand, label, url, 15));
-  }
+  addLink('YouTube', links.youtube);
+  addLink('Spotify', links.spotify);
+  addLink('Apple Music', links.appleMusic);
   // the provider's own page, when it returned one (Shazam does)
   if (typeof match.links?.shazam === 'string' && match.links.shazam.startsWith('https://')) {
-    actions.append(brandButton('shazam', 'Shazam', match.links.shazam, 15));
+    addLink('Shazam', match.links.shazam);
   }
-  card.append(head, actions);
+  card.append(head, primary, linkRow);
   return card;
 }
 
-function renderResults() {
-  songsResults.replaceChildren();
-  const state = activeIdentifyState();
-  if (!state) return;
-  if (state.state === 'matched' && state.match) {
-    songsResults.append(matchCard(state.match));
-    return;
-  }
+function resultCard(state, copy, key) {
   const card = el('div', 'result-card');
-  const retry = () => startIdentifyOnActiveTab();
-  if (state.state === 'none') {
-    card.append(el('div', 'result-title', 'No match'), resultActions([['Retry', retry]]));
-  } else if (state.state === 'silent') {
-    card.append(el('div', 'result-title', 'Nothing audible'), resultActions([['Retry', retry]]));
-  } else if (state.state === 'service-error') {
-    card.append(el('div', 'result-title error', 'Service not responding'));
-    const actions = [['Details', () => {
-      detailsOpen = !detailsOpen;
-      renderResults();
-    }]];
-    // AudD is never automatic: it spends quota, so it is only offered here
-    if (auddKeySaved) actions.push(['Try with AudD', () => startIdentifyOnActiveTab('audd')]);
-    card.append(resultActions(actions));
-    if (detailsOpen && state.errorDetails) card.append(el('p', 'result-detail', state.errorDetails));
-  } else if (state.state === 'capture-error') {
-    card.append(
-      el('div', 'result-title error', 'Could not capture this tab'),
-      el('p', 'result-detail', state.error ?? 'Capture failed'),
-      resultActions([['Retry', retry]]),
-    );
-  } else if (state.state === 'interrupted') {
-    card.append(
-      el('div', 'result-title error', 'Identification was interrupted'),
-      resultActions([['Retry', retry]]),
-    );
-  } else {
-    return; // cancelled: nothing to show
+  card.append(el('div', `result-title${copy.error ? ' error' : ''}`, copy.title));
+  card.append(el('p', 'result-sentence', copy.sentence));
+  const actions = el('div', 'error-actions');
+  const add = (label, fn) => {
+    const b = el('button', 'text-btn', label);
+    b.type = 'button';
+    b.addEventListener('click', fn);
+    actions.append(b);
+    return b;
+  };
+  add('Retry', () => startIdentifyOnActiveTab());
+  // AudD is never automatic: it spends quota, so it is only offered here
+  const canTryAudd =
+    auddKeySaved &&
+    state.service !== 'audd' &&
+    (state.state === 'service-error' || state.state === 'none' || state.state === 'silent');
+  if (canTryAudd) add('Try with AudD', () => startIdentifyOnActiveTab('audd'));
+  let detail = null;
+  if (copy.raw) {
+    const open = detailsKey === key;
+    const detailsBtn = add('Details', () => {
+      detailsKey = detailsKey === key ? null : key;
+      const nextOpen = detailsKey === key;
+      detail.hidden = !nextOpen;
+      detailsBtn.setAttribute('aria-expanded', String(nextOpen));
+    });
+    detailsBtn.setAttribute('aria-expanded', String(open));
+    detail = el('p', 'result-detail', copy.raw);
+    detail.hidden = !open;
   }
-  songsResults.append(card);
+  card.append(actions);
+  if (detail) card.append(detail);
+  return card;
 }
 
-function fmtWhen(at) {
+function dayStart(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+function fmtWhen(at, now = new Date()) {
   if (!Number.isFinite(at)) return '';
   const d = new Date(at);
-  const sameDay = d.toDateString() === new Date().toDateString();
-  return sameDay
-    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    : d.toLocaleDateString();
+  if (Number.isNaN(d.getTime())) return '';
+  const day = dayStart(d);
+  const today = dayStart(now);
+  if (day === today) return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
+  if (day === yesterday) return 'Yesterday';
+  const options = { month: 'short', day: 'numeric' };
+  if (d.getFullYear() !== now.getFullYear()) options.year = 'numeric';
+  return d.toLocaleDateString([], options);
+}
+
+function fmtStatusWhen(at) {
+  if (!Number.isFinite(at)) return '';
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return '';
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (dayStart(d) === dayStart(new Date())) return time;
+  const options = { month: 'short', day: 'numeric' };
+  if (d.getFullYear() !== new Date().getFullYear()) options.year = 'numeric';
+  return `${d.toLocaleDateString([], options)}, ${time}`;
 }
 
 function filteredHistory() {
@@ -2357,37 +2524,37 @@ function filteredHistory() {
 }
 
 function historyActions(entry) {
-  const box = el('div', 'song-actions');
-  const add = (label, fn, { brand, danger } = {}) => {
-    const b = el('button', `menu-item${danger ? ' danger' : ''}${brand ? ' brand-item' : ''}`);
+  const wrap = el('div', 'song-expanded');
+  const grid = el('div', 'song-actions');
+  const add = (label, fn) => {
+    const b = el('button', 'text-btn', label);
     b.type = 'button';
-    if (brand) {
-      b.setAttribute('aria-label', label);
-      b.title = label;
-      b.append(brandContent(brand, label));
-    } else {
-      b.append(el('span', 'menu-label', label));
-    }
     b.addEventListener('click', fn);
-    box.append(b);
+    grid.append(b);
   };
   add('Copy', () => void copyText(songLine(entry)));
   const links = searchLinks(entry.title, entry.artist);
-  add('YouTube', () => openLink(links.youtube), { brand: 'youtube' });
-  add('Spotify', () => openLink(links.spotify), { brand: 'spotify' });
-  add('Apple Music', () => openLink(links.appleMusic), { brand: 'appleMusic' });
+  add('YouTube', () => openLink(links.youtube));
+  add('Spotify', () => openLink(links.spotify));
+  add('Apple Music', () => openLink(links.appleMusic));
   if (typeof entry.links?.shazam === 'string' && entry.links.shazam.startsWith('https://')) {
-    add('Shazam', () => openLink(entry.links.shazam), { brand: 'shazam' });
+    add('Shazam', () => openLink(entry.links.shazam));
   }
   const source = sourceWithTime(entry.sourceUrl, entry.positionSec);
   if (source) add('Source', () => openLink(source));
-  add('Delete', () => {
+  wrap.append(grid);
+  const deleteRow = el('div', 'song-delete');
+  const del = el('button', 'text-btn danger', 'Delete');
+  del.type = 'button';
+  del.addEventListener('click', () => {
     expandedSongId = null;
     songHistory = songHistory.filter((e) => e.id !== entry.id);
     renderHistory();
     void chrome.runtime.sendMessage({ type: 'mcp-identify-history-delete', id: entry.id }).catch(() => {});
-  }, { danger: true });
-  return box;
+  });
+  deleteRow.append(del);
+  wrap.append(deleteRow);
+  return wrap;
 }
 
 function historyRow(entry) {
@@ -2396,9 +2563,11 @@ function historyRow(entry) {
   const main = el('button', 'song-main');
   main.type = 'button';
   main.setAttribute('aria-expanded', String(expanded));
-  const art = artImage(entry.art, 'song-art');
-  if (art) main.append(art);
-  else main.append(el('span', 'song-art', (entry.title || entry.artist || '?').charAt(0).toUpperCase()));
+  const fallback = () => {
+    const letter = (entry.title || entry.artist || '?').trim().charAt(0).toUpperCase() || '?';
+    return el('span', 'song-art', letter);
+  };
+  main.append(artWithFallback(entry.art, 'song-art', fallback));
   const info = el('div', 'song-info');
   info.append(el('div', 'song-title', entry.title || 'Untitled'));
   info.append(el('div', 'song-artist', entry.artist || 'Unknown artist'));
@@ -2419,11 +2588,29 @@ function historyRow(entry) {
 }
 
 function renderHistory() {
+  const hasHistory = songHistory.length > 0;
+  if (!hasHistory) {
+    expandedSongId = null;
+    clearConfirming = false;
+    if (historySearch) {
+      historySearch = '';
+      songsSearch.value = '';
+    }
+  }
   const entries = filteredHistory();
   historyList.replaceChildren(...entries.map(historyRow));
+  setHidden(historyList, entries.length === 0);
   setHidden(historyEmpty, entries.length > 0);
-  historyEmpty.textContent = songHistory.length ? 'No matching songs' : 'No songs yet';
-  setHidden(historyClear, songHistory.length === 0 || clearConfirming);
+  if (entries.length === 0) {
+    setText(historyEmptyTitle, hasHistory ? 'No matching songs' : 'No songs yet');
+    setHidden(historyEmptyHint, hasHistory);
+    if (!hasHistory) setText(historyEmptyHint, 'Press the note button while something is playing.');
+  }
+  setHidden(songsSearchWrap, !hasHistory);
+  setHidden(songsExportWrap, !hasHistory);
+  setHidden(historyFoot, !hasHistory);
+  setText(historyCount, hasHistory ? `${songHistory.length} ${songHistory.length === 1 ? 'song' : 'songs'}` : '');
+  setHidden(historyClear, !hasHistory || clearConfirming);
   setHidden(historyConfirm, !clearConfirming);
   songsExport.disabled = entries.length === 0;
   if (!entries.length) setExportOpen(false);
@@ -2462,6 +2649,78 @@ function openLink(url) {
 
 // --- settings view ----------------------------------------------------------------------
 
+function renderCommandShortcuts() {
+  const label = (name) => commandShortcuts.get(name) || 'Not set';
+  if (shortcutPauseAll) shortcutPauseAll.textContent = label('pause-all');
+  if (shortcutMuteAll) shortcutMuteAll.textContent = label('mute-all');
+  if (shortcutIdentify) shortcutIdentify.textContent = label('identify-song');
+}
+
+async function refreshCommandShortcuts() {
+  try {
+    const all =
+      typeof chrome.commands?.getAll === 'function' ? await chrome.commands.getAll() : [];
+    commandShortcuts = new Map(
+      (Array.isArray(all) ? all : []).map((cmd) => [
+        cmd.name,
+        typeof cmd.shortcut === 'string' ? cmd.shortcut : '',
+      ]),
+    );
+  } catch {
+    // keep whatever we showed before; the change button still opens Chrome's page
+  }
+  renderCommandShortcuts();
+}
+
+function openShortcutsPage() {
+  void chrome.tabs.create({ url: SHORTCUTS_URL }).catch(() => {});
+}
+
+function identifyStatusCopy(status) {
+  if (!status || typeof status !== 'object') {
+    return { text: 'No identification yet.', error: false };
+  }
+  const when = fmtStatusWhen(status.at);
+  if (status.ok === false) {
+    const raw =
+      typeof status.error === 'string' && status.error
+        ? status.error
+        : typeof status.text === 'string' && status.text
+          ? status.text
+          : '';
+    if (raw) {
+      const copy = describeServiceFailure(raw, status.service === 'audd' ? 'audd' : 'shazam');
+      return { text: copy.sentence, error: true };
+    }
+    return { text: 'The last identification failed. Try again shortly.', error: true };
+  }
+  if (status.kind === 'match' || (status.title !== undefined && status.title !== null)) {
+    const name = String(status.title || status.artist || 'Untitled').trim() || 'Untitled';
+    return {
+      text: when ? `Last match: ${name}, ${when}` : `Last match: ${name}`,
+      error: false,
+    };
+  }
+  if (status.kind === 'none') {
+    return { text: when ? `No match found, ${when}.` : 'No match found.', error: false };
+  }
+  if (typeof status.text === 'string' && status.text) {
+    // tolerate the pre-2.3.1 status shape already in storage
+    if (/^matched\s/i.test(status.text)) {
+      const name = status.text.replace(/^matched\s+/i, '').trim();
+      return {
+        text: when ? `Last match: ${name}, ${when}` : `Last match: ${name}`,
+        error: false,
+      };
+    }
+    if (/^no match$/i.test(status.text.trim())) {
+      return { text: when ? `No match found, ${when}.` : 'No match found.', error: false };
+    }
+    return { text: status.text, error: false };
+  }
+  return { text: when ? `Last check: ${when}` : 'No identification yet.', error: false };
+}
+
 function renderSettings() {
   for (const btn of serviceButtons) {
     const value = btn.dataset.serviceValue;
@@ -2472,10 +2731,43 @@ function renderSettings() {
   }
   auddKeyInput.placeholder = auddKeySaved ? 'Saved key (masked)' : 'Not set';
   auddRemove.hidden = !auddKeySaved;
-  identifyStatusEl.textContent = identifyStatus
-    ? `${identifyStatus.service === 'audd' ? 'AudD' : 'Shazam'} · ${identifyStatus.ok ? '' : 'Error: '}${identifyStatus.text} · ${new Date(identifyStatus.at).toLocaleString()}`
-    : 'No identification yet.';
-  identifyStatusEl.classList.toggle('error', identifyStatus?.ok === false);
+  const status = identifyStatusCopy(identifyStatus);
+  identifyStatusEl.textContent = status.text;
+  identifyStatusEl.classList.toggle('error', status.error);
+  renderCommandShortcuts();
+}
+
+function showAuddSaved() {
+  if (!auddSaved) return;
+  auddSaved.hidden = false;
+  if (auddSavedTimer !== null) clearTimeout(auddSavedTimer);
+  auddSavedTimer = setTimeout(() => {
+    auddSavedTimer = null;
+    auddSaved.hidden = true;
+  }, 2000);
+}
+
+function hideAuddSaved() {
+  if (auddSavedTimer !== null) {
+    clearTimeout(auddSavedTimer);
+    auddSavedTimer = null;
+  }
+  if (auddSaved) auddSaved.hidden = true;
+}
+
+async function saveAuddKey() {
+  const value = auddKeyInput.value.trim();
+  if (!value) return;
+  auddKeyInput.value = ''; // the key is never rendered back
+  try {
+    await chrome.storage.local.set({ [AUDD_KEY]: value });
+    auddKeySaved = true;
+    if (currentView === 'settings') renderSettings();
+    if (currentView === 'songs') renderStatus();
+    showAuddSaved();
+  } catch {
+    // storage unavailable: no false "Saved" confirmation
+  }
 }
 
 /** Turning the recent list off drops the rows that existed only because of it. */
@@ -2629,6 +2921,18 @@ function refreshProbe(rec, { supersede = false } = {}) {
 // --- live updates while the popup is open ------------------------------------------
 
 chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (tabId === activeTabId) {
+    let activeChanged = false;
+    if (typeof info.url === 'string' && info.url !== activeTabUrl) {
+      activeTabUrl = info.url;
+      activeChanged = true;
+    }
+    if (typeof info.title === 'string' && info.title !== activeTabTitle) {
+      activeTabTitle = info.title;
+      activeChanged = true;
+    }
+    if (activeChanged && currentView === 'songs') renderStatus();
+  }
   let rec = rows.get(tabId);
   if (!rec) {
     if (info.audible === true) {
@@ -2650,6 +2954,19 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 
 const documentTransition = (tabId, url) => {
   const rec = rows.get(tabId);
+  if (tabId === activeTabId) {
+    let activeChanged = false;
+    if (url !== undefined) {
+      if (url !== activeTabUrl) {
+        activeTabUrl = url;
+        activeChanged = true;
+      }
+    } else if (rec && typeof rec.tab.url === 'string' && rec.tab.url !== activeTabUrl) {
+      activeTabUrl = rec.tab.url;
+      activeChanged = true;
+    }
+    if (activeChanged && currentView === 'songs') renderStatus();
+  }
   if (!rec) return;
   if (url !== undefined && rec.tab.url !== url) rec.tab.url = url;
   invalidateIdentity(rec);
@@ -2669,6 +2986,12 @@ chrome.webNavigation.onReferenceFragmentUpdated.addListener((info) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   removeRow(tabId);
+  if (tabId === activeTabId) {
+    activeTabId = null;
+    activeTabUrl = null;
+    activeTabTitle = '';
+    if (currentView === 'songs') renderStatus();
+  }
 });
 
 // An action popup can lose and regain focus (or the popup-as-page document
@@ -2764,40 +3087,21 @@ async function adoptTab(tab) {
 
 // --- init ----------------------------------------------------------------------------
 
-function buildHints() {
-  const hintsEl = document.getElementById('settings-shortcuts');
-  if (!hintsEl) return;
-  if (/Mac/.test(navigator.userAgent)) {
-    hintsEl.textContent = 'Shortcuts: ⌥⇧P pause all · ⌥⇧M mute all · ⌥⇧I identify song';
-    return;
-  }
-  hintsEl.replaceChildren(
-    ...[
-      'Shortcuts: ',
-      'Alt+Shift+P',
-      ' pause all · ',
-      'Alt+Shift+M',
-      ' mute all · ',
-      'Alt+Shift+I',
-      ' identify song',
-    ].map((t, i) =>
-      i % 2 === 1
-        ? Object.assign(document.createElement('kbd'), { textContent: t })
-        : document.createTextNode(t),
-    ),
-  );
-}
-
 async function init() {
-  buildHints();
-  await loadBrandAssets();
   pauseAllBtn.addEventListener('click', () => void (pausedByAll ? resumeAll() : pauseAll()));
   muteAllBtn.addEventListener('click', () => void muteAll());
   const [tabs, stored, local] = await Promise.all([
     chrome.tabs.query({}),
-    chrome.storage.session.get(['target', 'recent', 'speedOverrides', 'boosts', IDENTIFY_KEY]).catch(() => ({})),
+    chrome.storage.session
+      .get(['target', 'recent', 'speedOverrides', 'boosts', IDENTIFY_KEY, SHORTCUT_KEY])
+      .catch(() => ({})),
     chrome.storage.local.get([HISTORY_KEY, AUDD_KEY, STATUS_KEY]).catch(() => ({})),
   ]);
+  const shortcutAt = Number(stored[SHORTCUT_KEY]);
+  const shortcutRecent =
+    Number.isFinite(shortcutAt) &&
+    shortcutAt > 0 &&
+    Date.now() - shortcutAt < IDENTIFY_SHORTCUT_WINDOW_MS;
   settings = await loadSettings();
   applyTheme(settings.theme);
   renderTheme();
@@ -2818,8 +3122,12 @@ async function init() {
   );
   identifyToggle.addEventListener('click', openSongs);
   songsBack.addEventListener('click', () => showView('media'));
-  settingsBtn.addEventListener('click', () => showView(currentView === 'settings' ? 'media' : 'settings'));
+  settingsBtn.addEventListener('click', () =>
+    showView(currentView === 'settings' ? 'media' : 'settings', settingsBtn),
+  );
   settingsBack.addEventListener('click', () => showView('media'));
+  shortcutsChangeGeneral.addEventListener('click', openShortcutsPage);
+  shortcutsChangeIdentify.addEventListener('click', openShortcutsPage);
   for (const [key, input] of Object.entries(settingInputs)) {
     input.checked = settings[key];
     input.addEventListener('change', () => void changeSetting(key, input.checked));
@@ -2881,24 +3189,32 @@ async function init() {
       void changeSetting('identifyService', value);
     });
   }
-  auddSave.addEventListener('click', () => {
-    const value = auddKeyInput.value.trim();
-    if (!value) return;
-    auddKeyInput.value = ''; // the key is never rendered back
-    void chrome.storage.local.set({ [AUDD_KEY]: value }).catch(() => {});
+  auddSave.addEventListener('click', () => void saveAuddKey());
+  auddKeyInput.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    void saveAuddKey();
   });
   auddRemove.addEventListener('click', () => {
+    hideAuddSaved();
+    auddKeySaved = false;
     void chrome.storage.local.remove(AUDD_KEY).catch(() => {});
     // AudD is not selectable without a key: fall back to Shazam
     if (settings.identifyService === 'audd') {
       settings = { ...settings, identifyService: 'shazam' };
-      renderSettings();
       void changeSetting('identifyService', 'shazam');
     }
+    if (currentView === 'settings') renderSettings();
+    if (currentView === 'songs') renderStatus();
   });
   identifyTest.addEventListener('click', () => {
-    showView('songs');
+    showView('songs', identifyTest);
     startIdentifyOnActiveTab();
+  });
+  renderCommandShortcuts();
+  void refreshCommandShortcuts();
+  chrome.commands?.onChanged?.addListener?.(() => {
+    if (currentView === 'settings') void refreshCommandShortcuts();
   });
   for (const link of document.querySelectorAll('[data-open]')) {
     link.addEventListener('click', () => openLink(link.dataset.open));
@@ -2959,7 +3275,9 @@ async function init() {
       identifyStates = new Map(
         Object.entries(changes.identify.newValue ?? {}).map(([k, v]) => [Number(k), v]),
       );
-      if (currentView === 'songs') renderSongs();
+      // progress ticks change this store every second: repaint only the
+      // status card so the history list keeps its focus, hover and artwork
+      if (currentView === 'songs') renderStatus();
     }
     if (area === 'local' && changes.songHistory) {
       songHistory = Array.isArray(changes.songHistory.newValue) ? changes.songHistory.newValue : [];
@@ -2968,6 +3286,7 @@ async function init() {
     if (area === 'local' && changes.auddKey) {
       auddKeySaved = typeof changes.auddKey.newValue === 'string' && !!changes.auddKey.newValue;
       if (currentView === 'settings') renderSettings();
+      if (currentView === 'songs') renderStatus();
     }
     if (area === 'local' && changes.identifyStatus) {
       identifyStatus = changes.identifyStatus.newValue ?? null;
@@ -2989,13 +3308,34 @@ async function init() {
   try {
     const [current] = await chrome.tabs.query({ active: true, currentWindow: true });
     activeTabId = typeof current?.id === 'number' ? current.id : null;
+    activeTabUrl = typeof current?.url === 'string' ? current.url : null;
+    activeTabTitle = typeof current?.title === 'string' ? current.title : '';
   } catch {
     activeTabId = null;
+    activeTabUrl = null;
+    activeTabTitle = '';
   }
+  if (shortcutRecent) showView('songs', identifyToggle);
   chrome.tabs.onActivated?.addListener?.(({ tabId }) => {
     activeTabId = tabId;
+    const rec = rows.get(tabId);
+    activeTabUrl = rec?.tab.url ?? null;
+    activeTabTitle = rec?.tab.title ?? '';
     for (const r of rows.values()) updateRow(r);
-    if (currentView === 'songs') renderSongs();
+    if (currentView === 'songs') renderStatus();
+    void chrome.tabs
+      .get(tabId)
+      .then((tab) => {
+        if (activeTabId !== tabId || !tab) return;
+        const url = typeof tab.url === 'string' ? tab.url : activeTabUrl;
+        const title = typeof tab.title === 'string' ? tab.title : activeTabTitle;
+        if (url === activeTabUrl && title === activeTabTitle) return;
+        activeTabUrl = url;
+        activeTabTitle = title;
+        for (const r of rows.values()) updateRow(r);
+        if (currentView === 'songs') renderStatus();
+      })
+      .catch(() => {});
   });
 
   // ask the background to reconcile speed enforcement and the boost pipeline

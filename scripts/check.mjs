@@ -71,7 +71,9 @@ else ok('no sidePanel permission');
 if (manifest.content_scripts) fail('no persistent content scripts expected');
 else ok('no persistent content scripts');
 if (manifest.action.default_popup !== 'popup.html') fail('action popup path');
-
+const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+if (pkg.version !== manifest.version) fail(`package.json version ${pkg.version} != manifest version ${manifest.version}`);
+else ok(`version ${manifest.version} matches package.json`);
 // 3. referenced files exist
 for (const p of [manifest.action.default_popup, manifest.background.service_worker, 'offscreen.html']) {
   if (!existsSync(join(ext, p))) fail(`missing file: ${p}`);
@@ -104,6 +106,20 @@ for (const theme of ['system', 'light', 'dark']) {
   if (!html.includes(`data-theme-value="${theme}"`)) fail(`appearance selector missing "${theme}"`);
 }
 ok('appearance selector offers System, Light and Dark');
+if (existsSync(join(ext, 'brand'))) fail('extension/brand asset directory should be removed');
+else ok('no brand asset directory');
+const popupCss = readFileSync(join(ext, 'popup.css'), 'utf8');
+const popupJs = readFileSync(join(ext, 'popup.js'), 'utf8');
+const backgroundJs = readFileSync(join(ext, 'background.js'), 'utf8');
+for (const [label, src] of [['popup.js', popupJs], ['popup.html', html], ['popup.css', popupCss]]) {
+  if (/loadBrandAssets|brandContent|brandmark|brand\/|brand-item|text-btn\.brand/.test(src)) {
+    fail(`${label}: stale brand asset reference`);
+  }
+}
+for (const [label, src] of [['background.js', backgroundJs], ['popup.js', popupJs]]) {
+  if (/\bmcpIdentify\b/.test(src)) fail(`${label}: debug hook mcpIdentify must be removed`);
+}
+ok('brand assets and mcpIdentify debug hook are absent');
 
 // 5. injected functions are self-contained (no module-scope references that
 //    would break after toString serialization) + the deliberately-inlined
@@ -337,6 +353,7 @@ const STORAGE_KEYS = {
     recent: ['background.js', 'popup.js'],
     target: ['background.js', 'popup.js'],
     identify: ['lib/identify.js'],
+    identifyShortcutAt: ['lib/identify.js'],
   },
 };
 const declaredKeys = new Map(); // 'key' -> Set(files)

@@ -305,6 +305,13 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
   };
 
   const commandHandlers = [];
+  const commandChangedListeners = [];
+  const commandShortcuts = new Map([
+    ['toggle-target', 'Alt+Shift+Space'],
+    ['pause-all', 'Alt+Shift+P'],
+    ['mute-all', 'Alt+Shift+M'],
+    ['identify-song', 'Alt+Shift+I'],
+  ]);
   const onInstalledHandlers = [];
 
   const chrome = {
@@ -326,6 +333,18 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
         addListener(fn) {
           commandHandlers.push(fn);
         },
+      },
+      onChanged: {
+        addListener(fn) {
+          commandChangedListeners.push(fn);
+        },
+      },
+      async getAll() {
+        return ['toggle-target', 'pause-all', 'mute-all', 'identify-song'].map((name) => ({
+          name,
+          shortcut: commandShortcuts.get(name) ?? '',
+          description: '',
+        }));
       },
     },
 
@@ -745,6 +764,14 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
       _deferGates: [],
       fireCommand(command) {
         for (const fn of commandHandlers) fn(command);
+      },
+      /** Change a command's binding (null/'' = unassigned) like Chrome's page. */
+      setCommandShortcut(name, shortcut) {
+        const oldShortcut = commandShortcuts.get(name) ?? '';
+        if (shortcut) commandShortcuts.set(name, shortcut);
+        else commandShortcuts.delete(name);
+        const newShortcut = commandShortcuts.get(name) ?? '';
+        for (const fn of commandChangedListeners) fn({ name, oldShortcut, newShortcut });
       },
       fireInstalled() {
         for (const fn of onInstalledHandlers) fn();

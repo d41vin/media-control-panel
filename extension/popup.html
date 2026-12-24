@@ -55,16 +55,15 @@
     </div>
 
     <div class="songs-scroll">
-      <div id="songs-listen" class="songs-listen"></div>
-      <div id="songs-results" class="songs-results"></div>
+      <div id="songs-status" class="songs-status"></div>
 
       <div class="history-head">
         <h3 class="history-title">History</h3>
-        <label class="search-wrap">
+        <label id="songs-search-wrap" class="search-wrap" hidden>
           <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></g></svg>
           <input id="songs-search" class="search" type="search" placeholder="Search" aria-label="Search songs" autocomplete="off" spellcheck="false" />
         </label>
-        <div class="export-wrap">
+        <div id="songs-export-wrap" class="export-wrap" hidden>
           <button id="songs-export" class="text-btn" type="button" aria-expanded="false" aria-controls="songs-export-menu">Export</button>
           <div id="songs-export-menu" class="export-menu" hidden>
             <button class="menu-item export-csv" type="button">Export as CSV</button>
@@ -74,16 +73,22 @@
         </div>
       </div>
 
-      <ul id="history-list" class="history-list" aria-label="Song history"></ul>
-      <div id="history-empty" class="history-empty">No songs yet</div>
+      <ul id="history-list" class="history-list" aria-label="Song history" hidden></ul>
+      <div id="history-empty" class="history-empty">
+        <p id="history-empty-title" class="history-empty-title">No songs yet</p>
+        <p id="history-empty-hint" class="history-empty-hint">Press the note button while something is playing.</p>
+      </div>
 
-      <div class="history-foot">
-        <button id="history-clear" class="text-btn danger" type="button">Clear all</button>
-        <span id="history-confirm" class="history-confirm" hidden>
-          <span class="history-confirm-text">Clear all songs?</span>
-          <button id="history-clear-yes" class="text-btn danger" type="button">Clear</button>
-          <button id="history-clear-no" class="text-btn" type="button">Cancel</button>
-        </span>
+      <div id="history-foot" class="history-foot" hidden>
+        <span id="history-count" class="history-count"></span>
+        <div class="history-foot-actions">
+          <button id="history-clear" class="text-btn clear-link" type="button">Clear all</button>
+          <span id="history-confirm" class="history-confirm" hidden>
+            <span class="history-confirm-text">Clear all songs?</span>
+            <button id="history-clear-yes" class="text-btn danger" type="button">Clear</button>
+            <button id="history-clear-no" class="text-btn" type="button">Cancel</button>
+          </span>
+        </div>
       </div>
     </div>
   </section>
@@ -129,7 +134,10 @@
           </div>
           <input type="checkbox" id="set-recent" class="switch" />
         </div>
-        <p id="settings-shortcuts" class="settings-shortcuts"></p>
+        <div id="settings-shortcuts" class="settings-shortcuts">
+          <span>Shortcuts: <kbd id="shortcut-pause-all">Not set</kbd> pause all · <kbd id="shortcut-mute-all">Not set</kbd> mute all</span>
+          <button id="shortcuts-change-general" class="text-btn" type="button">Change</button>
+        </div>
       </div>
 
       <h3 class="group-title">Song identification</h3>
@@ -153,6 +161,7 @@
             <input id="audd-key" class="key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Not set" aria-label="AudD API key" />
             <button id="audd-save" class="text-btn" type="button">Save</button>
             <button id="audd-remove" class="text-btn danger" type="button" hidden>Remove</button>
+            <span id="audd-saved" class="key-saved" role="status" hidden>Saved</span>
           </div>
         </div>
         <div class="setting">
@@ -160,14 +169,17 @@
             <span class="setting-label">Status</span>
             <p id="identify-status">No identification yet.</p>
           </div>
-          <button id="identify-test" class="text-btn" type="button">Test</button>
+          <button id="identify-test" class="text-btn" type="button">Try now</button>
         </div>
         <div class="setting">
           <div class="setting-text">
             <span class="setting-label">Shortcut</span>
             <p>Identifies the current tab without opening the popup.</p>
           </div>
-          <kbd>Alt+Shift+I</kbd>
+          <div class="setting-controls">
+            <kbd id="shortcut-identify">Not set</kbd>
+            <button id="shortcuts-change-identify" class="text-btn" type="button">Change</button>
+          </div>
         </div>
       </div>
       <p class="settings-note">Settings are stored on this device only. Identified songs stay in this browser profile until you clear them.</p>

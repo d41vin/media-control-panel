@@ -10,6 +10,8 @@ export const HISTORY_KEY = 'songHistory';
 export const AUDD_KEY = 'auddKey';
 /** storage.local: last service outcome, shown in Settings. */
 export const STATUS_KEY = 'identifyStatus';
+/** storage.session: timestamp of the last shortcut-started identification. */
+export const SHORTCUT_KEY = 'identifyShortcutAt';
 
 export const HISTORY_MAX = 1000;
 export const HISTORY_DEDUPE_MS = 10 * 60 * 1000;
@@ -127,7 +129,8 @@ export function exportCsv(entries) {
       primaryLink(e),
     ]);
   }
-  return rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
+  // UTF-8 BOM so Excel reads non-Latin titles correctly
+  return '\uFEFF' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
 }
 
 export function exportJson(entries) {

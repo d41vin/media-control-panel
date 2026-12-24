@@ -19,6 +19,14 @@ import { makeSignature } from './signature.js';
 
 const SHAZAM_API = 'https://amp.shazam.com/discovery/v5/en/US/android/-/tag';
 
+/** A provider request must never hang the identify run indefinitely. */
+function requestFailure(service, error) {
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+    return new Error(`${service} request timed out`);
+  }
+  return new Error(`${service} network error: ${error?.message ?? error}`);
+}
+
 function shazamUrl(uuid) {
   const params =
     'sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true&video=v3';
@@ -65,24 +73,31 @@ export async function shazamRecognize(samples) {
   if (!signature.peaks) return null; // nothing audible: no request worth sending
   const uuid = crypto.randomUUID();
   const timestamp = Date.now();
-  const response = await fetch(shazamUrl(uuid), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      'Content-Language': 'en_US',
-      'X-Shazam-Platform': 'IPHONE',
-      'X-Shazam-AppVersion': '17.1.0',
-    },
-    body: JSON.stringify({
-      // fixed placeholders, deliberately not the user's location
-      geolocation: { altitude: 300, latitude: 45, longitude: 2 },
-      signature: { samplems: signature.sampleMs, timestamp, uri: signature.uri },
-      timestamp,
-      timezone: 'UTC',
-    }),
-  });
-  const body = await response.text();
+  let response;
+  let body;
+  try {
+    response = await fetch(shazamUrl(uuid), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'Content-Language': 'en_US',
+        'X-Shazam-Platform': 'IPHONE',
+        'X-Shazam-AppVersion': '17.1.0',
+      },
+      body: JSON.stringify({
+        // fixed placeholders, deliberately not the user's location
+        geolocation: { altitude: 300, latitude: 45, longitude: 2 },
+        signature: { samplems: signature.sampleMs, timestamp, uri: signature.uri },
+        timestamp,
+        timezone: 'UTC',
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    body = await response.text();
+  } catch (e) {
+    throw requestFailure('Shazam', e);
+  }
   if (!response.ok) {
     throw new Error(`Shazam ${response.status}: ${body.slice(0, 300) || '(empty response)'}`);
   }
@@ -147,8 +162,18 @@ export async function auddRecognize(samples, apiToken) {
   form.append('api_token', apiToken);
   form.append('file', new Blob([wavFromSamples(samples)], { type: 'audio/wav' }), 'clip.wav');
   form.append('return', 'apple_music,spotify');
-  const response = await fetch(AUDD_API, { method: 'POST', body: form });
-  const body = await response.text();
+  let response;
+  let body;
+  try {
+    response = await fetch(AUDD_API, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(10000),
+    });
+    body = await response.text();
+  } catch (e) {
+    throw requestFailure('AudD', e);
+  }
   if (!response.ok) throw new Error(`AudD ${response.status}: ${body.slice(0, 300) || '(empty response)'}`);
   let data;
   try {

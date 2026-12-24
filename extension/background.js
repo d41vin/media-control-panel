@@ -35,6 +35,7 @@ import {
   HISTORY_KEY,
   IDENTIFY_ATTEMPTS,
   IDENTIFY_KEY,
+  SHORTCUT_KEY,
   addHistoryEntry,
 } from './lib/identify.js';
 import {
@@ -53,21 +54,29 @@ import {
 
 let lastCount = -1;
 let badgeEnabled = true;
+/** Shortcut result feedback: shown for 4 s before the playing count returns. */
+let shortcutBadge = null;
+const SHORTCUT_BADGE_MS = 4000;
 
 async function updateBadge() {
   try {
+    if ([...identifyRuns.values()].some((r) => !r.settled)) {
+      // identification owns the badge while it listens, even with the count off
+      lastCount = -1; // force the playing count to be re-written afterwards
+      await chrome.action.setBadgeText({ text: '…' });
+      return;
+    }
+    if (shortcutBadge) {
+      lastCount = -1;
+      await chrome.action.setBadgeText({ text: shortcutBadge.text });
+      return;
+    }
     if (!badgeEnabled) {
       // the badge is off: no query, just clear once
       if (lastCount !== 0) {
         lastCount = 0;
         await chrome.action.setBadgeText({ text: '' });
       }
-      return;
-    }
-    if ([...identifyRuns.values()].some((r) => !r.settled)) {
-      // identification owns the badge while it listens
-      await chrome.action.setBadgeText({ text: '…' });
-      lastCount = -1; // force the playing count to be re-written afterwards
       return;
     }
     const n = (await chrome.tabs.query({ audible: true })).length;
@@ -78,6 +87,24 @@ async function updateBadge() {
   } catch {
     // extension context shutting down
   }
+}
+
+function clearShortcutBadge() {
+  if (shortcutBadge?.timer) clearTimeout(shortcutBadge.timer);
+  shortcutBadge = null;
+}
+
+function showShortcutBadge(text) {
+  clearShortcutBadge();
+  const mark = { text, timer: undefined };
+  mark.timer = setTimeout(() => {
+    if (shortcutBadge !== mark) return;
+    shortcutBadge = null;
+    lastCount = -1;
+    void updateBadge();
+  }, SHORTCUT_BADGE_MS);
+  shortcutBadge = mark;
+  lastCount = -1;
 }
 
 // Tabs that played recently stay listed (paused, resumable) the next time the
@@ -919,6 +946,7 @@ async function syncBoostMute(tabId) {
 const identifyRuns = new Map(); // tabId -> run
 let identifyReqSeq = 0;
 let identifyService = 'shazam'; // settings mirror (refreshSettings)
+let latestShortcutRun = null; // only its outcome paints the feedback badge
 
 let identifyMirror = {}; // storage.session 'identify' as this worker last wrote it
 let identifyMirrorChain = Promise.resolve();
@@ -1035,15 +1063,25 @@ async function loadAuddKey() {
   }
 }
 
-async function writeIdentifyStatus(ok, service, text) {
+async function writeIdentifyStatus(status) {
   try {
-    await chrome.storage.local.set({ identifyStatus: { ok, service, text, at: Date.now() } });
+    await chrome.storage.local.set({
+      identifyStatus: {
+        ok: status.ok !== false,
+        service: status.service,
+        kind: status.kind,
+        title: status.title ?? null,
+        artist: status.artist ?? null,
+        error: status.error ?? null,
+        at: Date.now(),
+      },
+    });
   } catch {
     // storage unavailable; the result still reaches the popup via session state
   }
 }
 
-/** The primary media element's position, best effort (history metadata). */
+/** The primary media element's position and rate, best effort (history metadata). */
 async function identifyPosition(tabId) {
   try {
     const results = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: pageProbe });
@@ -1051,14 +1089,24 @@ async function identifyPosition(tabId) {
     if (!frames.length) return null;
     const elements = frames.flatMap((f) => f.elements);
     const element = elements.find((e) => e.playing) ?? elements[0];
-    return element && Number.isFinite(element.currentTime) ? Math.round(element.currentTime) : null;
+    if (!element || !Number.isFinite(element.currentTime)) return null;
+    return {
+      currentTime: element.currentTime,
+      rate: Number.isFinite(element.rate) && element.rate > 0 ? element.rate : 1,
+    };
   } catch {
     return null; // uninjectable tab: position is optional
   }
 }
 
 async function recordIdentifyMatch(run, match) {
-  const positionSec = await identifyPosition(run.tabId);
+  const atMatch = await identifyPosition(run.tabId);
+  // The element kept playing while we listened: rewind the captured span
+  // (in media time, so at the element's playback rate) to the identified moment.
+  const capturedSec = run.total / 16000;
+  const positionSec = atMatch
+    ? Math.max(0, Math.round(atMatch.currentTime - capturedSec * atMatch.rate))
+    : null;
   await mutateHistory((history) =>
     addHistoryEntry(history, {
       title: match.title,
@@ -1133,10 +1181,12 @@ async function driveIdentify(run, tab) {
     void mirrorRun(run);
     await showIdentifyingBadge();
     if (run.service === 'audd' && !(await loadAuddKey())) {
+      const details = 'AudD needs an API key (Settings → Song identification)';
+      void writeIdentifyStatus({ ok: false, service: 'audd', kind: 'error', error: details });
       finishIdentifyRun(run, {
         phase: 'service-error',
         error: 'Service not responding',
-        errorDetails: 'AudD needs an API key (Settings → Song identification)',
+        errorDetails: details,
       });
       return;
     }
@@ -1189,13 +1239,23 @@ async function driveIdentify(run, tab) {
       }
     }
     void mirrorRun(run);
+    if (run.viaShortcut && latestShortcutRun === run) {
+      showShortcutBadge(run.phase === 'matched' && run.match ? '✓' : '!');
+    }
     await updateBadge();
   }
 }
 
-function startIdentifyRun(tab, service = identifyService) {
-  if (identifyRuns.has(tab.id)) cancelIdentifyRun(tab.id);
+function startIdentifyRun(tab, service = identifyService, { viaShortcut = false } = {}) {
+  const previous = identifyRuns.get(tab.id);
+  if (previous) {
+    previous.superseded = true;
+    cancelIdentifyRun(tab.id);
+  }
+  clearShortcutBadge();
   const run = newIdentifyRun(tab, service === 'audd' ? 'audd' : 'shazam');
+  run.viaShortcut = viaShortcut;
+  latestShortcutRun = viaShortcut ? run : null;
   identifyRuns.set(tab.id, run);
   run.finished = driveIdentify(run, tab);
   return run;
@@ -1269,10 +1329,16 @@ async function tryIdentifyMatch(run, attempts) {
     if (match) {
       finishIdentifyRun(run, { phase: 'matched', match });
       run.historyWrite = recordIdentifyMatch(run, match);
-      void writeIdentifyStatus(true, run.service, `Matched ${match.artist ?? '?'} – ${match.title ?? '?'}`);
+      void writeIdentifyStatus({
+        ok: true,
+        service: run.service,
+        kind: 'match',
+        title: match.title ?? null,
+        artist: match.artist ?? null,
+      });
       return;
     }
-    void writeIdentifyStatus(true, run.service, 'No match');
+    void writeIdentifyStatus({ ok: true, service: run.service, kind: 'none' });
     if (isLast) {
       finishIdentifyRun(run, { phase: 'none', error: 'No match' });
       return;
@@ -1284,7 +1350,7 @@ async function tryIdentifyMatch(run, attempts) {
   } catch (e) {
     if (run.settled) return;
     const details = String(e?.message ?? e);
-    void writeIdentifyStatus(false, run.service, details);
+    void writeIdentifyStatus({ ok: false, service: run.service, kind: 'error', error: details });
     finishIdentifyRun(run, { phase: 'service-error', error: 'Service not responding', errorDetails: details });
   }
 }
@@ -1296,22 +1362,6 @@ async function onIdentifyTabGone(tabId) {
     delete map[tabId];
     return map;
   });
-}
-
-// Debug entry point for the service-worker console (module scope is not
-// reachable from the devtools console): mcpIdentify() / mcpIdentify(tabId).
-globalThis.mcpIdentify = (tabId) => identifyTab(tabId);
-
-/** Console helper: identify a tab without the popup (same path as the command). */
-async function identifyTab(tabId) {
-  const tab =
-    tabId === undefined
-      ? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]
-      : await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab || typeof tab.id !== 'number') throw new Error('No tab to identify — pass one: mcpIdentify(tabId)');
-  const run = startIdentifyRun(tab);
-  await run.finished;
-  return run.match;
 }
 
 // --- extension messages ------------------------------------------------------------
@@ -1898,7 +1948,9 @@ async function handleCommand(command) {
     const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     if (tab?.id !== undefined) {
       await ensureIdentifyState();
-      startIdentifyRun(tab, identifyService);
+      // a popup opened within the next minute lands on Songs to show the result
+      await chrome.storage.session.set({ [SHORTCUT_KEY]: Date.now() }).catch(() => {});
+      startIdentifyRun(tab, identifyService, { viaShortcut: true });
     }
     return;
   }
