@@ -7,15 +7,17 @@ tab audio, seek, per-tab volume, Picture-in-Picture, and a keyboard command
 surface. Built as pure HTML/CSS/JS: no framework, no build step, one bundled
 font, nothing to compile.
 
-**Implementation status.** v2.3 adds song identification (Shazam-compatible
-fingerprinting, optional AudD, history and export) on top of v2.1 plus the
-integrated correction plans through 036 and the maintenance pass (wheel
-control, boost-owned mute, Resume for Pause all, render/idle efficiency).
-Current verification is in [Testing](#testing) below and
-[REVIEW-STATUS.txt](REVIEW-STATUS.txt): `npm test` passes and the mock harness
-was executed on Chrome, with its popup, adapter, race, identify and restart
-groups green and two pre-existing background assertions still failing.
-Chrome is the primary target; Edge is an optional secondary target.
+**Implementation status.** v2.3.1 is the song-identification polish release on
+top of v2.3 (Shazam-compatible fingerprinting, optional AudD, history and
+export), v2.1 and the integrated correction plans through 036. It scopes
+identification results to the tab's URL and a five-minute TTL, corrects Source
+positions for playback rate, times out provider requests with plain-language
+errors, adds shortcut badge feedback and Songs-view landing, writes a UTF-8
+BOM in CSV exports, reworks the Songs and Settings layouts, and drops the
+bundled brand artwork in favour of plain text buttons. Current verification is
+in [Testing](#testing) below: `npm test` and `npm run harness` pass, and
+`npm run e2e` runs with the pre-existing popup-observation failures recorded
+there. Chrome is the primary target; Edge is an optional secondary target.
 
 There are no accounts or analytics. Audio never leaves the device for the
 boost: its processing is on-device. Song identification is the one explicit
@@ -44,17 +46,31 @@ identification payload described above.
 |---|---|
 | ![Light theme, two media cards](docs/screenshots/popup-light.png) | ![Dark theme, two media cards](docs/screenshots/popup-dark.png) |
 
-| One card | Volume popover (Tab audio / Player audio) | Settings |
-|---|---|---|
-| ![Single media card](docs/screenshots/popup-card.png) | ![Volume popover with the two audio truths](docs/screenshots/popup-volume.png) | ![Settings panel](docs/screenshots/popup-settings.png) |
+| One card | Volume popover (Tab audio / Player audio) | Settings (light) | Settings (dark) |
+|---|---|---|---|
+| ![Single media card](docs/screenshots/popup-card.png) | ![Volume popover with the two audio truths](docs/screenshots/popup-volume.png) | ![Settings panel, light theme](docs/screenshots/popup-settings.png) | ![Settings panel, dark theme](docs/screenshots/popup-settings-dark.png) |
+
+| Song match (light) | Song match (dark) | History expanded (light) | Empty history (dark) |
+|---|---|---|---|
+| ![Match card with artwork, plain text actions and song links](docs/screenshots/songs/match-art-light.png) | ![Match card in dark theme](docs/screenshots/songs/match-art-dark.png) | ![Expanded history row with three-column actions](docs/screenshots/songs/history-expanded-light.png) | ![No songs yet empty state](docs/screenshots/songs/empty-dark.png) |
 
 The screenshots are captured from the **real toolbar action popup**
 (`chrome.action.openPopup()` in a headed Chrome window), not from `popup.html`
 in a tab. A CDP capture contains the popup's *content* surface; the bubble's
 outer frame, shadow and window decorations are drawn by the browser and are
-not part of the image. Regenerate them with `npm run shots`.
+not part of the image. Regenerate them with `npm run shots`. The full
+light/dark gallery of every Songs state is in
+[`docs/screenshots/songs/`](docs/screenshots/songs/): idle, listening, matching,
+match with artwork, match fallback (no/broken artwork), no match, nothing
+audible, translated timeout / network / rate-limit / AudD / capture errors,
+details expanded, history (collapsed, expanded with and without Shazam, single
+row, export menu, clear confirm, filtered empty) and empty history; plus
+Settings (default, saved AudD key with a last-match status, and error status,
+each top and scrolled-to-identification). Each of the 32 states is captured in
+light and dark. State shots seed the same `chrome.storage` data a real run
+produces; the popup, CSS and rendering are the real action popup.
 
-## Features (v2.3)
+## Features (v2.3.1)
 
 - **Media cards** — one rounded card per media tab: artwork (from the page's
   media session when available, favicon or letter tile otherwise), media title,
@@ -167,11 +183,17 @@ not part of the image. Regenerate them with `npm run shots`.
   also closes it on its auto-clear).
 - **Song identification** — the note button in the header (or `Alt+Shift+I`)
   names the song in the current tab: capture in the offscreen document,
-  Shazam-compatible fingerprinting at 4/8/12 s, first match wins. A match card
-  offers Copy and YouTube/Spotify/Apple Music searches; every result lands in
-  the Songs history (search, CSV/JSON/text export, source/Shazam links,
-  delete, clear all). Optional AudD with your own key. Shazam's endpoint is
-  unofficial; AudD is official and receives a short clip. See
+  Shazam-compatible fingerprinting at 4/8/12 s, first match wins. Stored
+  results are shown only on the tab URL that produced them and expire after
+  five minutes (running states stay visible). A match card has a 56 px
+  artwork tile (with a note-icon fallback), title/artist/album hierarchy,
+  Copy (primary) and Listen again, then equal-width plain-text YouTube /
+  Spotify / Apple Music / Shazam links. Every result lands in the Songs
+  history (one rounded list, dated meta line, search, CSV with UTF-8 BOM /
+  JSON / text export, rate-corrected Source links, delete, clear all).
+  Provider requests time out after 10 s and errors use plain-language copy
+  with raw details behind Details. Optional AudD with your own key. Shazam's
+  endpoint is unofficial; AudD is official and receives a short clip. See
   [Song identification](#song-identification).
 - **Pause all / Mute all** in the header; Pause all turns into **Resume** and
   plays back exactly the tabs it paused (tracked per element, never every
@@ -183,27 +205,54 @@ not part of the image. Regenerate them with `npm run shots`.
 - **Settings** — the gear opens device-local preferences: **Appearance**
   (System / Light / Dark, applied immediately to the popup, cards, popovers
   and disabled controls), **auto-pause on open**, the **playing-count badge**,
-  and whether **paused media tabs stay listed**. Stored in
+  whether **paused media tabs stay listed**, and the real pause-all / mute-all
+  shortcut bindings from `chrome.commands.getAll()` (or `Not set`) with a
+  **Change** button opening `chrome://extensions/shortcuts`. **Song
+  identification** holds the service choice, the AudD key (Enter saves, a
+  brief `Saved` confirmation, Remove), the last-status line (`Last match:
+  Midnight City, 10:56 PM` or one plain error sentence) with **Try now**, and
+  the identify shortcut's real binding with its own Change button. Stored in
   `chrome.storage.local`; nothing leaves the device.
+- **Views and focus** — the gear and note buttons toggle their views the same
+  way; opening a view focuses its Back button and leaving returns focus to the
+  button that opened it. `Esc` closes an open popover/menu/expanded song first,
+  then returns from Songs or Settings to the media list.
 - **Keyboard** — `↑`/`↓` move between cards, `Home`/`End` jump, `←`/`→` seek
   ±10 s on the focused card. While a slider has focus, all four arrows adjust
-  the slider. `Esc` closes popovers and settings. Everything also stays
-  reachable with `Tab` alone.
+  the slider. Everything also stays reachable with `Tab` alone.
 - **Keyboard commands** (remappable at `chrome://extensions/shortcuts`):
   - `Alt+Shift+Space` — play/pause the pinned target
   - `Alt+Shift+P` — pause media in every tab that has any
   - `Alt+Shift+M` — mute browser tab audio everywhere audible / unmute what this extension muted
+  - `Alt+Shift+I` — identify the song playing in the current tab
 - **Playing-count badge** — the toolbar icon shows how many tabs are making
-  sound, like Chrome's own media icon.
+  sound, like Chrome's own media icon. While identification runs it shows `…`
+  even when the playing-count badge is off; a shortcut-started run shows `✓`
+  on a match or `!` otherwise for 4 s, then restores the count.
 - **Appearance** — System follows the OS/browser; Light and Dark force the
   token set on the whole popup surface. System is the default.
 
 ## Song identification
 
-The note button in the header identifies the song in the current tab and opens
-the Songs view; the history lives there too, newest first, with search and CSV
-/ JSON / text export. `Alt+Shift+I` identifies the current tab without the
-popup, and the toolbar badge shows `…` while listening.
+The note button in the header (it toggles the view, like the gear) identifies
+the song in the current tab and opens the Songs view; the history lives there
+too, newest first, with search and CSV / JSON / text export. One rounded
+history container holds hairline-separated rows; meta lines use 11 px muted
+text with time for today, `Yesterday`, then dates (`Dec 14`, with a year when
+different). An expanded row shows a three-column grid of equal plain-text
+buttons (Copy, YouTube, Spotify, Apple Music, Shazam when available, Source)
+and Delete below, right-aligned in danger red. With no history, Search,
+Export and the footer are hidden and the empty state reads `No songs yet` +
+`Press the note button while something is playing.` Broken or missing
+artwork falls back to the letter tile in history and the note-icon tile in the
+match card.
+
+`Alt+Shift+I` identifies the current tab without the popup. The toolbar badge
+shows `…` while a run is active — even when the playing-count badge setting is
+off — and after a shortcut-started run shows `✓` for a match or `!` otherwise
+for 4 s before restoring the playing count. Opening the popup within 60 s of a
+shortcut invocation lands on the Songs view (without auto-starting another
+run).
 
 How it works: the service worker coordinates, the offscreen document captures
 the current tab (or taps an existing boost chain without a second capture),
@@ -213,8 +262,25 @@ in `extension/lib/signature.js` (a SongRec port), stops at the first match and
 records the result. Zero-peak audio is "Nothing audible" and is never sent.
 A boost started during identification cancels it (boost wins) and releases its
 tracks first. Running state is mirrored in `chrome.storage.session`, so the
-popup can close mid-listen; history is `chrome.storage.local` `songHistory`
-(1000 max, deduped per tab+song within 10 minutes).
+popup can close mid-listen; a stored result/error is shown only when its
+`sourceUrl` matches the tab's current URL and it is less than 5 minutes old
+(running states are exempt). History is `chrome.storage.local` `songHistory`
+(1000 max, deduped per tab+song within 10 minutes); the recorded Source
+position subtracts the captured audio duration × playback rate from the
+match-time position, floored at 0, so YouTube `t=` links land near the match.
+
+The Songs view keeps one status card in one slot: idle (`Identify this tab` +
+Listen), listening/matching, a match, or an error. A match card uses 56 px
+artwork, a 15 px/590 title, 12 px muted artist and 11 px muted album; Row 1 is
+Copy (primary) and Listen again, Row 2 is an equal-width text-button grid
+(YouTube, Spotify, Apple Music, and Shazam only when the provider returned a
+link). Errors show a title, one plain sentence, Retry, Try with AudD when a
+key is saved and the service wasn't already AudD, and Details for the raw
+message. Translated cases include request timeout, network failure, HTTP 429
+(`Shazam is limiting requests. Try again shortly.`), an active capture stream
+(`Something else is capturing this tab.`), an uninvoked extension
+(`Open Media Control while on this tab, then try again.`) and
+browser-protected pages (`Chrome doesn't allow listening to this page.`).
 
 - **Shazam** (default) is unofficial: the endpoint has no public
   documentation or support, it may break, rate-limit or reject requests at any
@@ -222,13 +288,19 @@ popup can close mid-listen; history is `chrome.storage.local` `songHistory`
   own discretion. It receives only the audio fingerprint (hashed peaks), the
   fixed placeholder geolocation and `UTC` — never audio or your real location.
 - **AudD** is the official option and needs your own API key (Settings → Song
-  identification; stored in this profile only, never logged or exported). It
-  receives a short 16 kHz WAV clip and is charged per request, so it is never
-  used automatically: after a Shazam service error the popup offers "Try with
-  AudD" only when a key is saved, and AudD itself gets one attempt at 12 s.
-
-From the service-worker console (debug): `await mcpIdentify()` identifies the
-active tab, `await mcpIdentify(tabId)` any tab.
+  identification; Enter saves and shows a brief `Saved`, stored in this
+  profile only, never logged or exported). It receives a short 16 kHz WAV clip
+  and is charged per request, so it is never used automatically: the popup
+  offers "Try with AudD" for a Shazam service error, no-match or silent result
+  only when a key is saved, and AudD itself gets one attempt at 12 s.
+- **Timeouts** — both provider requests use a 10 s `AbortSignal.timeout`, and
+  timeout/network failures (including while reading the response body) land as
+  a service error (`Shazam request timed out` / `AudD request timed out`), never
+  as `Capture timed out`; the Settings status line shows a plain sentence for
+  the same outcomes.
+- **Exports** — CSV starts with a UTF-8 BOM so Excel reads non-Latin song names
+  correctly, quotes every field and prefixes `= + - @` values with an
+  apostrophe; JSON is the public entry array; text copies readable lines.
 
 ## Install (unpacked)
 
@@ -303,9 +375,11 @@ The browser-based commands below require **Node.js 22+** (they use Node's global
   actually allows (popup click flow, a reset → restart cycle with real mouse input, a real
   active boost across same-tab and cross-origin navigation, and a reset after navigation, then
   raw `getMediaStreamId` checks); records the outcome without asserting it.
-- `npm run shots` — regenerates the README screenshots from the real action popup
-  (`chrome.action.openPopup()` in a headed window; CDP captures the popup content,
-  not the browser-owned bubble frame).
+- `npm run shots` — regenerates the README screenshots and the full light/dark
+  Songs-state + Settings gallery from the real action popup
+  (`chrome.action.openPopup()` in a headed window; CDP captures the popup
+  content, not the browser-owned bubble frame). State shots seed session/local
+  storage with the same shapes real runs write.
 
 ### Testing
 
@@ -315,28 +389,31 @@ checking both standard system locations and per-user installs under `%LOCALAPPDA
 For a custom install, set `MCP_BROWSER_PATH` to an existing `chrome.exe` or `msedge.exe`;
 it must match `MCP_BROWSER` when that is set, or its filename selects the family otherwise.
 
-### Current verification status — 2026-12-23
+### Current verification status — 2026-12-24
 
 | Command / layer | Current status |
 |---|---|
-| `npm test` | **Passed** in the v2.3 pass (static checks + the fingerprint regression) |
-| `npm run harness` | **Executed on Chrome 159.0.8154.108.** Popup-mock, adapter, race, cold-race, restart and identification mock groups pass (match, no match, service error, silence, cancel, boost-during-identification, popup-closed mid-listen, history dedupe, CSV escaping). The background group still fails the same 2 pre-existing assertions (a reused-chain track-bookkeeping check and one same-rev global fan-out ordering case) |
-| `npm run e2e` | **Executed on Chrome 159.0.8154.108**: PASS=152 FAIL=8 SKIP=13 (TOTAL=173). The 8 failures are pre-existing popup-observation cases (a site rate change not reflected in one card readout) and the primary-switch fixture (readout/volume/PiP timing); none involve identification. The 13 skips are headless audibility/capture gates plus the `ServiceWorker` CDP domain, which this Chrome build no longer exposes |
+| `npm test` | **Passed** in v2.3.1: static checks, storage/message contracts (15 storage keys, `identifyShortcutAt`, no brand assets or `mcpIdentify` hook) and the Shazam fingerprint regression |
+| `npm run harness` | **Executed on Chrome 159.0.8154.108: all mock pages pass**, including background-mock (PASS 134). The two previously failing background assertions (reused-chain track bookkeeping and same-rev global fan-out ordering) are fixed at their root causes in the test model; no assertion was weakened. v2.3.1 coverage includes URL/TTL result scoping, identify-storage render isolation, 10 s provider timeout/network failures, shortcut badge `✓`/`!` feedback plus `…` with the count badge off, and rate-corrected Source positions |
+| `npm run e2e` | **Executed on Chrome 159.0.8154.108** (three runs in this pass): final run PASS=162 FAIL=9 SKIP=13 (TOTAL=184); an earlier run in the same pass reached PASS=163 FAIL=8 SKIP=13 (TOTAL=184). The 8 persistent failures are the pre-existing popup-observation / current-primary cases (native 1.10× readout, 1.35× site rate, same-frame and cross-frame primary switch, volume, PiP, replacement, all media removed); none involve identification. The ninth in the final run is the timing-sensitive `native choice after the clamp window` check, which also failed on the unmodified baseline commit `40dbe9d` in an isolated worktree (baseline run PASS=151 FAIL=9 SKIP=13 TOTAL=173) and passed in other runs; two earlier working-tree runs also aborted the speed matrix at native-adoption steps that passed again in the final run, so those are environmental/timing flakes rather than v2.3.1 regressions. The 13 skips are headless audibility/capture gates plus the `ServiceWorker` CDP domain, which this Chrome build no longer exposes. The v2.3.1 real-Chrome settings block passes: Back focus, gear focus restore, real `chrome.commands.getAll()` bindings (`Not set` when empty), Change opening `chrome://extensions/shortcuts`, AudD Enter save with brief `Saved`, Remove reset, Settings status match/error copy, and Try now opening Songs with Back focus/fallback |
+| `npm run shots` | **Executed on Chrome 159.0.8154.108 from the real action popup.** Regenerated the five README screenshots and captured all 32 Songs/Settings states in light and dark (64 gallery images in `docs/screenshots/songs/`; 70 PNGs total); every sheet was inspected |
 | `npm run e2e:headed` | **Not run**; toolbar capture grant remains manual (#59d) |
 | `npm run youtube-check` | **Not run.** Only the script's mute/player/rate/readout assertions and explicit playlist SKIP behavior are described above; menu/indicator sync stays manual |
 | `npm run verify-capture` | **Not run**; toolbar grant, audibility and audio quality stay manual |
 | `npm run serve-check` | **Not run** in this pass |
-| Edge, manual checks and screenshots | The **mock harness** ran on Edge; the extension itself was not loaded there. Manual checks and screenshots remain unverified; screenshot tooling is not claimed repaired |
+| Real-popup Copy / export | **Verified manually from the real action popup**: Copy writes `Artist – Title`; Export CSV downloads a UTF-8 BOM CSV with quoted fields and formula defusing; Export JSON downloads the entry array; Copy as text writes readable lines |
+| Edge | The extension itself was not loaded in Edge in this pass; Edge remains an optional, unverified secondary target |
 
 Historical evidence, not current release verification: independent E2E runs
 reported 134/134 for plans 022 and 036 using Chrome 157.0.8103.79. One older
 post-plan-023 run reached 134/135 then timed out awaiting primary-fixture
 duration readiness before its MIME adjustment and was never rerun. An older
 real-YouTube baseline reported 13/13 plus one explicit playlist SKIP; the older
-capture probe refused for missing `activeTab`/Chrome-page messaging. The
-screenshot rig historically failed with `Cannot read properties of undefined
-(reading 'session')`. See REVIEW-STATUS.txt for independently sourced historical
-browser metadata; no current executable/version pairing is claimed.
+capture probe refused for missing `activeTab`/Chrome-page messaging. An older
+screenshot rig failed with `Cannot read properties of undefined (reading
+'session')` before this pass repaired it. See REVIEW-STATUS.txt for
+independently sourced historical browser metadata; no current
+executable/version pairing is claimed.
 
 The harness runs real `background.js`/`popup.js` against `chrome.*` mocks (no
 installed extension or live-site proof). E2E loads the unpacked extension and
@@ -361,7 +438,7 @@ open, cards normally ping once per second only while media is **playing**, but
 the **volume popover also pings paused media while it is open** to keep native
 volume/mute state current. Total unpacked size is about 600 KB including the
 bundled font and icons — measure with `du -sb extension` (the whole repository,
-docs, screenshots and test fixtures included, is about 2 MB).
+docs, the full screenshot gallery and test fixtures included, is about 4.7 MB).
 
 Permissions, exactly:
 
@@ -421,9 +498,9 @@ extension/
   lib/settings.js  settings model shared by popup and background (chrome.storage.local)
   lib/identify.js  shared identification model: history, dedupe, search links, CSV/JSON/text
   lib/signature.js Shazam-compatible fingerprint (SongRec port, GPL-3.0-or-later)
-  lib/providers.js Shazam (unofficial) and AudD (official, keyed) behind one interface
+  lib/providers.js Shazam (unofficial) and AudD (official, keyed) behind one interface,
+                    both with a 10 s request timeout
   lib/pcm-worklet.js 16 kHz PCM tap used by the offscreen capture
-  brand/           official brand wordmarks (SVG, fetched on demand by the popup)
   offscreen.html/js  audio boost pipeline (capture -> gain -> limiter -> output) and
                    identification PCM tap
 scripts/           icon generator, static checks (npm test), signature regression,
@@ -454,8 +531,9 @@ is built the way it is.
   exposed to extensions).
 - Song identification captures only the current tab (the `activeTab` grant) or an
   already boosted tab, one capture at a time. Shazam's endpoint is unofficial and
-  may break or rate-limit; AudD needs a key and spends quota. Tabs Chrome refuses
-  to capture cannot be identified (the popup shows its message).
+  may break or rate-limit; AudD needs a key and spends quota; provider requests
+  time out after 10 s. Tabs Chrome refuses to capture cannot be identified (the
+  popup shows `Chrome doesn't allow listening to this page.`).
 - Identification needs a few seconds of recognizable audio: very short clips,
   speech, silence and heavily processed audio may produce "No match" or
   "Nothing audible".

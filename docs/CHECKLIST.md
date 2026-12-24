@@ -2,10 +2,13 @@
 
 How to test every feature by hand and what to expect. Automated scripts cover
 only their stated assertions; this human pass checks real Chrome, real sites,
-browser-owned UI and **actual audibility**. After the integrated changes through
-plan 036, harness/E2E/headed/YouTube/capture/Edge and these manual checks remain
-**unexecuted**. Historical results are not current acceptance. Chrome is the
-primary target; Edge is optional (`MCP_BROWSER=edge`) and currently unverified.
+browser-owned UI and **actual audibility**. Through v2.3.1 the static checks,
+mock harness, headless E2E, real-action-popup screenshot gallery and a manual
+real-popup Copy / CSV / JSON / Copy-as-text check have run (see README's
+Testing section); the headed/YouTube/capture/Edge runs and the remaining manual
+checks below remain **unexecuted**. Historical results are not current
+acceptance. Chrome is the primary target; Edge is optional (`MCP_BROWSER=edge`)
+and currently unverified.
 
 **Setup:** `chrome://extensions` → Developer mode → **Load unpacked** → select
 `extension/`. After every code update click **Reload** on the extension card
@@ -52,7 +55,7 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 | 28 | Empty state | Nothing playing | Big `0`, "NOTHING PLAYING" |
 | 29 | Appearance | Settings → Appearance: click System, Light, Dark | The whole popup repaints immediately (cards, popovers, switches, disabled controls); System is the default; the choice survives close/reopen. No theme-coloured gap around the square browser frame |
 | 30 | Cross-origin embed / plan 033 | Open the fixture's real cross-origin YouTube embed manually when network and consent permit; follow docs/FRAME_ORIGIN_ADAPTER_SPIKE.md's smallest observation | Generic iframe media may be counted/controlled. Record that embedded document's frameId+documentId/getFrame URL, actual Previous/Next eligible/hidden/disabled states and feature-detected private methods. Runtime adapter selection is unchanged and **PENDING operator acceptance**: neither supported nor proven infeasible; absent surfaces stay disabled/element-only. Do not infer support from top-level YouTube or local mocks |
-| 31 | Settings view | Click the gear in the header | Settings replaces the media list as its own view with a back button: Appearance + three toggles in **General**, service/key/status/shortcut in **Song identification**; `Esc` and back return to the list |
+| 31 | Settings view | Click the gear in the header | Settings replaces the media list as its own view; Back is focused on open and leaving returns focus to the gear. **General** holds Appearance, three toggles and real pause-all/mute-all shortcuts from `chrome.commands.getAll()` (`Not set` when unassigned) with Change opening `chrome://extensions/shortcuts`. **Song identification** holds service, AudD key (Enter saves, brief `Saved`), last-status line (e.g. `Last match: Midnight City, 10:56 PM` or one plain error sentence), Try now, and the identify shortcut with its own real binding and Change. Clicking the gear again toggles back; `Esc` and Back return to the list |
 | 32 | Auto-pause on open | Enable the toggle, play media in a tab, reopen the popup | Every playing tab pauses as the list appears; badge drops accordingly |
 | 33 | Badge toggle | Play media, toggle the badge off / on | Badge disappears and reappears immediately, without reopening the popup |
 | 34 | Recently-playing toggle | Toggle off while paused media cards are listed | Those cards leave immediately; next open lists only sound/muted/pinned tabs |
@@ -127,27 +130,31 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 
 | # | Feature | How to test | Expected |
 |---|---|---|---|
-| 64 | Identify button | Look at the header | A music-note icon sits immediately left of the gear (same size/stroke); it opens the Songs view over the list; back returns |
-| 65 | Auto listen | Play audio in the current tab, click the note icon | Listening starts on open: tab title, small animated bars (static with reduced motion), `Listening… N of 12 s`, Cancel |
-| 66 | Listen row | Current tab silent, open Songs | An `Identify this tab` row with a Listen button; clicking it starts listening |
-| 67 | Match card | Identify a well-known song | Highlighted card with artwork, title, artist, album; Copy (primary), YouTube, Spotify, Apple Music |
-| 68 | History | Identify two different songs | Rows newest first: artwork, title, artist, `time · site`, `⋯` |
-| 69 | Row actions | Expand a history row | Copy `Artist – Title`, YouTube, Spotify, Apple Music, Shazam (when the service returned one), Source (reopens the page; YouTube adds `t=`), Delete |
+| 64 | Identify button | Look at the header; click the note icon twice | A music-note icon sits immediately left of the gear (same size/stroke); it opens Songs, focuses Back, and clicking it again toggles back to the media list; Back returns focus to the note button |
+| 65 | Auto listen | Play audio in the current tab, click the note icon | Listening starts on open: one accent status card with tab title · site, small animated bars (static with reduced motion), `Listening. N of 12 s` (or `Matching.`), Cancel |
+| 66 | Idle / Listen row | Current tab silent, open Songs | One `Identify this tab` card with the tab title and Listen button (no idle row stacked above results); clicking Listen starts listening |
+| 67 | Match card | Identify a well-known song | Burgundy card with 56 px artwork, 15 px/590 title, 12 px muted artist, 11 px muted album; row 1 Copy (primary) + Listen again; row 2 equal-width plain-text YouTube, Spotify, Apple Music, plus Shazam only when a link was returned. No brand artwork |
+| 68 | History | Identify two different songs | One rounded container with hairline dividers: artwork, title, artist, 11 px muted `time · site` (today shows time, yesterday `Yesterday`, older `Dec 14` plus year if different), ⋯. Footer shows song count left and borderless Clear all right |
+| 69 | Row actions | Expand a history row | 3-column grid of equal plain-text buttons: Copy `Artist – Title`, YouTube, Spotify, Apple Music, Shazam (when returned), Source (reopens the page; YouTube adds `t=`); Delete below, right-aligned in danger red |
 | 70 | Dedupe | Identify the same song twice in the same tab within 10 min | The existing entry updates (no duplicate row) |
-| 71 | Search / Export | Type in the search field; run Export CSV, JSON and Copy as text | The list filters on title/artist/album/site; CSV quotes every field and defuses `= + - @` prefixes, JSON is the entry array, text copies readable lines |
+| 71 | Search / Export | Type in the search field; run Export CSV, JSON and Copy as text | The list filters on title/artist/album/site; CSV downloads with a UTF-8 BOM (`EF BB BF`), quotes every field and defuses `= + - @` prefixes; JSON is the entry array; text copies readable lines |
 | 72 | Clear all | Click `Clear all` | An inline confirm appears; Clear empties the history, Cancel keeps it |
-| 73 | Empty history | Fresh profile, open Songs | `No songs yet` |
-| 74 | No match / Nothing audible | Identify an unknown jingle, then silence | Two distinct results: `No match` (Retry) and `Nothing audible` (Retry) |
-| 75 | Service error | Disconnect the network (or use a bad AudD key) and identify | `Service not responding` with Details; `Try with AudD` appears only when an AudD key is saved (never automatic) |
-| 76 | Capture refused | Start identification without the toolbar invocation grant (e.g. programmatically) | The exact Chrome refusal message is shown; never a fake listening state |
+| 73 | Empty history | Fresh profile, open Songs | Search, Export and the footer are hidden; `No songs yet` with `Press the note button while something is playing.` |
+| 74 | No match / Nothing audible | Identify an unknown jingle, then silence | Two distinct neutral results: `No match` (Retry) and `Nothing audible` (Retry); `Try with AudD` appears only when an AudD key is saved |
+| 75 | Service error / timeout | Disconnect the network, stall a request past 10 s, trigger HTTP 429, or use a bad AudD key; then identify | Plain title + one sentence (request timeout, connection failed, `Shazam is limiting requests. Try again shortly.`, AudD key/refusal), Retry, Try with AudD only when a key is saved and the service wasn't AudD, and Details toggling the raw message. A provider timeout never reads `Capture timed out` |
+| 76 | Capture refused | Start identification without the toolbar invocation grant, while another capture is active, or on a protected page | Plain translations: `Something else is capturing this tab.` / `Open Media Control while on this tab, then try again.` / `Chrome doesn't allow listening to this page.`; raw text only behind Details; never a fake listening state |
 | 77 | Boost during identify | Start listening, then start a boost on the same tab | Boost wins: identification is cancelled, its tracks released, then the boost capture starts |
-| 78 | Popup close mid-listen | Start listening, close the popup, reopen Songs | Progress or the result is still shown (session state); the run finished on its own and a match is in history |
-| 79 | Badge while listening | Start listening with media playing | Toolbar badge shows `…`; after the run it returns to the playing count |
-| 80 | Identify shortcut | Press `Alt+Shift+I` on a playing tab | Identification runs without the popup; the result lands in history and the badge returns |
+| 78 | Popup close mid-listen | Start listening, close the popup, reopen Songs | Progress or the result is still shown (session state); the run finished on its own and a match is in history. While listening ticks arrive, an expanded history row and search focus/typed text do not rebuild |
+| 79 | Badge while listening | Start listening with media playing; repeat with playing-count badge off | Toolbar badge shows `…` in both cases; after the run it returns to the playing count (or disappears when the setting is off) |
+| 80 | Identify shortcut | Press `Alt+Shift+I` on a playing tab | Identification runs without the popup; badge shows `…`, then `✓` on a match or `!` otherwise for 4 s before restoring the count; the result lands in history. Opening the popup within 60 s lands on Songs without auto-starting; after 60 s it lands on the media list |
 | 81 | Service setting | Settings → Service: pick AudD before saving a key | AudD is disabled until a key exists; Shazam is the default and the choice persists |
-| 82 | AudD key | Save a key, reopen settings, remove it | The key is never shown again (masked); Remove clears it and the service returns to Shazam |
-| 83 | Status + Test | After an identification, open Settings | Last success or error with its time; Test jumps to Songs and listens to the current tab |
-| 84 | Shortcut row | Settings → Song identification | Shows `Alt+Shift+I`; `chrome://extensions/shortcuts` can remap it |
+| 82 | AudD key | Type a key and press Enter; reopen settings; remove it | Enter saves, clears the input and shows `Saved` briefly; the key is never shown again (masked); Remove clears it and the service returns to Shazam |
+| 83 | Status + Try now | After an identification, open Settings; click Try now | Status reads `Last match: <title>, <time>` or one plain error sentence; Try now opens Songs (Back focused) and listens to the current tab; Back returns focus to the note toggle when the hidden Try-now opener is no longer visible |
+| 84 | Shortcut rows | Settings → General and Song identification | General lists only real pause-all/mute-all bindings from `chrome.commands.getAll()` (`Not set` when unassigned) with Change; Song identification shows the real identify binding with Change. Change opens `chrome://extensions/shortcuts`; remapping updates the rows |
+| 85 | Result scoping | Identify on page A, navigate to page B, reopen Songs; also wait >5 min on the same URL | Stored result/error is hidden (idle card) when the URL differs or it is older than 5 min; listening/matching states stay visible regardless |
+| 86 | Rate-corrected Source | Play at 2×, identify after ~4 s of capture, expand the row's Source | The YouTube `t=` position is match-time position minus captured seconds × playback rate (8 s earlier here), floored at 0 |
+| 87 | Broken artwork fallback | Use a missing or failing cover image in a match and in history | Match card shows the note-icon tile; history row shows the title's letter tile; no broken-image glyph |
+| 88 | Settings/note toggle focus | Open Songs, return, open Settings via gear, return; use `Esc` inside either view | Back receives focus on open; leaving returns focus to the button that opened the view (or note toggle fallback after Try now); `Esc` closes menus/expanded rows before leaving the view |
 
 **Known caveats:** DRM sites may refuse element-level seek; closed shadow
 roots and WebAudio-only playback are invisible to every extension in this

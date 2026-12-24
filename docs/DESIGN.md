@@ -1,4 +1,4 @@
-# Design — v2.3 "Quiet media cards"
+# Design — v2.3.1 "Quiet media cards"
 
 A compact control surface for a 440 px toolbar popup. The reference is Chrome's
 Global Media Controls for *behavior*; the look is quiet and neutral: Linear's
@@ -31,6 +31,7 @@ native player choices, see R5).
 | Boost state `{[tabId]: {gain, state}}` | background worker | `storage.session` `boosts` |
 | Identification run (capture + attempts) | background worker | in memory |
 | Identification running state / last result | background worker | `storage.session` `identify` |
+| Last shortcut identification timestamp | background worker | `storage.session` `identifyShortcutAt` |
 | Song history | background worker | `storage.local` `songHistory` |
 | AudD token | popup writes / worker reads | `storage.local` `auddKey` |
 | Last service status | background worker | `storage.local` `identifyStatus` |
@@ -220,20 +221,53 @@ from its existing chain stream (no second capture, boost graph untouched).
   never calls a service. AudD gets one attempt (at 12 s) because it charges per
   request; it is never tried automatically after a Shazam failure.
 - **S3 (state).** The in-memory run owns capture; `storage.session` `identify`
-  mirrors it per tab so the popup can close and reopen mid-run. A worker
-  restart has no runs: startup converges any listening entry to `interrupted`
-  and tells the offscreen document to drop surviving taps (no orphan).
+  mirrors it per tab so the popup can close and reopen mid-run. Running states
+  (`listening`/`matching`) are always shown. A stored terminal result or error
+  is shown only when its `sourceUrl` equals the tab's current URL and its
+  `updatedAt` is less than 5 minutes old; otherwise the Songs view renders the
+  idle card. A worker restart has no runs: startup converges any listening
+  entry to `interrupted` and tells the offscreen document to drop surviving
+  taps (no orphan). One status card occupies one slot at a time — idle,
+  listening/matching, match or error — never stacked above results; progress
+  updates touch only that slot (and Settings status updates never rebuild the
+  Songs history).
 - **S4 (history).** `storage.local` `songHistory` keeps at most 1000 entries,
   newest first: `{id, title, artist, album, art, links, service, sourceUrl,
   tabTitle, positionSec, at}`. The same song from the same tab within 10
-  minutes updates the existing entry (keeping its id).
+  minutes updates the existing entry (keeping its id). The recorded
+  `positionSec` reads the player position at match time minus the captured
+  audio seconds × playback rate, floored at 0, so a 2× video matched after 4 s
+  of capture points 8 s earlier (never below 0). Missing or failed artwork
+  falls back to the letter tile in history and the note-icon tile in the
+  match card.
 - **S5 (keys).** The AudD token lives on its own `storage.local` key
   (`auddKey`), never inside `settings` (whose normalize drops it), and is never
   logged, exported or committed. Shazam receives the fingerprint plus fixed
-  placeholder geolocation and `UTC`; AudD receives a short WAV clip.
-- **S6 (export).** CSV quotes every field, prefixes `= + - @` values with an
+  placeholder geolocation and `UTC`; AudD receives a short WAV clip. Enter in
+  the key field saves it and briefly shows `Saved`; saving or removing the key
+  updates the service choice and the Try-with-AudD availability.
+- **S6 (export).** CSV starts with a UTF-8 BOM (`\uFEFF`) so Excel reads
+  non-Latin titles, quotes every field, prefixes `= + - @` values with an
   apostrophe, and has the columns Title, Artist, Album, Identified at, Source
   URL, Link; JSON is the entry array; text is readable lines.
+- **S7 (service failures and timeouts).** Both provider requests carry
+  `AbortSignal.timeout(10000)`. A request timeout or network failure —
+  including one while reading the response body — becomes a `service-error`
+  with raw details (`Shazam request timed out`, `Shazam network error: …`, or
+  the AudD equivalents), never `Capture timed out`. The popup maps raw
+  failures to a title and one plain sentence, keeping the raw text only under
+  Details: timeout, network failure, HTTP 429 (`Shazam is limiting requests.
+  Try again shortly.`), an active capture stream (`Something else is
+  capturing this tab.`), an uninvoked extension (`Open Media Control while on
+  this tab, then try again.`), and browser-protected pages (`Chrome doesn't
+  allow listening to this page.`). Errors offer Retry, Try with AudD only
+  when a key is saved and the service was not already AudD, and Details.
+- **S8 (shortcut feedback).** `Alt+Shift+I` starts the same run without the
+  popup and writes `storage.session` `identifyShortcutAt`. The toolbar badge
+  shows `…` while a run is active even when the playing-count badge setting is
+  off; a shortcut-started run then paints `✓` for a match or `!` otherwise
+  for 4 s and restores the playing count. Opening the popup within 60 s of
+  `identifyShortcutAt` lands on Songs (without auto-starting a second run).
 
 ## Truthful tab state (mute)
 
@@ -370,9 +404,9 @@ shadow belong to the browser and are not styled by the extension.
 
 ## Principles
 
-1. **Type leads.** Words carry actions; a recognizable brand mark may sit
-   beside a label, never replace it. No decoration that doesn't inform. One
-   display moment per state (the bar mark when empty).
+1. **Type leads.** Words carry actions in plain text buttons; no brand
+   wordmarks or brand artwork are bundled. No decoration that doesn't inform.
+   One display moment per state (the bar mark when empty).
 2. **The grid is non-negotiable.** 8 px baseline, 12–14 px gutters, 8 px card
    gap. Everything aligns to it.
 3. **Neutral + one accent.** Burgundy means *live or chosen by the user*:
@@ -425,10 +459,12 @@ Type scale (Inter Variable, 100–900; system UI is the fallback):
 
 | Role | Size/weight | Notes |
 |---|---|---|
-| Wordmark | 13 px / 590, −0.01 em | sentence case; 16 px mark |
+| Header title | 13 px / 590, −0.01 em | sentence case; 16 px bar mark |
 | Section labels | 12 px / 510 | `Speed`, `Volume`, `Tab boost` — sentence case |
 | Card title | 13 px / 590 (510 paused) | tab or media title, one line, ellipsis |
 | Card site | 11 px / 400 | hostname, `· ×N` multi-element count |
+| Match title / artist / album | 15 px / 590 · 12 px muted · 11 px muted | 56 px artwork tile, note-icon fallback |
+| Song list row | 12 px / 590 title · 11 px muted artist · 11 px muted meta | meta shows date + site; one hairline-separated container |
 | Times, readouts | 11–12 px / 510 | `font-variant-numeric: tabular-nums` |
 | Empty label | 14 px / 590 | `Nothing playing`; hint 12 px muted |
 | LIVE tag | 11 px / 590, +0.06 em, uppercase | the one tracked all-caps |
@@ -480,12 +516,12 @@ dirs, just the pattern:
 └────────────────────────────────────────────────┘
 ```
 
-The two header rows are borderless: the brand line (mark + name left, settings
-right) and the command row (speed left, actions right) read as one calm block
-above the list. The outer frame above is square because the browser owns it:
-Chromium draws the action bubble's frame, shadow and decorations. The document
-paints the theme colour edge to edge; the rounded surfaces are the cards and
-popovers inside.
+The two header rows are borderless: the header line (bar mark + name left,
+note and settings tools right) and the command row (speed left, actions right)
+read as one calm block above the list. The outer frame above is square because
+the browser owns it: Chromium draws the action bubble's frame, shadow and
+decorations. The document paints the theme colour edge to edge; the rounded
+surfaces are the cards and popovers inside.
 
 - **Art** (40 px, 8 px radius): mediaSession artwork when the page provides
   it, favicon otherwise (contained with 10 px padding, never stretched),
@@ -518,35 +554,50 @@ popovers inside.
   content fits. One open at a time across all cards; click-away and `Esc`
   close. An opener's expanded state outranks the hover rule, so it never
   wipes while the pointer is on it.
-- **Command row** under the brand line: speed label with the override count
+- **Command row** under the header line: speed label with the override count
   (`Speed · 2`, tooltip spells it out), one grouped stepper with reset
   outside it on the left; Pause all / Mute all as bordered text buttons on
   the right. Disabled states at 0.25× / 16.00× / 1.00× (reset is pointless
   at the default). Speeds above a site player's own menu cap still play —
   YouTube's menu stops at 2.00× while the media runs at up to 16×; the card
   always shows the element's actual rate.
-- **Settings view**: the gear replaces the list with a full-height scrolling
-  view (same back button as Songs): **General** holds the appearance segmented
-  control and three toggle rows (label + one-line description + pill switch);
-  **Song identification** holds the service choice, the masked AudD key with
-  Save/Remove and a link to its dashboard, the last status with Test, and the
-  shortcut. `Esc` and back return to the list; the gear turns burgundy while
-  the view is open.
-- **Songs view**: the note button next to the gear replaces the list with the
-  identification and history surface (back button + title). Listening is an
-  accent-bordered card: `tab title · site`, a centered animated waveform
-  (static under reduced motion), then `Listening… N of 12 s` and Cancel. A
-  match is a burgundy-bordered card with artwork, title, artist, album and
-  Copy (primary) / brand-marked YouTube / Spotify / Apple Music. Errors are
-  distinct cards: `No match` and
-  `Nothing audible` (both Retry), `Service not responding` (Details, and
-  `Try with AudD` only when a key exists), and capture refusal with Chrome's
-  own message. Below: a `History` header with the always-visible search field
-  (magnifier + `Search`) and the Export menu (CSV / JSON / copy as text);
-  newest-first rows (artwork, title, artist, `time · site`, ⋯) expand on a
-  click anywhere on the row, and the expanded panel is one wrapping row of
-  actions (Copy, YouTube, Spotify, Apple Music, Shazam when known, Source,
-  Delete). `Clear all` keeps its inline confirm. Empty: `No songs yet`.
+- **Settings view**: the gear toggles the list and a full-height scrolling
+  view (same back button as Songs); opening the view focuses its Back button
+  and leaving returns focus to the button that opened it. **General** holds
+  the appearance segmented control, three toggle rows (label + one-line
+  description + pill switch) and a shortcuts line showing the real bindings
+  from `chrome.commands.getAll()` (`Not set` when empty) for pause-all/mute-all
+  with a Change button opening `chrome://extensions/shortcuts`. **Song
+  identification** holds the service choice, the masked AudD key with
+  Save/Remove (Enter saves; `Saved` appears briefly) and a link to its
+  dashboard, the last status (`Last match: Midnight City, 10:56 PM` or one
+  plain error sentence) with **Try now**, and the identify shortcut with its
+  own real binding and Change button. `Esc` and back return to the list; the
+  gear turns burgundy while the view is open.
+- **Songs view**: the note button next to the gear toggles the identification
+  and history surface (back button + title) and also focuses Back on enter.
+  One status slot shows one card at a time: idle (`Identify this tab` +
+  Listen, also showing the tab title), listening/matching (accent border,
+  `tab title · site`, centered animated waveform — static under reduced
+  motion — `Listening. N of 12 s` or `Matching.`, Cancel), a match
+  (burgundy-bordered card: 56 px artwork with note-icon fallback, 15 px/590
+  title, 12 px muted artist, 11 px muted album; row 1 Copy primary +
+  Listen again; row 2 equal-width plain-text grid `repeat(auto-fit,
+  minmax(84px, 1fr))` with YouTube, Spotify, Apple Music, plus Shazam only
+  when the provider returned an https link), or an error/result (title, one
+  plain sentence, Retry, Try with AudD only when a key is saved and the
+  service wasn't AudD, Details toggling the raw text; No match and Nothing
+  audible are neutral results, service/capture failures coral). Below: a
+  `History` header with search and Export menu (CSV / JSON / copy as text)
+  when history exists; one rounded history container with hairline-separated
+  rows (32 px artwork or letter-tile fallback, title, artist, 11 px muted
+  meta = time today / `Yesterday` / `Dec 14` (+year when different) · site,
+  ⋯). A row expands on click to a 3-column grid of equal plain-text buttons
+  (Copy, YouTube, Spotify, Apple Music, Shazam when known, Source) with
+  Delete below, right-aligned in `--danger`. Footer: song count left,
+  borderless `Clear all` right with inline confirm. Empty history hides
+  Search, Export and footer and shows `No songs yet` +
+  `Press the note button while something is playing.`
 - **Icons**: one glyph per meaning on a 24×24 grid at 1.75 stroke; transport
   glyphs are solid. mute = speaker / struck speaker · volume = faders ·
   boost = bolt · ±10 s = circular arrows carrying the 10. There is no second
@@ -576,12 +627,19 @@ popovers inside.
 - **Boost**: chip quiet at 100 %, burgundy + percentage while active, `…`
   while starting, honest error text in coral inside the popover if capture
   failed (and a timestamped auto-clear so a failure never sticks).
-- **Identification**: listening shows the tab title, animated bars (static
-  under reduced motion), `Listening… N of 12 s` and Cancel; a match is the
-  burgundy-bordered card; the failures stay distinct — `No match` and
-  `Nothing audible` (Retry), `Service not responding` (Details, and
-  `Try with AudD` only when a key exists), capture refusal with Chrome's own
-  message, and `interrupted` after a worker restart.
+- **Identification**: one status slot switches among idle, listening/matching
+  (tab title, animated bars static under reduced motion, `Listening. N of
+  12 s`/`Matching.`, Cancel), match, and result/error. Results stay URL-scoped
+  and expire after 5 minutes; running states are exempt. Errors translate
+  timeout, network, HTTP 429, active stream, uninvoked extension and
+  browser-protected pages into one plain sentence with raw details behind
+  Details, Retry, and Try with AudD only when a key exists and the source
+  wasn't already AudD; `No match` and `Nothing audible` are neutral; capture
+  failures and `interrupted` are coral. Missing/failed artwork falls back to
+  the note-icon tile (match) or letter tile (history). Badge: `…` while
+  listening even with the playing-count badge off; shortcut-started runs show
+  `✓`/`!` for 4 s then restore the count. Checkpoints are seeded in the
+  light/dark gallery under `docs/screenshots/songs/`.
 - **Dark**: `light-dark()` tokens driven by `color-scheme`; the `data-theme`
   attribute overrides System. No second stylesheet.
 - **Focus**: every control has a `:focus-visible` ring in `--accent-text`;
@@ -603,4 +661,7 @@ disabled under `prefers-reduced-motion`.
 card's other controls natively), `Home`/`End` jump, and `←`/`→` seek ±10 s on
 the focused card. While a slider has focus, all four arrows belong to the
 slider — native adjustment, no card navigation, no ±10 s seek. `Esc` closes
-any open popover first, then returns from Songs or Settings to the media list.
+any open popover, export menu or expanded song first, then returns from Songs
+or Settings to the media list. Opening a non-media view focuses its Back
+button; leaving restores focus to the button that opened it (falling back to
+the note toggle when that opener is now hidden).

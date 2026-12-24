@@ -1,9 +1,11 @@
 media-control-panel — implementation and verification status
 
 Current baseline
-  main, after the 2026-12-22 maintenance pass (wheel control, boost-owned
-  mute, Resume for Pause all, render/idle efficiency, harness de-flaking).
-  The source includes the correction plans through 036.
+  v2.3.1 working tree on top of v2.3 (song-identification polish: URL/TTL
+  result scoping, render isolation, 10 s provider timeouts, shortcut badge
+  feedback + Songs landing, rate-corrected Source, CSV BOM, plain-text buttons,
+  new Songs/Settings layout) and the 2026-12-22 maintenance pass. The source
+  includes the correction plans through 036.
 
 Loading
   Chrome: chrome://extensions -> Developer mode -> Load unpacked -> select the
@@ -12,34 +14,54 @@ Loading
   the mock harness, not by loading the extension.
 
 Browser metadata
-  Mock harness run (2026-12-22): Microsoft Edge 159.0.4402.72 at
-  C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe.
-  Historical Chrome observations: C:/Program Files (x86)/Google/Chrome/
-  Application/chrome.exe, Google Chrome 157.0.8103.79. These entries are not
-  asserted as an inspected path/version pair.
+  Current runs (2026-12-24): Google Chrome 159.0.8154.108 at
+  C:/Program Files (x86)/Google/Chrome/Application/chrome.exe.
+  Historical mock harness run (2026-12-22): Microsoft Edge 159.0.4402.72 at
+  C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe; the extension
+  itself was not loaded in Edge. Historical Chrome 157.0.8103.79 observations
+  are retained below as historical evidence only.
 
-Current verification (2026-12-22)
-  npm test                 PASSED after the maintenance pass.
-  npm run harness          EXECUTED on Edge 159.0.4402.72. Popup-mock,
-                           adapter, deferred-race, cold-race and restart
-                           groups pass. The background group still fails 2
-                           pre-existing assertions:
-                             - current reset routes to and stops exactly one
-                               reused chain (whole-page track bookkeeping)
-                             - same-rev global fan-out is ordered after the
-                               held frame install (rate=0.25, rev matched)
-                           Both failed identically at the previous commit,
-                           before this pass. No combined assertion total is
-                           claimed.
-  npm run e2e              NOT RUN in this pass (deliberately; manual
-                           acceptance instead).
+Current verification (2026-12-24)
+  npm test                 PASSED in v2.3.1 (static checks, storage/message
+                           contracts with 15 storage keys, signature regression).
+  npm run harness          PASSED on Chrome 159.0.8154.108: all mock pages,
+                           including background-mock (PASS 134). The two
+                           previously failing background assertions were fixed
+                           at their root causes in the test model without
+                           weakening assertions.
+  npm run e2e              EXECUTED on Chrome 159.0.8154.108 (three runs in
+                           this pass): final run PASS=162 FAIL=9 SKIP=13
+                           TOTAL=184 (earlier run PASS=163 FAIL=8 SKIP=13).
+                           The 8 persistent failures are the pre-existing
+                           popup-observation / current-primary cases (none
+                           involve identification or the new v2.3.1 settings
+                           checks). The ninth in the final run is the
+                           timing-sensitive "native choice after the clamp
+                           window" check; it also failed on unmodified baseline
+                           40dbe9d (isolated worktree: PASS=151 FAIL=9 SKIP=13
+                           TOTAL=173), and passed in other runs. Two earlier
+                           working-tree runs aborted the speed matrix at
+                           native-adoption steps that passed again in the final
+                           run; these are environmental/timing flakes, not
+                           v2.3.1 regressions (speed manager files untouched).
+                           The 13 skips are headless audibility/capture gates
+                           plus the ServiceWorker CDP domain unavailable in
+                           this build.
   npm run e2e:headed       NOT RUN; capture grant remains manual.
   npm run youtube-check    NOT RUN.
   npm run verify-capture   NOT RUN; toolbar activeTab grant, audibility and
                            audio quality remain manual.
   npm run serve-check      NOT RUN in this pass (the fixture server itself was
-                           used by the harness).
-  npm run shots            NOT RUN; the screenshot rig is not claimed repaired.
+                           used by the harness and screenshot rig).
+  npm run shots            EXECUTED on Chrome 159.0.8154.108 from the real
+                           action popup: regenerated the README shots and all
+                           32 Songs/Settings gallery states in light and dark
+                           (70 PNGs total); every sheet was inspected.
+  Real-popup Copy/export   Verified from the real action popup: Copy, CSV
+                           (UTF-8 BOM), JSON and Copy as text downloads/writes
+                           are as documented.
+  Edge                     Not loaded/tested in this pass; optional secondary
+                           target remains unverified.
 
 Historical evidence only — not current release verification
   Independent E2E checks reported 134/134 for plans 022 and 036 using Chrome
@@ -47,10 +69,10 @@ Historical evidence only — not current release verification
   out waiting for primary-fixture duration readiness before its MIME
   adjustment; it was not rerun. An older real-YouTube baseline reported 13/13
   plus one explicit playlist SKIP. An older capture probe refused capture for
-  lack of activeTab/Chrome-page messaging. The screenshot rig historically
-  failed with "Cannot read properties of undefined (reading 'session')". None
-  of these observations proves the current tree's unexecuted runtime suites
-  pass.
+  lack of activeTab/Chrome-page messaging. An older screenshot rig failed with
+  "Cannot read properties of undefined (reading 'session')" before this pass
+  repaired and ran it. None of these historical observations proves the
+  current tree's unexecuted runtime suites pass.
 
 Scope of the scripts (coverage defined, execution not implied)
   npm run harness       real background/popup code against chrome.* mocks,
@@ -67,8 +89,11 @@ Manual checks remain
   tabs flip, boosted-tab mute, real Previous/Next identity and metadata
   changes, truthful disabled states, unknown/LIVE seeking, speed/reset/
   navigation, capture reset/restart boundaries, embedded YouTube plan-033
-  observation, and Spotify/SoundCloud checks. Spotify and SoundCloud live-site
-  behavior is manual/unverified; their fixture mappings are not live proof.
+  observation, Spotify/SoundCloud checks, and the v2.3.1 Songs/Settings
+  behaviors (URL/TTL result scoping, shortcut badge/landing, provider timeout
+  copy, history/expanded rows, AudD Enter save, real bindings, focus return).
+  Spotify and SoundCloud live-site behavior is manual/unverified; their fixture
+  mappings are not live proof.
   Boost must be started from a real toolbar invocation to verify activeTab
   grant, recording indicator, actual audibility, distortion and leakage.
   YouTube speed-menu and volume-indicator synchronization remains manual.
