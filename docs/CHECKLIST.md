@@ -2,12 +2,20 @@
 
 How to test every feature by hand and what to expect. Automated scripts cover
 only their stated assertions; this human pass checks real Chrome, real sites,
-browser-owned UI and **actual audibility**. Through v2.3.1 the static checks,
-mock harness, headless E2E, real-action-popup screenshot gallery and a manual
-real-popup Copy / CSV / JSON / Copy-as-text check have run (see README's
-Testing section); the headed/YouTube/capture/Edge runs and the remaining manual
-checks below remain **unexecuted**. Historical results are not current
-acceptance. Chrome is the primary target; Edge is optional (`MCP_BROWSER=edge`)
+browser-owned UI and **actual audibility**. Through v2.4 the static checks and
+mock harness cover the new defaults/settings/away-timer state machine
+(`npm test` and `npm run harness` pass; background-mock PASS 151; popup v2.4
+settings/away row checks pass), and `npm run youtube-check` was executed on
+headed Chrome 159.0.8154.113 (signed out, fresh profile): 29/29 real-site
+checks passed with 4 explicit SKIPs (`.ytp-ce-element` absent on the tested
+video, mounted `ytd-live-chat-frame` not present signed out, signed-in checks,
+and the existing playlist no-Previous setup limitation). That covers the four
+cleanup switches on live YouTube plus playlist Next/Previous with cleanup on;
+see README's verification table and selector notes. The remaining manual checks
+below (including **actual audibility**, signed-in YouTube sidebar/Subscriptions,
+headed E2E/capture and Edge) remain **unexecuted** in v2.4. E2E, shots and
+serve-check were not rerun in v2.4; v2.3.1 historical results are retained in
+README. Chrome is the primary target; Edge is optional (`MCP_BROWSER=edge`)
 and currently unverified.
 
 **Setup:** `chrome://extensions` → Developer mode → **Load unpacked** → select
@@ -156,6 +164,41 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 | 87 | Broken artwork fallback | Use a missing or failing cover image in a match and in history | Match card shows the note-icon tile; history row shows the title's letter tile; no broken-image glyph |
 | 88 | Settings/note toggle focus | Open Songs, return, open Settings via gear, return; use `Esc` inside either view | Back receives focus on open; leaving returns focus to the button that opened the view (or note toggle fallback after Try now); `Esc` closes menus/expanded rows before leaving the view |
 
+## YouTube cleanup
+
+All four switches live in Settings → **YouTube** and are off by default.
+
+| # | Feature | How to test | Expected |
+|---|---|---|---|
+| 89 | Defaults | Fresh install, open youtube.com | Hidden switches are all off; home feed, related, end screens, Shorts shelves/sidebar and Shorts links behave normally; no /shorts redirect |
+| 90 | Hide Shorts: home, subscriptions, channel | Turn on Hide Shorts; browse home, subscriptions and a channel with Shorts | Shorts shelves (`ytd-rich-shelf-renderer[is-shorts]`, `ytd-reel-shelf-renderer`) disappear; channel Shorts tab disappears; other shelves/videos stay |
+| 91 | Hide Shorts: sidebar and mini-sidebar | Turn on Hide Shorts while the sidebar (signed in) and mini-sidebar (signed out/collapsed) are visible | The Shorts entry disappears from both; Home/Subscriptions stay |
+| 92 | Hide Shorts: search | Search for a term with Shorts results | Shorts shelves (`grid-shelf-view-model` with /shorts/ links, `ytm-shorts-lockup-view-model`) and Shorts items disappear; regular video results stay |
+| 93 | Shorts link redirect | Open a `/shorts/ID` link directly, and navigate to a Shorts link from inside YouTube (SPA) | It opens `/watch?v=ID`; Back returns to the previous page (no redirect loop); turning Hide Shorts off leaves `/shorts/ID` alone |
+| 94 | Hide home feed | Turn on Hide home feed | Home recommendations and category chips disappear; search results and subscriptions remain |
+| 95 | Hide related videos | Turn on Hide related videos; watch a normal video, a playlist and a live stream | Recommendations beside/below the player disappear; the playlist panel, live chat and the description remain |
+| 96 | Hide end screens | Turn on Hide end screens; play/seek near the end of a video and show card teasers | End-screen cards, suggestion grid and info-card teaser disappear; `.ytp-next-button`, `.ytp-prev-button` and all player controls stay visible |
+| 97 | Apply without reload | Toggle each YouTube switch while a YouTube tab is open | The page updates immediately through `storage.onChanged`; no reload needed |
+| 98 | Next/previous adapters | With all cleanup switches on, use the popup's Next/Previous on a YouTube playlist | Track identity changes and Previous returns; the player's own controls were never hidden |
+| 99 | Signed in / out | Repeat #90–#98 signed out and signed in | Selectors work in both states; record any selector that cannot be observed (signed-in sidebar is not automatable without an account) |
+
+## Away timer
+
+All timer settings live in Settings → **Away timer** and are off by default.
+Helper text: `Watching without touching the mouse or keyboard counts as away.`
+
+| # | Feature | How to test | Expected |
+|---|---|---|---|
+| 100 | Defaults, layout and custom validation | Open Settings | Mode Off (default), Duration 30 min (default), 15/30/60/Custom options; Custom reveals hours field 0.5–12 step 0.5; `0.3` clamps to `0.5`, `13` clamps to `12`, empty/invalid reverts; nothing pauses with mode Off |
+| 101 | When I'm away: idle | Choose When I'm away, play media, leave mouse/keyboard untouched for 60 s | `chrome.idle` becomes idle; an alarm is set for the rest of the duration (duration − 60 s); the popup shows `Pausing at <time> · Cancel` |
+| 102 | When I'm away: active again | While that countdown runs, move the mouse/type | Chrome reports active; alarm/countdown clear, the row disappears, nothing pauses |
+| 103 | When I'm away: locked | Play media, choose When I'm away, lock the screen | Media pauses immediately (no waiting for the duration); the next popup shows `Paused while you were away · Dismiss`; Dismiss hides it once |
+| 104 | When I'm away: fires | Let the idle alarm fire | Media pauses through the shared Pause-all path; mode stays When I'm away; notice appears |
+| 105 | After a set time | Choose After a set time (15/30/60/custom) whether present or not | One countdown starts; row shows `Pausing at <time> · Cancel`; choosing a new duration restarts it; when it fires media pauses and Mode returns to Off |
+| 106 | Cancel | Click Cancel on a countdown row (both modes) | Countdown/alarm clears with no pause; After-a-set-time returns Mode to Off; When-I'm-away keeps the mode for the next idle period |
+| 107 | Pause semantics | Trigger either timer pause with several media tabs, muted tabs and a paused tab | Only playing/recent media tabs are paused via the existing Pause-all path; no tab is muted or closed and nothing auto-resumes |
+| 108 | Startup and suspension | Set a countdown, close/reopen the browser; also let the service worker sleep during a countdown | Browser startup clears the countdown/alarm and resets After-a-set-time to Off (When-I'm-away preference stays); worker suspension does not lose a running countdown because state is in storage and scheduling is in `chrome.alarms` |
+
 **Known caveats:** DRM sites may refuse element-level seek; closed shadow
 roots and WebAudio-only playback are invisible to every extension in this
 category; `chrome://` pages can be muted but not controlled; MediaStream
@@ -186,4 +229,19 @@ current-tab only (the same `activeTab` rule as boost) unless the tab is already
 boosted, and runs one capture at a time. Shazam's endpoint is unofficial: it
 may break, rate-limit or be against its terms, and only the fingerprint is
 sent. AudD is the official option with your own key: it receives a short audio
-clip and spends quota, so it is never used automatically.
+Clip and spends quota, so it is never used automatically. YouTube cleanup
+selectors are page-DOM dependent and may change when YouTube redesigns;
+the content script matches `*://www.youtube.com/*` only, and the four switches
+default to off. Signed-in-only selectors (sidebar `ytd-guide-entry-renderer`,
+subscription Shorts items, and any signed-in-only shelves) need an operator
+check with a signed-in profile; the automated real-site pass is signed out.
+Selectors not observed live in that pass: `ytd-rich-shelf-renderer[is-shorts]`
+(no such shelf rendered; `ytd-reel-shelf-renderer` was observed hidden on a
+separate live channel pass), `.ytp-ce-element` (not on the tested video),
+a mounted `ytd-live-chat-frame` (`#chat-container` stayed visible), and legacy
+fallback selectors (`tp-yt-paper-tab`, `ytd-tab-renderer`, `ytd-video-renderer`,
+`ytd-grid-video-renderer`, `ytd-rich-item-renderer` / `yt-lockup-view-model`
+Shorts variants, mini-guide aria-label variant). `.ytp-cards-teaser` exists but
+is already `display:none` at rest. The away timer depends on Chrome's idle
+detection and alarms while the browser is running; if the browser is closed the
+countdown is cleared on next startup rather than firing retroactively.

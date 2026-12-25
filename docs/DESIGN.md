@@ -1,4 +1,4 @@
-# Design — v2.3.1 "Quiet media cards"
+# Design — v2.4 "Quiet media cards"
 
 A compact control surface for a 440 px toolbar popup. The reference is Chrome's
 Global Media Controls for *behavior*; the look is quiet and neutral: Linear's
@@ -35,7 +35,8 @@ native player choices, see R5).
 | Song history | background worker | `storage.local` `songHistory` |
 | AudD token | popup writes / worker reads | `storage.local` `auddKey` |
 | Last service status | background worker | `storage.local` `identifyStatus` |
-| Settings (incl. appearance, service) | popup writes / worker reads | `storage.local` `settings` |
+| Settings (incl. appearance, service, YouTube cleanup, away timer) | popup writes / worker reads | `storage.local` `settings` |
+| Away timer countdown / notice | background worker (popup mirrors) | `storage.local` `awayState` |
 | Popup display mirror | popup (memory + storage events) | never written by the popup |
 
 ### The policy revision (rev)
@@ -268,6 +269,87 @@ from its existing chain stream (no second capture, boost graph untouched).
   off; a shortcut-started run then paints `✓` for a match or `!` otherwise
   for 4 s and restores the playing count. Opening the popup within 60 s of
   `identifyShortcutAt` lands on Songs (without auto-starting a second run).
+
+## YouTube cleanup lifecycle (normative)
+
+Four opt-in switches live in `storage.local` `settings`, all `false` by
+default: `youtubeHideShorts`, `youtubeHideHome`, `youtubeHideRelated`,
+`youtubeHideEndScreens`. `content-youtube.js` runs only on
+`*://www.youtube.com/*` at `document_start`; it mirrors the switches as
+attributes on `<html>` (`data-mcp-hide-shorts`, `data-mcp-hide-home`,
+`data-mcp-hide-related`, `data-mcp-hide-end-screens`), reads settings at load
+and reacts to `storage.onChanged` so a switch applies without a reload.
+`youtube-cleanup.css` is a static stylesheet keyed off those attributes.
+Nothing is hidden while a switch is off.
+
+- **Y1 (Hide Shorts).** Hides Shorts shelves (`ytd-rich-shelf-renderer[is-shorts]`,
+  `ytd-reel-shelf-renderer`, plus current search shelves/lockups such as
+  `grid-shelf-view-model` containing `/shorts/` links and
+  `ytm-shorts-lockup-view-model`), sidebar and mini-sidebar entries
+  (`ytd-guide-entry-renderer` / `ytd-mini-guide-entry-renderer` with a Shorts
+  link), Shorts items in search and subscriptions, and channel Shorts tabs
+  (`yt-tab-shape[tab-title="Shorts"]`). A blanket `ytd-rich-shelf-renderer`
+  rule is deliberately not used. The content script rewrites `/shorts/ID` to
+  `/watch?v=ID` with `location.replace` (so Back does not loop), handling
+  `yt-navigate-start` / `yt-navigate-finish` and settings changes.
+- **Y2 (Hide home feed).** Scoped to `ytd-browse[page-subtype="home"]`:
+  `ytd-rich-grid-renderer` and `ytd-feed-filter-chip-bar-renderer` only, so
+  search and subscriptions stay.
+- **Y3 (Hide related videos).** Hides `#related` and
+  `ytd-watch-next-secondary-results-renderer` only — never all of `#secondary`
+  — keeping the playlist panel, live chat container and description (siblings
+  elsewhere in `#secondary-inner` / the watch page).
+- **Y4 (Hide end screens).** Hides `.ytp-ce-element`,
+  `.ytp-endscreen-content`, `.ytp-suggestion-set` and `.ytp-cards-teaser`.
+- **Y5 (never hide player controls).** `.ytp-next-button`,
+  `.ytp-prev-button` and the rest of the transport are outside every rule;
+  the next/previous adapters depend on them.
+- **Y6 (selector provenance).** Starting selectors come from
+  levelsio/superlevels `unhook.js` (MIT); they were checked against live
+  YouTube and extended for the current Shorts DOM. Signed-out checks and
+  unverified selectors are recorded in README/CHECKLIST.
+
+## Away timer lifecycle (normative)
+
+All timer settings are off by default: `awayMode` (`off` | `away` | `timer`,
+default `off`), `awayDuration` (`15` | `30` | `60` | `custom`, default `30`),
+`awayCustomHours` (`0.5`–`12` in `0.5` steps, default `1`). Invalid stored
+values normalize back to defaults; effective minutes are custom hours × 60 or
+the preset minutes. Helper copy: `Watching without touching the mouse or
+keyboard counts as away.`
+
+Runtime state is `storage.local` `awayState`:
+`{ countdown: { mode: 'timer' | 'away', endsAt } | null, notice: boolean }`.
+The background worker owns it and the single `chrome.alarms` alarm
+`away-pause`; the popup only mirrors it via storage events and sends
+`mcp-away-cancel` / `mcp-away-dismiss`. A suspended worker reloads state from
+storage behind a gate before acting. No `setTimeout` schedules a pause.
+
+- **A1 (When I'm away).** Uses `chrome.idle` with a 60 s detection interval
+  (set while this mode is selected). On `idle`, schedule an alarm for the rest
+  of the duration (chosen duration minus the 60 s detection interval) and show
+  the countdown state. On `active`, clear the alarm/countdown. On `locked`,
+  pause immediately (clear countdown, shared pause-all, set the notice).
+- **A2 (After a set time).** Choosing the mode starts one countdown for the
+  full duration, regardless of presence. Choosing a new duration (preset or
+  custom) restarts it from now. When it fires, pause, clear countdown/alarm and
+  set `awayMode` back to `off`. Cancel clears the countdown and sets the mode
+  to `off`.
+- **A3 (pause semantics).** “Pause” is the existing Pause-all path moved into
+  one shared worker function: audible plus recent tabs, all-frames `pagePause`.
+  It never mutes, closes tabs or auto-resumes. Cancelling a When-I'm-away
+  countdown clears that countdown but keeps the mode preference for the next
+  idle period.
+- **A4 (startup/suspension).** Browser startup (`runtime.onStartup`) clears any
+  saved countdown and alarm and resets the one-shot time mode to `off`; the
+  persistent When-I'm-away mode stays selected. Worker suspension does not
+  lose a countdown because state is in storage and scheduling is the alarm.
+- **A5 (thin popup row).** Under the command bar the popup shows a thin row
+  while a countdown runs: `Pausing at 11:40 PM · Cancel` (time formatted
+  locale 12/24 h). After a When-I'm-away pause it shows
+  `Paused while you were away · Dismiss` once; dismissing clears the stored
+  notice until the next away pause. Timer-mode firing uses the same pause path
+  but does not show the away notice.
 
 ## Truthful tab state (mute)
 
@@ -560,14 +642,23 @@ surfaces are the cards and popovers inside.
   the right. Disabled states at 0.25× / 16.00× / 1.00× (reset is pointless
   at the default). Speeds above a site player's own menu cap still play —
   YouTube's menu stops at 2.00× while the media runs at up to 16×; the card
-  always shows the element's actual rate.
+  always shows the element's actual rate. A thin status row immediately under
+  the command bar appears only while an away countdown runs (`Pausing at
+  11:40 PM · Cancel`) or after a When-I'm-away pause (`Paused while you were
+  away · Dismiss`).
 - **Settings view**: the gear toggles the list and a full-height scrolling
   view (same back button as Songs); opening the view focuses its Back button
   and leaving returns focus to the button that opened it. **General** holds
   the appearance segmented control, three toggle rows (label + one-line
   description + pill switch) and a shortcuts line showing the real bindings
   from `chrome.commands.getAll()` (`Not set` when empty) for pause-all/mute-all
-  with a Change button opening `chrome://extensions/shortcuts`. **Song
+  with a Change button opening `chrome://extensions/shortcuts`. **YouTube**
+  holds the four cleanup switches (Hide Shorts, Hide home feed, Hide related
+  videos, Hide end screens), all off by default. **Away timer** holds the mode
+  segmented control (Off / When I'm away / After a set time) with the helper
+  line `Watching without touching the mouse or keyboard counts as away.`,
+  the duration segmented control (15 / 30 / 60 min / Custom) and a custom
+  hours field (0.5–12, step 0.5). **Song
   identification** holds the service choice, the masked AudD key with
   Save/Remove (Enter saves; `Saved` appears briefly) and a link to its
   dashboard, the last status (`Last match: Midnight City, 10:56 PM` or one
@@ -627,6 +718,9 @@ surfaces are the cards and popovers inside.
 - **Boost**: chip quiet at 100 %, burgundy + percentage while active, `…`
   while starting, honest error text in coral inside the popover if capture
   failed (and a timestamped auto-clear so a failure never sticks).
+- **Away timer**: countdown row shows the local end time (`Pausing at 11:40
+  PM · Cancel`); coming back from a When-I'm-away pause shows `Paused while
+  you were away · Dismiss` once. No row when the timer is off (the default).
 - **Identification**: one status slot switches among idle, listening/matching
   (tab title, animated bars static under reduced motion, `Listening. N of
   12 s`/`Matching.`, Cancel), match, and result/error. Results stay URL-scoped
