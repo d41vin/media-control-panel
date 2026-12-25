@@ -2349,6 +2349,297 @@
       targetEl.playbackRate = 1;
     }
 
+    // --- away timer ----------------------------------------------------------------
+    {
+      const settingsMod = await import(extBase + 'settings.js');
+      const defaults = settingsMod.DEFAULT_SETTINGS;
+      assert(
+        'v2.4 settings defaults: YouTube cleanup off and away timer off',
+        defaults.youtubeHideShorts === false &&
+          defaults.youtubeHideHome === false &&
+          defaults.youtubeHideRelated === false &&
+          defaults.youtubeHideEndScreens === false &&
+          defaults.awayMode === 'off' &&
+          defaults.awayDuration === 30 &&
+          defaults.awayCustomHours === 1,
+        JSON.stringify({
+          yt: [defaults.youtubeHideShorts, defaults.youtubeHideHome, defaults.youtubeHideRelated, defaults.youtubeHideEndScreens],
+          away: [defaults.awayMode, defaults.awayDuration, defaults.awayCustomHours],
+        }),
+      );
+      assert(
+        'custom duration validation accepts 0.5–12 in 0.5 steps and rejects invalid values',
+        settingsMod.validCustomHours(0.5) &&
+          settingsMod.validCustomHours(1.5) &&
+          settingsMod.validCustomHours(12) &&
+          !settingsMod.validCustomHours(0) &&
+          !settingsMod.validCustomHours(0.25) &&
+          !settingsMod.validCustomHours(1.3) &&
+          !settingsMod.validCustomHours(12.5) &&
+          !settingsMod.validCustomHours('nope'),
+        `0.5=${settingsMod.validCustomHours(0.5)} 1.3=${settingsMod.validCustomHours(1.3)} 12.5=${settingsMod.validCustomHours(12.5)}`,
+      );
+      const invalidClean = await settingsMod.saveSettings({
+        ...defaults,
+        awayMode: 'off',
+        awayDuration: 'custom',
+        awayCustomHours: 99,
+      });
+      const validClean = await settingsMod.saveSettings({
+        ...defaults,
+        awayMode: 'off',
+        awayDuration: 'custom',
+        awayCustomHours: 1.5,
+      });
+      assert(
+        'settings normalize rejects out-of-range custom hours and keeps valid custom hours',
+        invalidClean.awayCustomHours === 1 && validClean.awayCustomHours === 1.5,
+        `invalid=${invalidClean.awayCustomHours} valid=${validClean.awayCustomHours}`,
+      );
+
+      const quiet = (ms) => new Promise((r) => setTimeout(r, ms));
+      const awayBase = {
+        autoPauseOnOpen: false,
+        badge: true,
+        recentTabs: true,
+        theme: 'system',
+        identifyService: 'shazam',
+        youtubeHideShorts: false,
+        youtubeHideHome: false,
+        youtubeHideRelated: false,
+        youtubeHideEndScreens: false,
+        awayMode: 'off',
+        awayDuration: 30,
+        awayCustomHours: 1,
+      };
+      const writeSettings = (patch = {}) =>
+        chrome.storage.local.set({ settings: { ...awayBase, ...patch } });
+      const getSettings = async () => (await chrome.storage.local.get('settings')).settings ?? {};
+      const getAwayState = async () => {
+        const st = (await chrome.storage.local.get('awayState')).awayState;
+        return st && typeof st === 'object' ? st : { countdown: null, notice: false };
+      };
+      const getAlarm = () => chrome.alarms.get('away-pause');
+      const awayTab = mock.addTab({
+        title: 'Away timer playing',
+        url: 'https://example.com/away-playing',
+        elements: [{ tag: 'VIDEO', playing: true, time: 1, duration: 100 }],
+      });
+      const awayEl = () => mock.tabs.get(awayTab.id)._elements[0];
+      const resetPlaying = () => {
+        const el = awayEl();
+        el.paused = false;
+        return el;
+      };
+
+      // Off by default: an idle event does nothing and no alarm is created.
+      await writeSettings({ awayMode: 'off' });
+      await until(async () => (await getSettings()).awayMode === 'off');
+      mock.fireIdle('idle');
+      await quiet(120);
+      assert(
+        'away mode off ignores idle and creates no alarm',
+        !(await getAlarm()) && (await getAwayState()).countdown == null && resetPlaying().paused === false,
+        `alarm=${JSON.stringify(await getAlarm())} state=${JSON.stringify(await getAwayState())}`,
+      );
+
+      // When I'm away: idle sets an alarm for the rest of the duration
+      // (duration minus the 60 s detection interval); active clears it.
+      await writeSettings({ awayMode: 'away', awayDuration: 15 });
+      await until(async () => (await getSettings()).awayMode === 'away');
+      await until(() => chrome.idle._detectionInterval === 60);
+      assert(
+        'when-away sets chrome.idle detection interval to 60 s',
+        chrome.idle._detectionInterval === 60,
+        `interval=${chrome.idle._detectionInterval}`,
+      );
+      const idleAt = Date.now();
+      mock.fireIdle('idle');
+      const idleAlarm = await until(() => getAlarm().then(Boolean));
+      const idleAlarmObj = await getAlarm();
+      const idleState = await getAwayState();
+      const expectedAwayMs = (15 - 1) * 60000;
+      assert(
+        'idle schedules an alarm for the rest of the duration and shows a countdown state',
+        idleAlarm &&
+          idleState.countdown?.mode === 'away' &&
+          Math.abs(idleAlarmObj.scheduledTime - idleAt - expectedAwayMs) < 5000 &&
+          Math.abs(idleState.countdown.endsAt - idleAlarmObj.scheduledTime) < 5 &&
+          resetPlaying().paused === false,
+        `alarm=${JSON.stringify(idleAlarmObj)} state=${JSON.stringify(idleState)}`,
+      );
+
+      // cancel clears the countdown/alarm without pausing; away mode stays on.
+      mock.fireMessage({ type: 'mcp-away-cancel' });
+      await until(async () => !(await getAlarm()) && (await getAwayState()).countdown == null);
+      assert(
+        'cancelling an away countdown clears the alarm/countdown without pausing',
+        !(await getAlarm()) &&
+          (await getAwayState()).countdown == null &&
+          (await getSettings()).awayMode === 'away' &&
+          resetPlaying().paused === false,
+        `alarm=${JSON.stringify(await getAlarm())} settings=${JSON.stringify(await getSettings())}`,
+      );
+
+      // active again clears an idle countdown.
+      mock.fireIdle('idle');
+      await until(() => getAlarm().then(Boolean));
+      mock.fireIdle('active');
+      const activeCleared = await until(async () => !(await getAlarm()) && (await getAwayState()).countdown == null);
+      assert(
+        'active again clears the away alarm and countdown',
+        activeCleared && resetPlaying().paused === false,
+        `alarm=${JSON.stringify(await getAlarm())} state=${JSON.stringify(await getAwayState())}`,
+      );
+
+      // locked pauses at once and shows the one-time notice.
+      mock.fireIdle('locked');
+      const lockedPaused = await until(async () => awayEl().paused && (await getAwayState()).notice === true);
+      const lockedState = await getAwayState();
+      assert(
+        'locked pauses at once, clears the countdown and sets the away notice',
+        lockedPaused &&
+          lockedState.countdown == null &&
+          !(await getAlarm()) &&
+          awayEl().paused === true &&
+          mock.tabs.get(awayTab.id).mutedInfo.muted === false &&
+          Boolean(mock.tabs.get(awayTab.id)),
+        `paused=${awayEl().paused} muted=${mock.tabs.get(awayTab.id).mutedInfo.muted} state=${JSON.stringify(lockedState)}`,
+      );
+      mock.fireMessage({ type: 'mcp-away-dismiss' });
+      await until(async () => (await getAwayState()).notice === false);
+      assert(
+        'dismissing the away notice clears it once',
+        (await getAwayState()).notice === false,
+        `state=${JSON.stringify(await getAwayState())}`,
+      );
+
+      // away idle alarm fires: pauses, keeps away mode, sets notice.
+      resetPlaying();
+      mock.fireIdle('idle');
+      await until(() => getAlarm().then(Boolean));
+      mock.fireAlarm('away-pause');
+      const firedPaused = await until(async () => awayEl().paused && (await getAwayState()).notice === true);
+      const firedState = await getAwayState();
+      assert(
+        'when-away alarm fires: pauses, clears countdown, keeps away mode and sets notice',
+        firedPaused &&
+          firedState.countdown == null &&
+          firedState.notice === true &&
+          !(await getAlarm()) &&
+          (await getSettings()).awayMode === 'away',
+        `state=${JSON.stringify(firedState)} settings=${JSON.stringify(await getSettings())}`,
+      );
+      mock.fireMessage({ type: 'mcp-away-dismiss' });
+      await until(async () => (await getAwayState()).notice === false);
+
+      // After a set time: choosing it starts one full-duration countdown.
+      const timerAt = Date.now();
+      await writeSettings({ awayMode: 'timer', awayDuration: 15 });
+      const timerAlarm = await until(() => getAlarm().then(Boolean));
+      const timerAlarmObj = await getAlarm();
+      const timerState = await getAwayState();
+      assert(
+        'after-a-set-time starts one countdown for the full duration',
+        timerAlarm &&
+          timerState.countdown?.mode === 'timer' &&
+          Math.abs(timerAlarmObj.scheduledTime - timerAt - 15 * 60000) < 5000,
+        `alarm=${JSON.stringify(timerAlarmObj)} state=${JSON.stringify(timerState)}`,
+      );
+
+      // Choosing a new duration (preset or custom) restarts the countdown.
+      const firstEndsAt = timerState.countdown.endsAt;
+      await quiet(60);
+      await writeSettings({ awayMode: 'timer', awayDuration: 60 });
+      const restarted = await until(async () => {
+        const st = await getAwayState();
+        return st.countdown?.mode === 'timer' && st.countdown.endsAt > firstEndsAt + 30 * 60000;
+      });
+      const customAt = Date.now();
+      await writeSettings({ awayMode: 'timer', awayDuration: 'custom', awayCustomHours: 1.5 });
+      const customAlarm = await until(async () => {
+        const st = await getAwayState();
+        const a = await getAlarm();
+        return st.countdown?.mode === 'timer' &&
+          Math.abs(st.countdown.endsAt - customAt - 90 * 60000) < 5000 &&
+          a &&
+          Math.abs(a.scheduledTime - st.countdown.endsAt) < 5
+          ? { st, a }
+          : null;
+      });
+      assert(
+        'choosing a new duration restarts the countdown (60 min preset and 1.5 h custom)',
+        restarted && Boolean(customAlarm),
+        `restarted=${restarted} custom=${JSON.stringify(customAlarm)}`,
+      );
+
+      // Timer fires: pauses, clears countdown/alarm and sets mode back to Off.
+      resetPlaying();
+      mock.fireAlarm('away-pause');
+      const timerFired = await until(async () => {
+        const s = await getSettings();
+        const st = await getAwayState();
+        return awayEl().paused && s.awayMode === 'off' && st.countdown == null && !(await getAlarm());
+      });
+      const firedTimerState = await getAwayState();
+      assert(
+        'timer alarm fires: pauses and sets mode back to Off (no away notice)',
+        timerFired &&
+          awayEl().paused === true &&
+          firedTimerState.notice !== true &&
+          mock.tabs.get(awayTab.id).mutedInfo.muted === false,
+        `state=${JSON.stringify(firedTimerState)} settings=${JSON.stringify(await getSettings())}`,
+      );
+
+      // Cancel for After a set time clears the countdown and turns mode Off.
+      await writeSettings({ awayMode: 'timer', awayDuration: 15 });
+      await until(() => getAlarm().then(Boolean));
+      mock.fireMessage({ type: 'mcp-away-cancel' });
+      const timerCancelled = await until(async () => {
+        const s = await getSettings();
+        return s.awayMode === 'off' && (await getAwayState()).countdown == null && !(await getAlarm());
+      });
+      assert(
+        'cancelling a set-time countdown clears it and sets mode Off without pausing',
+        timerCancelled && resetPlaying().paused === false,
+        `settings=${JSON.stringify(await getSettings())} state=${JSON.stringify(await getAwayState())}`,
+      );
+
+      // Browser startup clears any saved countdown and the one-shot timer mode.
+      await writeSettings({ awayMode: 'timer', awayDuration: 30 });
+      await until(() => getAlarm().then(Boolean));
+      mock.fireStartup();
+      const startupCleared = await until(async () => {
+        const s = await getSettings();
+        const st = await getAwayState();
+        return s.awayMode === 'off' && st.countdown == null && !(await getAlarm());
+      });
+      assert(
+        'browser startup clears a saved countdown and resets time mode to Off',
+        startupCleared,
+        `settings=${JSON.stringify(await getSettings())} state=${JSON.stringify(await getAwayState())} alarm=${JSON.stringify(await getAlarm())}`,
+      );
+
+      // Away mode survives startup, but its countdown is cleared.
+      await writeSettings({ awayMode: 'away', awayDuration: 15 });
+      await until(async () => (await getSettings()).awayMode === 'away');
+      mock.fireIdle('idle');
+      await until(() => getAlarm().then(Boolean));
+      mock.fireStartup();
+      const awayStartupCleared = await until(async () => {
+        const s = await getSettings();
+        const st = await getAwayState();
+        return (await getSettings()).awayMode === 'away' && st.countdown == null && !(await getAlarm());
+      });
+      assert(
+        'browser startup clears an away countdown but keeps the away mode preference',
+        awayStartupCleared,
+        `settings=${JSON.stringify(await getSettings())} state=${JSON.stringify(await getAwayState())}`,
+      );
+      await writeSettings({ ...awayBase });
+      await until(async () => (await getSettings()).awayMode === 'off');
+    }
+
     // --- report ------------------------------------------------------------------
     for (const { name, ok, detail } of results) {
       const div = document.createElement('div');

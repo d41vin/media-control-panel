@@ -794,6 +794,120 @@ async function main() {
       console.log('  ok  popup v2.3.1 regressions: URL/TTL state scope, identify ticks keep history DOM/focus, settings shortcut bindings + Change page, AudD Enter save/Saved, status copy, Try with AudD');
     }
 
+    // --- v2.4 Settings: YouTube cleanup switches + away timer --------------------
+    const v24Ui = await evalIn(
+      cdp,
+      pmSession,
+      `(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const until = async (fn, label, ms = 5000) => {
+           const end = Date.now() + ms;
+           let last;
+           while (Date.now() < end) {
+             last = await fn();
+             if (last) return last;
+             await sleep(25);
+           }
+           throw new Error(label + ' timed out; last=' + JSON.stringify(last));
+         };
+         const failures = [];
+         const expect = (name, ok, detail) => {
+           if (!ok) failures.push(detail === undefined ? name : name + ': ' + JSON.stringify(detail));
+         };
+         const text = (node) => (node ? node.textContent.replace(/\\s+/g, ' ').trim() : '');
+         const stored = async () => (await chrome.storage.local.get('settings')).settings ?? {};
+         const row = document.getElementById('away-row');
+         const awayText = document.getElementById('away-text');
+         const awayAction = document.getElementById('away-action');
+         if (document.getElementById('settings').hidden) document.getElementById('settings-toggle').click();
+         await until(() => !document.getElementById('settings').hidden, 'settings opens');
+         const groups = [...document.querySelectorAll('#settings .group-title')].map(text);
+         expect('Settings has YouTube and Away timer groups', groups.includes('YouTube') && groups.includes('Away timer'), groups);
+         expect('away helper copy is present', [...document.querySelectorAll('#settings p')].some((p) => text(p) === 'Watching without touching the mouse or keyboard counts as away.'));
+
+         const ytMap = [
+           ['set-yt-shorts', 'youtubeHideShorts'],
+           ['set-yt-home', 'youtubeHideHome'],
+           ['set-yt-related', 'youtubeHideRelated'],
+           ['set-yt-end', 'youtubeHideEndScreens'],
+         ];
+         const ytInputs = ytMap.map(([id]) => document.getElementById(id));
+         expect('YouTube cleanup has four switches, all off by default', ytInputs.every((i) => i && i.checked === false));
+         for (const [id, key] of ytMap) {
+           document.getElementById(id).click();
+           await until(async () => (await stored())[key] === true, key + ' saves on');
+         }
+         expect('each YouTube switch persists true', ytMap.every(([, key]) => true) && (await stored()).youtubeHideEndScreens === true && (await stored()).youtubeHideShorts === true);
+         for (const [id, key] of ytMap) {
+           document.getElementById(id).click();
+           await until(async () => (await stored())[key] === false, key + ' saves off');
+         }
+         expect('each YouTube switch persists false again', ytMap.every(([id]) => document.getElementById(id).checked === false));
+
+         const modeBtn = (v) => document.querySelector('[data-away-mode-value="' + v + '"]');
+         const durBtn = (v) => document.querySelector('[data-away-duration-value="' + v + '"]');
+         const hours = document.getElementById('set-away-custom-hours');
+         expect('away mode defaults to Off and duration to 30 min', modeBtn('off').getAttribute('aria-checked') === 'true' && durBtn('30').getAttribute('aria-checked') === 'true' && document.getElementById('set-away-custom-row').hidden);
+         modeBtn('away').click();
+         await until(async () => (await stored()).awayMode === 'away', 'away mode saves');
+         expect('When I\\'m away selects and persists', modeBtn('away').getAttribute('aria-checked') === 'true');
+         modeBtn('timer').click();
+         await until(async () => (await stored()).awayMode === 'timer', 'timer mode saves');
+         durBtn('15').click();
+         await until(async () => (await stored()).awayDuration === 15, '15 min saves');
+         expect('After a set time and 15 min persist', modeBtn('timer').getAttribute('aria-checked') === 'true' && durBtn('15').getAttribute('aria-checked') === 'true');
+         durBtn('custom').click();
+         await until(async () => (await stored()).awayDuration === 'custom', 'custom saves');
+         expect('Custom shows the hours row', !document.getElementById('set-away-custom-row').hidden && durBtn('custom').getAttribute('aria-checked') === 'true');
+         const setHours = async (value, expected) => {
+           hours.value = String(value);
+           hours.dispatchEvent(new Event('change', { bubbles: true }));
+           await until(async () => (await stored()).awayCustomHours === expected && hours.value === String(expected), 'custom hours ' + value + ' -> ' + expected);
+         };
+         await setHours(0.3, 0.5);
+         await setHours(13, 12);
+         await setHours(1.5, 1.5);
+         expect('custom hours clamp/snap into 0.5–12 in 0.5 steps', hours.min === '0.5' && hours.max === '12' && hours.step === '0.5');
+         hours.value = '';
+         hours.dispatchEvent(new Event('change', { bubbles: true }));
+         await sleep(40);
+         expect('invalid custom hours revert to the saved value', hours.value === '1.5' && (await stored()).awayCustomHours === 1.5, { value: hours.value, saved: (await stored()).awayCustomHours });
+         await setHours(1, 1);
+         durBtn('30').click();
+         await until(async () => (await stored()).awayDuration === 30, '30 min saves again');
+         modeBtn('off').click();
+         await until(async () => (await stored()).awayMode === 'off', 'off saves again');
+         expect('away timer resets to Off / 30 / 1 h', document.getElementById('set-away-custom-row').hidden && modeBtn('off').getAttribute('aria-checked') === 'true' && durBtn('30').getAttribute('aria-checked') === 'true');
+
+         const endsAt = Date.now() + 60 * 60000;
+         await chrome.storage.local.set({ awayState: { countdown: { mode: 'away', endsAt }, notice: false } });
+         await until(() => !row.hidden && text(awayText).startsWith('Pausing at ') && text(awayAction) === 'Cancel', 'countdown row appears');
+         const expectedClock = new Date(endsAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+         expect('countdown row shows Pausing at time · Cancel', text(awayText) === 'Pausing at ' + expectedClock && text(row) === 'Pausing at ' + expectedClock + ' · Cancel', { row: text(row), expected: expectedClock });
+         awayAction.click();
+         await until(async () => row.hidden && (await chrome.storage.local.get('awayState')).awayState?.countdown == null, 'cancel clears countdown');
+         expect('Cancel dismisses the countdown row', row.hidden);
+         await chrome.storage.local.set({ awayState: { countdown: null, notice: true } });
+         await until(() => !row.hidden && text(awayText) === 'Paused while you were away' && text(awayAction) === 'Dismiss', 'notice row appears');
+         expect('away notice row is dismissible', text(row) === 'Paused while you were away · Dismiss', text(row));
+         awayAction.click();
+         await until(async () => row.hidden && (await chrome.storage.local.get('awayState')).awayState?.notice === false, 'dismiss clears notice');
+         expect('Dismiss hides the away notice row once', row.hidden);
+         await chrome.storage.local.set({ awayState: { countdown: null, notice: false } });
+         document.getElementById('settings-toggle').click();
+         await until(() => !document.getElementById('media-view').hidden, 'back to media');
+         return { failures };
+       })()`,
+      true,
+      30000,
+    );
+    if (v24Ui?.failures?.length) {
+      failed = true;
+      console.error(`FAIL  popup v2.4 settings/away row: ${JSON.stringify(v24Ui)}`);
+    } else {
+      console.log('  ok  popup v2.4: YouTube cleanup switches + away timer settings, custom-hours validation, countdown/notice row cancel+dismiss');
+    }
+
     // Bug 5 (popup half): a shortcut run timestamp under 60 s opens the popup
     // directly on Songs; an older stamp leaves the media list in front.
     const shortcutPopup = await (async () => {

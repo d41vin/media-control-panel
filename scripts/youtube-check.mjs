@@ -509,6 +509,451 @@ async function main() {
       : bad('the popup displays the applied rate at the 16× ceiling', JSON.stringify({ shownRate, last }));
     await evalIn(cdp, swSession, `chrome.storage.local.set({ speed: 1 })`, { await: true });
 
+    // --- 7b) YouTube cleanup switches (off by default) ------------------------
+    // Real-site coverage of the four v2.4 switches (signed out): defaults off,
+    // live storage.onChanged apply, home/search/channel effects, /shorts/ID
+    // redirect (direct + yt-navigate events), related hidden while the
+    // description/playlist/live chat survive, end screens hidden without
+    // touching player controls. All four switches stay ON so the playlist
+    // next/previous check below proves the adapters still work with cleanup on.
+    let cleanupShortId = null;
+    {
+      const cleanupBase = {
+        autoPauseOnOpen: false,
+        badge: true,
+        recentTabs: true,
+        theme: 'system',
+        identifyService: 'shazam',
+        youtubeHideShorts: false,
+        youtubeHideHome: false,
+        youtubeHideRelated: false,
+        youtubeHideEndScreens: false,
+        awayMode: 'off',
+        awayDuration: 30,
+        awayCustomHours: 1,
+      };
+      const setCleanup = async (patch) => {
+        await evalIn(
+          cdp,
+          popupSession,
+          `chrome.storage.local.set({ settings: ${JSON.stringify({ ...cleanupBase, ...patch })} })`,
+          { await: true },
+        );
+        await sleep(250);
+      };
+      const openCleanupTab = async (url) => {
+        const target = await cdp.send('Target.createTarget', { url });
+        const session = (await cdp.send('Target.attachToTarget', { targetId: target.targetId, flatten: true })).sessionId;
+        await cdp.send('Runtime.enable', {}, session);
+        await sleep(1200);
+        await evalIn(cdp, session, `(() => {
+          const b = document.querySelector('button[aria-label*="Accept"]') || document.querySelector('tp-yt-paper-button[aria-label*="Accept"]') || [...document.querySelectorAll('button')].find(x => /accept all/i.test(x.textContent));
+          if (b) b.click();
+        })()`).catch(() => {});
+        return { target, session };
+      };
+      const closeCleanupTab = (page) =>
+        cdp.send('Target.closeTarget', { targetId: page.target.targetId }).catch(() => {});
+      const attrState = (session) =>
+        evalIn(cdp, session, `(() => {
+          const h = document.documentElement;
+          return { shorts: h.hasAttribute('data-mcp-hide-shorts'), home: h.hasAttribute('data-mcp-hide-home'), related: h.hasAttribute('data-mcp-hide-related'), end: h.hasAttribute('data-mcp-hide-end-screens') };
+        })()`);
+      const hiddenDisplays = (session, selector) =>
+        evalIn(cdp, session, `[...document.querySelectorAll(${JSON.stringify(selector)})].map(e => getComputedStyle(e).display)`)
+          .then((arr) => arr.length > 0 && arr.every((d) => d === 'none'));
+      const visibleSome = (session, selector) =>
+        evalIn(cdp, session, `[...document.querySelectorAll(${JSON.stringify(selector)})].some(e => {
+          const cs = getComputedStyle(e); const r = e.getBoundingClientRect();
+          return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+        })`);
+
+      // Home: defaults off, then Hide home feed applies live via storage events.
+      try {
+        await setCleanup({});
+        const home = await openCleanupTab('https://www.youtube.com/');
+        try {
+          await waitFor(
+            () => evalIn(cdp, home.session, `document.readyState === 'complete' && !!document.querySelector('ytd-browse[page-subtype="home"] ytd-rich-grid-renderer')`),
+            45000, 250, 'cleanup home page ready',
+          );
+          const attrsOff = await attrState(home.session);
+          const feedVisible = await visibleSome(home.session, 'ytd-browse[page-subtype="home"] ytd-rich-grid-renderer');
+          Object.values(attrsOff).every((v) => v === false) && feedVisible
+            ? ok('cleanup: default off — no html attributes and the home feed is visible')
+            : bad('cleanup: default off/home visible', JSON.stringify({ attrsOff, feedVisible }));
+          await setCleanup({ youtubeHideHome: true });
+          await waitFor(
+            () => evalIn(cdp, home.session, `document.documentElement.hasAttribute('data-mcp-hide-home')`),
+            8000, 200, 'cleanup home attribute applies live',
+          );
+          const feedHidden = await waitFor(
+            () => hiddenDisplays(home.session, 'ytd-browse[page-subtype="home"] ytd-rich-grid-renderer'),
+            8000, 200, 'cleanup home feed hidden',
+          ).catch(() => false);
+          feedHidden
+            ? ok('cleanup: Hide home feed applies live through storage.onChanged (home recommendations hidden)')
+            : bad('cleanup: Hide home feed applies live', 'feed remained visible');
+          const chipCount = await evalIn(cdp, home.session, `document.querySelectorAll('ytd-browse[page-subtype="home"] ytd-feed-filter-chip-bar-renderer').length`);
+          if (chipCount > 0) {
+            (await hiddenDisplays(home.session, 'ytd-browse[page-subtype="home"] ytd-feed-filter-chip-bar-renderer'))
+              ? ok('cleanup: home category chips hidden with Hide home feed')
+              : bad('cleanup: home category chips hidden', 'chips remained visible');
+          } else {
+            skip('cleanup: home category chips (ytd-feed-filter-chip-bar-renderer)', 'no chip bar rendered on signed-out home');
+          }
+        } finally {
+          await closeCleanupTab(home);
+        }
+      } catch (error) {
+        skip('cleanup: home checks', bounded(error?.message ?? error, 400));
+      }
+
+      // Search: Hide home keeps results, Hide Shorts hides shelves/lockups/mini guide.
+      try {
+        const search = await openCleanupTab('https://www.youtube.com/results?search_query=shorts');
+        try {
+          await waitFor(
+            () => evalIn(cdp, search.session, `document.readyState === 'complete' && document.querySelectorAll('a[href^="/shorts/"]').length > 0`),
+            45000, 250, 'cleanup search page ready',
+          );
+          await setCleanup({ youtubeHideHome: true });
+          await waitFor(() => evalIn(cdp, search.session, `document.documentElement.hasAttribute('data-mcp-hide-home')`), 8000, 200, 'search hide-home attr');
+          const regular = () =>
+            evalIn(cdp, search.session, `[...document.querySelectorAll('yt-lockup-view-model, ytd-video-renderer, ytd-grid-video-renderer')].filter(e => {
+              const cs = getComputedStyle(e); const r = e.getBoundingClientRect();
+              return cs.display !== 'none' && r.width > 0 && r.height > 0 && !e.querySelector('a[href^="/shorts/"]');
+            }).length`);
+          const regularWithHome = await regular();
+          regularWithHome > 0
+            ? ok('cleanup: Hide home feed leaves search results visible')
+            : bad('cleanup: Hide home feed leaves search results visible', `regular=${regularWithHome}`);
+          const shortHref = await evalIn(cdp, search.session, `(() => {
+            const a = [...document.querySelectorAll('a[href^="/shorts/"]')].find(a => /^\\/shorts\\/[^/?#]+/.test(a.getAttribute('href')));
+            return a?.getAttribute('href') || null;
+          })()`);
+          cleanupShortId = shortHref?.match(/^\/shorts\/([^/?#]+)/)?.[1] ?? null;
+          await setCleanup({ youtubeHideHome: true, youtubeHideShorts: true });
+          await waitFor(() => evalIn(cdp, search.session, `document.documentElement.hasAttribute('data-mcp-hide-shorts')`), 8000, 200, 'search hide-shorts attr');
+          const shelfHidden = await waitFor(
+            () => hiddenDisplays(search.session, 'grid-shelf-view-model'),
+            8000, 200, 'search shorts shelves hidden',
+          ).catch(() => false);
+          const lockupHidden = await hiddenDisplays(search.session, 'ytm-shorts-lockup-view-model');
+          const miniHidden = await evalIn(cdp, search.session, `(() => {
+            const els = [...document.querySelectorAll('ytd-mini-guide-entry-renderer:has(a[href="/shorts/"])')];
+            return els.length > 0 && els.every(e => getComputedStyle(e).display === 'none');
+          })()`);
+          const regularAfter = await regular();
+          shelfHidden && lockupHidden && miniHidden && regularAfter > 0
+            ? ok('cleanup: Hide Shorts hides search Shorts shelves/lockups and the mini-sidebar entry while keeping regular results')
+            : bad('cleanup: Hide Shorts search/sidebar', JSON.stringify({ shelfHidden, lockupHidden, miniHidden, regularAfter }));
+          if (cleanupShortId) {
+            await evalIn(cdp, search.session, `(() => {
+              history.pushState({}, '', '/shorts/${cleanupShortId}');
+              document.dispatchEvent(new Event('yt-navigate-start'));
+              document.dispatchEvent(new Event('yt-navigate-finish'));
+            })()`);
+            const inPage = await waitFor(
+              () => evalIn(cdp, search.session, `location.pathname === '/watch' && new URL(location.href).searchParams.get('v') === ${JSON.stringify(cleanupShortId)}`),
+              15000, 250, 'shorts in-page redirect',
+            ).catch(() => false);
+            inPage
+              ? ok('cleanup: yt-navigate events rewrite in-page /shorts/ID to /watch?v=ID')
+              : bad('cleanup: yt-navigate in-page redirect', await evalIn(cdp, search.session, `location.href`));
+          } else {
+            skip('cleanup: in-page Shorts redirect', 'no per-video Shorts link found in search results');
+          }
+        } finally {
+          await closeCleanupTab(search);
+        }
+      } catch (error) {
+        skip('cleanup: search checks', bounded(error?.message ?? error, 400));
+      }
+
+      // Direct /shorts/ID redirect via location.replace (no extra history entry).
+      if (cleanupShortId) {
+        try {
+          await setCleanup({ youtubeHideHome: true, youtubeHideShorts: true });
+          const shortsTab = await openCleanupTab(`https://www.youtube.com/shorts/${cleanupShortId}`);
+          try {
+            const redirected = await waitFor(
+              () => evalIn(cdp, shortsTab.session, `location.pathname === '/watch' && new URL(location.href).searchParams.get('v') === ${JSON.stringify(cleanupShortId)} ? { href: location.href, history: history.length } : null`),
+              25000, 250, 'shorts direct redirect',
+            ).catch(() => null);
+            redirected
+              ? ok(`cleanup: direct /shorts/${cleanupShortId} opens /watch?v=${cleanupShortId} (history length ${redirected.history})`)
+              : bad('cleanup: direct Shorts redirect', await evalIn(cdp, shortsTab.session, `location.href`));
+          } finally {
+            await closeCleanupTab(shortsTab);
+          }
+          await setCleanup({ youtubeHideHome: true, youtubeHideShorts: false });
+          const still = await openCleanupTab(`https://www.youtube.com/shorts/${cleanupShortId}`);
+          try {
+            await sleep(4000);
+            const path = await evalIn(cdp, still.session, `location.pathname`);
+            path.startsWith(`/shorts/${cleanupShortId}`)
+              ? ok('cleanup: Hide Shorts off leaves /shorts/ID untouched')
+              : bad('cleanup: Hide Shorts off leaves /shorts/ID untouched', path);
+          } finally {
+            await closeCleanupTab(still);
+          }
+        } catch (error) {
+          skip('cleanup: direct Shorts redirect', bounded(error?.message ?? error, 400));
+        }
+      } else {
+        skip('cleanup: direct Shorts redirect', 'no Shorts id found to test');
+      }
+
+      // Watch: Hide related keeps description/player controls; Hide end
+      // screens hides overlays without hiding .ytp-next-button/.ytp-prev-button.
+      try {
+        await setCleanup({ youtubeHideShorts: false, youtubeHideRelated: false, youtubeHideEndScreens: false });
+        const watch = await openCleanupTab('https://www.youtube.com/watch?v=aqz-KE-bpKQ');
+        try {
+          await waitFor(
+            () => evalIn(cdp, watch.session, `document.readyState === 'complete' && !!document.querySelector('video') && !!document.querySelector('#related') && !!document.querySelector('#secondary-inner')`),
+            45000, 250, 'cleanup watch page ready',
+          );
+          await sleep(3000);
+          const relatedBefore = await visibleSome(watch.session, '#related');
+          const endscreenBefore = await waitFor(
+            () => evalIn(cdp, watch.session, `[...document.querySelectorAll('.ytp-endscreen-content, .ytp-suggestion-set')].some(e => {
+              const cs = getComputedStyle(e);
+              return cs.display !== 'none' && cs.visibility !== 'hidden';
+            })`),
+            8000, 250, 'cleanup end screen present',
+          ).catch(() => false);
+          const controlsBefore = await evalIn(cdp, watch.session, `(() => {
+            const q = (s) => { const e = document.querySelector(s); if (!e) return null; const cs = getComputedStyle(e); return { display: cs.display, visibility: cs.visibility }; };
+            return { next: q('.ytp-next-button'), prev: q('.ytp-prev-button'), play: q('.ytp-play-button') };
+          })()`);
+          await setCleanup({ youtubeHideRelated: true, youtubeHideEndScreens: true });
+          await waitFor(
+            () => evalIn(cdp, watch.session, `document.documentElement.hasAttribute('data-mcp-hide-related') && document.documentElement.hasAttribute('data-mcp-hide-end-screens')`),
+            8000, 200, 'cleanup watch attrs',
+          );
+          const relatedHidden = await waitFor(
+            () => hiddenDisplays(watch.session, '#related'),
+            8000, 200, 'cleanup related hidden',
+          ).catch(() => false);
+          const rendererHidden = await hiddenDisplays(watch.session, 'ytd-watch-next-secondary-results-renderer');
+          const descriptionVisible = await evalIn(cdp, watch.session, `(() => {
+            const e = document.querySelector('#description-inline-expander') || document.querySelector('ytd-watch-metadata #description');
+            if (!e) return false;
+            const cs = getComputedStyle(e); const r = e.getBoundingClientRect();
+            return cs.display !== 'none' && r.width > 0 && r.height > 0;
+          })()`);
+          relatedBefore && relatedHidden && rendererHidden && descriptionVisible
+            ? ok('cleanup: Hide related videos hides #related and its renderer, keeping the description and #secondary shell')
+            : bad('cleanup: Hide related videos', JSON.stringify({ relatedBefore, relatedHidden, rendererHidden, descriptionVisible }));
+          const endscreenHidden = await waitFor(
+            () => hiddenDisplays(watch.session, '.ytp-endscreen-content, .ytp-suggestion-set, .ytp-cards-teaser'),
+            8000, 200, 'cleanup end screens hidden',
+          ).catch(() => false);
+          const videoRect = await evalIn(cdp, watch.session, `(() => {
+            const r = document.querySelector('video, #movie_player')?.getBoundingClientRect();
+            return r ? { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) } : { x: 300, y: 250 };
+          })()`);
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: videoRect.x, y: videoRect.y }, watch.session);
+          await sleep(300);
+          const controls = await evalIn(cdp, watch.session, `(() => {
+            const q = (s) => { const e = document.querySelector(s); if (!e) return null; const cs = getComputedStyle(e); const r = e.getBoundingClientRect(); return { display: cs.display, visibility: cs.visibility, w: Math.round(r.width), h: Math.round(r.height) }; };
+            return { next: q('.ytp-next-button'), prev: q('.ytp-prev-button'), play: q('.ytp-play-button') };
+          })()`);
+          // The auto-hiding controls can be display:none in headless before and
+          // after; compare both states so a cleanup rule cannot have hidden them.
+          const controlsPreserved = ['next', 'prev', 'play'].every((key) => {
+            const before = controlsBefore[key];
+            const after = controls[key]
+              ? { display: controls[key].display, visibility: controls[key].visibility }
+              : null;
+            return !!before && !!after && after.display === before.display && after.visibility === before.visibility;
+          });
+          const playVisible = controls.play?.display !== 'none' && controls.play?.w > 0;
+          endscreenBefore && endscreenHidden && controlsPreserved && playVisible
+            ? ok('cleanup: Hide end screens hides end-screen cards/suggestions/teaser and leaves player next/prev/play controls intact')
+            : bad('cleanup: Hide end screens + controls', JSON.stringify({ endscreenBefore, endscreenHidden, controlsBefore, controls }));
+          const ceCount = await evalIn(cdp, watch.session, `document.querySelectorAll('.ytp-ce-element').length`);
+          if (ceCount > 0) {
+            (await hiddenDisplays(watch.session, '.ytp-ce-element'))
+              ? ok('cleanup: .ytp-ce-element info-card elements hidden')
+              : bad('cleanup: .ytp-ce-element hidden', 'ce element remained visible');
+          } else {
+            skip('cleanup: .ytp-ce-element hidden', 'no .ytp-ce-element present on the tested live video');
+          }
+        } finally {
+          await closeCleanupTab(watch);
+        }
+      } catch (error) {
+        skip('cleanup: watch checks', bounded(error?.message ?? error, 400));
+      }
+
+      // Channel Shorts tab hidden.
+      try {
+        await setCleanup({ youtubeHideShorts: true });
+        const channel = await openCleanupTab('https://www.youtube.com/@YouTube');
+        try {
+          await waitFor(
+            () => evalIn(cdp, channel.session, `document.readyState === 'complete' && !!document.querySelector('yt-tab-shape[tab-title="Shorts"]') && document.documentElement.hasAttribute('data-mcp-hide-shorts')`),
+            45000, 250, 'cleanup channel page ready',
+          );
+          await sleep(1500);
+          await evalIn(cdp, channel.session, `window.scrollBy(0, 1000)`).catch(() => {});
+          await sleep(1500);
+          const chan = await evalIn(cdp, channel.session, `(() => {
+            const info = (s) => { const e = document.querySelector(s); if (!e) return null; const cs = getComputedStyle(e); const r = e.getBoundingClientRect(); return { display: cs.display, w: Math.round(r.width), h: Math.round(r.height) }; };
+            const shelfSel = 'ytd-reel-shelf-renderer, ytd-rich-shelf-renderer[is-shorts]';
+            return {
+              shorts: info('yt-tab-shape[tab-title="Shorts"]'),
+              home: info('yt-tab-shape[tab-title="Home"]'),
+              shelves: [...document.querySelectorAll(shelfSel)].map(e => ({ tag: e.tagName, display: getComputedStyle(e).display })),
+            };
+          })()`);
+          chan.shorts?.display === 'none' && chan.home?.display !== 'none'
+            ? ok('cleanup: Hide Shorts hides the channel Shorts tab')
+            : bad('cleanup: channel Shorts tab hidden', JSON.stringify(chan));
+          if (chan.shelves.length) {
+            chan.shelves.every((s) => s.display === 'none')
+              ? ok('cleanup: Shorts shelf selectors hidden on the channel page')
+              : bad('cleanup: channel Shorts shelves hidden', JSON.stringify(chan.shelves));
+          } else {
+            skip('cleanup: ytd-rich-shelf-renderer[is-shorts] / ytd-reel-shelf-renderer', 'no Shorts shelf rendered on the signed-out channel page');
+          }
+        } finally {
+          await closeCleanupTab(channel);
+        }
+      } catch (error) {
+        skip('cleanup: channel checks', bounded(error?.message ?? error, 400));
+      }
+
+      // Live chat container survives Hide related.
+      try {
+        await setCleanup({ youtubeHideRelated: true, youtubeHideEndScreens: true });
+        const live = await openCleanupTab('https://www.youtube.com/watch?v=jfKfPfyJRdk');
+        try {
+          await waitFor(
+            () => evalIn(cdp, live.session, `document.readyState === 'complete' && !!document.querySelector('video') && !!document.querySelector('#secondary-inner') && document.documentElement.hasAttribute('data-mcp-hide-related')`),
+            45000, 250, 'cleanup live page ready',
+          );
+          await sleep(2500);
+          await evalIn(cdp, live.session, `(() => {
+            const b = [...document.querySelectorAll('button, yt-button-shape, tp-yt-paper-button')].find(e => /^live chat/i.test((e.getAttribute('aria-label') || e.textContent || '').trim()));
+            if (b) b.click();
+          })()`).catch(() => {});
+          await sleep(2000);
+          const chat = await evalIn(cdp, live.session, `(() => {
+            const info = (s) => { const e = document.querySelector(s); if (!e) return null; const cs = getComputedStyle(e); const r = e.getBoundingClientRect(); return { display: cs.display, w: Math.round(r.width), h: Math.round(r.height) }; };
+            return { related: info('#related'), container: info('#chat-container'), frame: info('ytd-live-chat-frame'), frameIframe: info('ytd-live-chat-frame iframe') };
+          })()`);
+          chat.related?.display === 'none' && chat.container?.display !== 'none' && chat.container?.w > 0
+            ? ok('cleanup: Hide related keeps the live chat container visible')
+            : bad('cleanup: Hide related keeps live chat container', JSON.stringify(chat));
+          if (chat.frame && chat.frameIframe) {
+            chat.frame.display !== 'none' && chat.frameIframe.display !== 'none'
+              ? ok('cleanup: live chat frame stays visible with Hide related')
+              : bad('cleanup: live chat frame visible', JSON.stringify(chat));
+          } else {
+            skip('cleanup: ytd-live-chat-frame visible', 'live chat frame not mounted on the signed-out live page; #chat-container stays visible');
+          }
+        } finally {
+          await closeCleanupTab(live);
+        }
+      } catch (error) {
+        skip('cleanup: live chat checks', bounded(error?.message ?? error, 400));
+      }
+
+      // Playlist: Hide related keeps the playlist panel and Next/Previous
+      // still change the live video identity and bring it back.
+      try {
+        await setCleanup({ youtubeHideRelated: true, youtubeHideEndScreens: true });
+        const playlistTab = await openCleanupTab(PLAYLIST);
+        try {
+          await waitFor(
+            () => evalIn(cdp, playlistTab.session, `document.readyState === 'complete' && !!document.querySelector('video') && !!document.querySelector('ytd-playlist-panel-renderer#playlist') && !!document.querySelector('#related') && document.documentElement.hasAttribute('data-mcp-hide-related')`),
+            45000, 250, 'cleanup playlist ready',
+          );
+          await sleep(2500);
+          const playlistStart = await evalIn(cdp, playlistTab.session, `(() => {
+            const video = document.querySelector('video');
+            const p = document.getElementById('movie_player');
+            p?.pauseVideo?.();
+            video?.pause();
+            const r = video?.getBoundingClientRect();
+            return {
+              id: ${VIDEO_ID_EXPR},
+              rect: r ? { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) } : null,
+            };
+          })()`);
+          if (playlistStart.rect) {
+            await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...playlistStart.rect }, playlistTab.session);
+            await sleep(300);
+          }
+          const playlistVisible = await waitFor(
+            () => evalIn(cdp, playlistTab.session, `(() => {
+              const info = (s) => { const e = document.querySelector(s); if (!e) return null; const cs = getComputedStyle(e); const r = e.getBoundingClientRect(); return { display: cs.display, w: Math.round(r.width), h: Math.round(r.height) }; };
+              const rel = info('#related');
+              const panel = info('ytd-playlist-panel-renderer#playlist');
+              const next = info('.ytp-next-button');
+              const prev = info('.ytp-prev-button');
+              return rel?.display === 'none' && panel && panel.display !== 'none' && panel.w > 0 &&
+                next && next.display !== 'none' && next.w > 0 &&
+                prev && prev.display !== 'none' && prev.w > 0
+                ? { rel, panel, next, prev }
+                : null;
+            })()`),
+            15000, 250, 'cleanup playlist panel and controls visible',
+          ).catch(() => null);
+          playlistVisible
+            ? ok('cleanup: playlist panel and next/prev controls stay visible with related/end screens hidden')
+            : bad('cleanup: playlist panel/controls visible under cleanup', await evalIn(cdp, playlistTab.session, `(() => {
+                const info = (s) => { const e = document.querySelector(s); if (!e) return null; const cs = getComputedStyle(e); const r = e.getBoundingClientRect(); return { display: cs.display, w: Math.round(r.width), h: Math.round(r.height) }; };
+                return { related: info('#related'), playlist: info('ytd-playlist-panel-renderer#playlist'), next: info('.ytp-next-button'), prev: info('.ytp-prev-button') };
+              })()`));
+          await evalIn(cdp, playlistTab.session, `document.querySelector('.ytp-next-button')?.click()`);
+          const nextId = await waitFor(
+            () => evalIn(cdp, playlistTab.session, `(() => {
+              const id = ${VIDEO_ID_EXPR};
+              if (id && id !== ${JSON.stringify(playlistStart.id)}) {
+                document.getElementById('movie_player')?.pauseVideo?.();
+                document.querySelector('video')?.pause();
+                return id;
+              }
+              return null;
+            })()`),
+            20000, 250, 'cleanup playlist Next identity',
+          ).catch(() => null);
+          let prevId = null;
+          if (nextId) {
+            await evalIn(cdp, playlistTab.session, `document.querySelector('.ytp-prev-button')?.click()`);
+            prevId = await waitFor(
+              () => evalIn(cdp, playlistTab.session, `(() => {
+                const id = ${VIDEO_ID_EXPR};
+                if (id && id === ${JSON.stringify(playlistStart.id)}) {
+                  document.getElementById('movie_player')?.pauseVideo?.();
+                  document.querySelector('video')?.pause();
+                  return id;
+                }
+                return null;
+              })()`),
+              20000, 250, 'cleanup playlist Previous identity',
+            ).catch(() => null);
+          }
+          nextId && prevId
+            ? ok(`cleanup: with all cleanup switches on, Next changes the live video (${playlistStart.id} → ${nextId}) and Previous returns to ${prevId}`)
+            : bad('cleanup: playlist Next/Previous work under cleanup', JSON.stringify({ start: playlistStart.id, nextId, prevId }));
+        } finally {
+          await closeCleanupTab(playlistTab);
+        }
+      } catch (error) {
+        skip('cleanup: playlist next/previous checks', bounded(error?.message ?? error, 400));
+      }
+
+      // Leave all four cleanup switches on for the playlist next/previous check.
+      await setCleanup({ youtubeHideShorts: true, youtubeHideHome: true, youtubeHideRelated: true, youtubeHideEndScreens: true });
+      skip('cleanup: signed-in YouTube checks', 'no signed-in session available; verified signed out only');
+    }
+
     // --- 8) labelled playlist transport --------------------------------------
     // Navigate the SAME tab through the popup's actual controls. Video identity
     // comes from the live URL after each transition; a DOM click alone is never
@@ -593,6 +1038,25 @@ async function main() {
         }
       };
       await stabilizePlaylist();
+      const cleanupPlaylistState = await waitFor(
+        () => evalIn(cdp, ytSession, `(() => {
+          const info = (s) => { const e = document.querySelector(s); if (!e) return null; const cs = getComputedStyle(e); const r = e.getBoundingClientRect(); return { display: cs.display, w: Math.round(r.width), h: Math.round(r.height) }; };
+          const related = info('#related');
+          const playlist = info('ytd-playlist-panel-renderer#playlist');
+          return document.documentElement.hasAttribute('data-mcp-hide-related') &&
+            document.documentElement.hasAttribute('data-mcp-hide-end-screens') &&
+            related?.display === 'none' && playlist && playlist.display !== 'none' && playlist.w > 0
+            ? { related, playlist }
+            : null;
+        })()`),
+        15000, 250, 'cleanup playlist panel visible',
+      ).catch(() => null);
+      cleanupPlaylistState
+        ? ok('cleanup: playlist panel stays visible while related/end screens are hidden')
+        : bad('cleanup: playlist panel under cleanup', await evalIn(cdp, ytSession, `(() => {
+            const info = (s) => { const e = document.querySelector(s); if (!e) return null; const cs = getComputedStyle(e); const r = e.getBoundingClientRect(); return { display: cs.display, w: Math.round(r.width), h: Math.round(r.height) }; };
+            return { relatedAttr: document.documentElement.hasAttribute('data-mcp-hide-related'), endAttr: document.documentElement.hasAttribute('data-mcp-hide-end-screens'), related: info('#related'), playlist: info('ytd-playlist-panel-renderer#playlist') };
+          })()`));
       const playlistRowState = () => evalIn(cdp, popupSession, `(() => {
          const r = ${rowExpr};
          return r ? {

@@ -88,6 +88,12 @@
         </div>
       </nav>
 
+      <div id="away-row" class="away-row" hidden>
+        <span id="away-text" class="away-text"></span>
+        <span class="away-sep" aria-hidden="true">&middot;</span>
+        <button id="away-action" class="away-action" type="button"></button>
+      </div>
+
       <ul id="list" class="list" aria-label="Tabs playing media"></ul>
 
       <div id="empty" class="empty">
@@ -181,6 +187,72 @@
           <div id="settings-shortcuts" class="settings-shortcuts">
             <span>Shortcuts: <kbd id="shortcut-pause-all">Not set</kbd> pause all · <kbd id="shortcut-mute-all">Not set</kbd> mute all</span>
             <button id="shortcuts-change-general" class="text-btn" type="button">Change</button>
+          </div>
+        </div>
+        <h3 class="group-title">YouTube</h3>
+        <div class="settings-inner">
+          <div class="setting">
+            <div class="setting-text">
+              <label for="set-yt-shorts">Hide Shorts</label>
+              <p>Shorts shelves, sidebar entries, search and subscription results and channel Shorts tabs. Opens Shorts links as regular videos.</p>
+            </div>
+            <input type="checkbox" id="set-yt-shorts" class="switch" />
+          </div>
+          <div class="setting">
+            <div class="setting-text">
+              <label for="set-yt-home">Hide home feed</label>
+              <p>Home recommendations and category chips only; search and subscriptions stay.</p>
+            </div>
+            <input type="checkbox" id="set-yt-home" class="switch" />
+          </div>
+          <div class="setting">
+            <div class="setting-text">
+              <label for="set-yt-related">Hide related videos</label>
+              <p>Recommendations beside and below the player; playlists, live chat and the description stay.</p>
+            </div>
+            <input type="checkbox" id="set-yt-related" class="switch" />
+          </div>
+          <div class="setting">
+            <div class="setting-text">
+              <label for="set-yt-end">Hide end screens</label>
+              <p>End-of-video cards, suggestion grid and info-card teasers.</p>
+            </div>
+            <input type="checkbox" id="set-yt-end" class="switch" />
+          </div>
+        </div>
+        <h3 class="group-title">Away timer</h3>
+        <div class="settings-inner">
+          <div class="setting setting-stack">
+            <div class="setting-text">
+              <span id="set-away-mode-label" class="setting-label">Mode</span>
+              <p>Watching without touching the mouse or keyboard counts as away.</p>
+            </div>
+            <div class="segmented" role="radiogroup" aria-labelledby="set-away-mode-label">
+              <button type="button" class="seg" data-away-mode-value="off" role="radio" aria-checked="true">Off</button>
+              <button type="button" class="seg" data-away-mode-value="away" role="radio" aria-checked="false">When I'm away</button>
+              <button type="button" class="seg" data-away-mode-value="timer" role="radio" aria-checked="false">After a set time</button>
+            </div>
+          </div>
+          <div class="setting setting-stack">
+            <div class="setting-text">
+              <span id="set-away-duration-label" class="setting-label">Duration</span>
+            </div>
+            <div class="segmented" role="radiogroup" aria-labelledby="set-away-duration-label">
+              <button type="button" class="seg" data-away-duration-value="15" role="radio" aria-checked="false">15 min</button>
+              <button type="button" class="seg" data-away-duration-value="30" role="radio" aria-checked="true">30 min</button>
+              <button type="button" class="seg" data-away-duration-value="60" role="radio" aria-checked="false">60 min</button>
+              <button type="button" class="seg" data-away-duration-value="custom" role="radio" aria-checked="false">Custom</button>
+            </div>
+          </div>
+          <div id="set-away-custom-row" class="setting" hidden>
+            <div class="setting-text">
+              <label for="set-away-custom-hours">Custom duration</label>
+              <p>Hours, 0.5 to 12 in 0.5 steps.</p>
+            </div>
+            <div class="setting-controls">
+              <input id="set-away-custom-hours" class="hours-input" type="number" min="0.5" max="12" step="0.5" inputmode="decimal" aria-label="Custom duration in hours" />
+              <span class="unit">hours</span>
+            </div>
           </div>
         </div>
         <h3 class="group-title">Song identification</h3>
@@ -451,6 +523,23 @@
           const map = await boostsMap();
           delete map[msg.tabId];
           await chrome.storage.session.set({ boosts: map });
+        } else if (msg.type === 'mcp-away-cancel') {
+          const { awayState: st } = await chrome.storage.local.get('awayState');
+          const hadCountdown = !!st?.countdown;
+          await chrome.storage.local.set({
+            awayState: { countdown: null, notice: st?.notice === true },
+          });
+          if (hadCountdown && st.countdown.mode === 'timer') {
+            const { settings } = await chrome.storage.local.get('settings');
+            if (settings?.awayMode === 'timer') {
+              await chrome.storage.local.set({ settings: { ...settings, awayMode: 'off' } });
+            }
+          }
+        } else if (msg.type === 'mcp-away-dismiss') {
+          const { awayState: st } = await chrome.storage.local.get('awayState');
+          await chrome.storage.local.set({
+            awayState: { countdown: st?.countdown ?? null, notice: false },
+          });
         }
       })().catch(() => {});
     });

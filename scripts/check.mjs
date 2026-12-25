@@ -34,6 +34,7 @@ for (const rel of [
   'lib/providers.js',
   'lib/pcm-worklet.js',
   'offscreen.js',
+  'content-youtube.js',
 ]) {
   const file = join(ext, rel);
   const r = spawnSync(process.execPath, ['--input-type=module', '--check'], {
@@ -60,22 +61,44 @@ for (const key of ['permissions', 'host_permissions', 'action', 'background', 'c
   if (!(key in manifest)) fail(`manifest missing ${key}`);
 }
 ok('manifest keys present');
-for (const p of ['scripting', 'storage', 'activeTab', 'tabCapture', 'offscreen', 'webNavigation']) {
+for (const p of ['scripting', 'storage', 'activeTab', 'tabCapture', 'offscreen', 'webNavigation', 'idle', 'alarms']) {
   if (!manifest.permissions.includes(p)) fail(`manifest missing ${p} permission`);
 }
-ok('speed/boost/navigation permissions present (scripting, storage, activeTab, tabCapture, offscreen, webNavigation)');
+ok('speed/boost/navigation/idle/alarm permissions present (scripting, storage, activeTab, tabCapture, offscreen, webNavigation, idle, alarms)');
 if (manifest.permissions.includes('tabs')) fail('tabs permission should not be needed');
 else ok('no tabs permission');
 if (manifest.permissions.includes('sidePanel')) fail('sidePanel permission should be gone');
 else ok('no sidePanel permission');
-if (manifest.content_scripts) fail('no persistent content scripts expected');
-else ok('no persistent content scripts');
+const contentScripts = Array.isArray(manifest.content_scripts) ? manifest.content_scripts : [];
+const youtubeScript = contentScripts.find(
+  (entry) =>
+    Array.isArray(entry.matches) &&
+    entry.matches.includes('*://www.youtube.com/*') &&
+    Array.isArray(entry.js) &&
+    entry.js.includes('content-youtube.js'),
+);
+if (!youtubeScript) fail('YouTube cleanup content script for *://www.youtube.com/* missing');
+else {
+  if (youtubeScript.run_at !== 'document_start') fail('YouTube cleanup content script must run at document_start');
+  else ok('YouTube cleanup content script declared at document_start');
+  if (!Array.isArray(youtubeScript.css) || !youtubeScript.css.includes('youtube-cleanup.css')) {
+    fail('YouTube cleanup content script must load youtube-cleanup.css');
+  } else ok('YouTube cleanup static stylesheet declared');
+}
+const otherContentScripts = contentScripts.filter((entry) => entry !== youtubeScript);
+if (otherContentScripts.length) fail('unexpected content scripts beyond the YouTube cleanup script');
+else ok('only the YouTube cleanup content script is persistent');
 if (manifest.action.default_popup !== 'popup.html') fail('action popup path');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 if (pkg.version !== manifest.version) fail(`package.json version ${pkg.version} != manifest version ${manifest.version}`);
 else ok(`version ${manifest.version} matches package.json`);
 // 3. referenced files exist
-for (const p of [manifest.action.default_popup, manifest.background.service_worker, 'offscreen.html']) {
+for (const p of [
+  manifest.action.default_popup,
+  manifest.background.service_worker,
+  'offscreen.html',
+  ...contentScripts.flatMap((entry) => [...(entry.js ?? []), ...(entry.css ?? [])]),
+]) {
   if (!existsSync(join(ext, p))) fail(`missing file: ${p}`);
   else ok(`exists: ${p}`);
 }
@@ -120,6 +143,117 @@ for (const [label, src] of [['background.js', backgroundJs], ['popup.js', popupJ
   if (/\bmcpIdentify\b/.test(src)) fail(`${label}: debug hook mcpIdentify must be removed`);
 }
 ok('brand assets and mcpIdentify debug hook are absent');
+
+// YouTube cleanup assets: static stylesheet keyed off html attributes, the
+// switches all off by default, no blanket rich-shelf rule, and player controls
+// (including the next/previous adapter buttons) never hidden.
+const ytContent = readFileSync(join(ext, 'content-youtube.js'), 'utf8');
+const ytCss = readFileSync(join(ext, 'youtube-cleanup.css'), 'utf8');
+for (const attr of ['data-mcp-hide-shorts', 'data-mcp-hide-home', 'data-mcp-hide-related', 'data-mcp-hide-end-screens']) {
+  if (!ytContent.includes(attr)) fail(`content-youtube.js missing ${attr}`);
+  if (!ytCss.includes(`html[${attr}]`)) fail(`youtube-cleanup.css missing html[${attr}] rules`);
+}
+if (!/chrome\.storage\.onChanged\.addListener/.test(ytContent)) fail('content-youtube.js must react to storage.onChanged');
+if (!/yt-navigate-start/.test(ytContent) || !/yt-navigate-finish/.test(ytContent)) {
+  fail('content-youtube.js must handle yt-navigate-start and yt-navigate-finish');
+}
+if (!/location\.replace\(/.test(ytContent)) fail('content-youtube.js Shorts redirect must use location.replace');
+const requiredYtSelectors = [
+  'ytd-browse[page-subtype="home"] ytd-rich-grid-renderer',
+  'ytd-feed-filter-chip-bar-renderer',
+  'ytd-watch-next-secondary-results-renderer',
+  '#related',
+  '.ytp-ce-element',
+  '.ytp-endscreen-content',
+  '.ytp-suggestion-set',
+  '.ytp-cards-teaser',
+  'ytd-rich-shelf-renderer[is-shorts]',
+  'ytd-reel-shelf-renderer',
+];
+for (const selector of requiredYtSelectors) {
+  if (!ytCss.includes(selector)) fail(`youtube-cleanup.css missing required selector ${selector}`);
+}
+const cssWithoutComments = ytCss.replace(/\/\*[\s\S]*?\*\//g, '');
+if (/\.ytp-(?:next|prev|play|pause|mute|volume|settings|fullscreen|progress-bar)[a-z-]*\b/.test(cssWithoutComments)) {
+  fail('youtube-cleanup.css must never hide player controls');
+}
+if (/ytd-rich-shelf-renderer(?!\[is-shorts\])/.test(cssWithoutComments)) {
+  fail('youtube-cleanup.css must not use a blanket ytd-rich-shelf-renderer rule');
+}
+if (!/levelsio\/superlevels/.test(ytCss) || !/MIT/.test(ytCss)) {
+  fail('YouTube cleanup selectors must credit levelsio/superlevels unhook.js (MIT)');
+}
+ok('YouTube cleanup stylesheet keyed off html attributes, required selectors present, player controls untouched');
+
+// Settings model defaults and normalization (new v2.4 keys all off by default)
+const settingsSrc = readFileSync(join(ext, 'lib', 'settings.js'), 'utf8');
+if (!ytContent.includes('settings') || !/youtubeHideShorts/.test(settingsSrc)) fail('settings model missing YouTube cleanup keys');
+const { DEFAULT_SETTINGS, AWAY_MODES, AWAY_DURATIONS, validCustomHours, awayMinutes } = await import(
+  pathToFileURL(join(ext, 'lib', 'settings.js')).href
+);
+for (const key of ['youtubeHideShorts', 'youtubeHideHome', 'youtubeHideRelated', 'youtubeHideEndScreens']) {
+  if (DEFAULT_SETTINGS[key] !== false) fail(`DEFAULT_SETTINGS.${key} must be false`);
+}
+if (DEFAULT_SETTINGS.awayMode !== 'off') fail('DEFAULT_SETTINGS.awayMode must be off');
+if (DEFAULT_SETTINGS.awayDuration !== 30) fail('DEFAULT_SETTINGS.awayDuration must be 30');
+if (DEFAULT_SETTINGS.awayCustomHours !== 1) fail('DEFAULT_SETTINGS.awayCustomHours must be 1');
+if (JSON.stringify(AWAY_MODES) !== JSON.stringify(['off', 'away', 'timer'])) fail('AWAY_MODES contract');
+if (JSON.stringify(AWAY_DURATIONS) !== JSON.stringify([15, 30, 60])) fail('AWAY_DURATIONS contract');
+if (validCustomHours(0.5) !== true || validCustomHours(12) !== true || validCustomHours(1.5) !== true) {
+  fail('validCustomHours must accept 0.5..12 in 0.5 steps');
+}
+for (const bad of [0, 0.25, 12.5, 1.3, NaN, Infinity, '1.25', null]) {
+  if (validCustomHours(bad) !== false) fail(`validCustomHours must reject ${String(bad)}`);
+}
+if (awayMinutes({ awayDuration: 'custom', awayCustomHours: 1.5 }) !== 90) fail('awayMinutes custom conversion');
+if (awayMinutes({ awayDuration: 15 }) !== 15) fail('awayMinutes preset conversion');
+// normalize via the public load/save API against a tiny storage mock
+const mockStore = { settings: undefined };
+globalThis.chrome = {
+  storage: {
+    local: {
+      async get() {
+        return { settings: mockStore.settings };
+      },
+      async set(obj) {
+        mockStore.settings = obj.settings;
+      },
+    },
+  },
+};
+const settingsMod = await import(pathToFileURL(join(ext, 'lib', 'settings.js')).href);
+const cleanDefaults = await settingsMod.saveSettings({});
+for (const key of Object.keys(DEFAULT_SETTINGS)) {
+  if (cleanDefaults[key] !== DEFAULT_SETTINGS[key]) fail(`saveSettings({}) default mismatch for ${key}`);
+}
+const rejected = await settingsMod.saveSettings({
+  youtubeHideShorts: 'yes',
+  youtubeHideHome: 1,
+  awayMode: 'sometimes',
+  awayDuration: 42,
+  awayCustomHours: 13,
+});
+for (const key of ['youtubeHideShorts', 'youtubeHideHome', 'youtubeHideRelated', 'youtubeHideEndScreens']) {
+  if (rejected[key] !== false) fail(`saveSettings invalid boolean fallback for ${key}`);
+}
+if (rejected.awayMode !== 'off') fail('saveSettings invalid awayMode fallback');
+if (rejected.awayDuration !== 30) fail('saveSettings invalid awayDuration fallback');
+if (rejected.awayCustomHours !== 1) fail('saveSettings invalid awayCustomHours fallback');
+const accepted = await settingsMod.saveSettings({
+  youtubeHideShorts: true,
+  youtubeHideRelated: true,
+  awayMode: 'timer',
+  awayDuration: 'custom',
+  awayCustomHours: 1.5,
+});
+if (accepted.youtubeHideShorts !== true || accepted.youtubeHideRelated !== true) fail('saveSettings keeps valid booleans');
+if (accepted.awayMode !== 'timer' || accepted.awayDuration !== 'custom' || accepted.awayCustomHours !== 1.5) {
+  fail('saveSettings keeps valid away values');
+}
+const loaded = await settingsMod.loadSettings();
+if (JSON.stringify(loaded) !== JSON.stringify(accepted)) fail('loadSettings returns the normalized saved settings');
+delete globalThis.chrome;
+ok('settings defaults (all v2.4 cleanup switches off, away mode off) and normalization validated');
 
 // 5. injected functions are self-contained (no module-scope references that
 //    would break after toString serialization) + the deliberately-inlined
@@ -278,6 +412,7 @@ const extFiles = {
   'lib/settings.js': readFileSync(join(ext, 'lib', 'settings.js'), 'utf8'),
   'lib/identify.js': readFileSync(join(ext, 'lib', 'identify.js'), 'utf8'),
   'offscreen.js': readFileSync(join(ext, 'offscreen.js'), 'utf8'),
+  'content-youtube.js': ytContent,
 };
 const MESSAGE_CONTRACT = {
   'mcp-speed-report': { send: ['lib/manager.js'], receive: ['background.js'] },
@@ -307,6 +442,8 @@ const MESSAGE_CONTRACT = {
   'mcp-identify-cancel': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-identify-history-delete': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-identify-history-clear': { send: ['popup.js'], receive: ['background.js'] },
+  'mcp-away-cancel': { send: ['popup.js'], receive: ['background.js'] },
+  'mcp-away-dismiss': { send: ['popup.js'], receive: ['background.js'] },
 };
 const messageSides = {};
 for (const [type, sides] of Object.entries(MESSAGE_CONTRACT)) {
@@ -338,10 +475,11 @@ for (const [f, src] of Object.entries(extFiles)) {
 const STORAGE_KEYS = {
   local: {
     speed: ['lib/speed.js'],
-    settings: ['lib/settings.js', 'popup.js'],
+    settings: ['lib/settings.js', 'popup.js', 'content-youtube.js'],
     songHistory: ['lib/identify.js'],
     auddKey: ['lib/identify.js'],
     identifyStatus: ['lib/identify.js'],
+    awayState: ['background.js', 'popup.js'],
   },
   session: {
     speedOverrides: ['background.js', 'lib/speed.js', 'popup.js'],

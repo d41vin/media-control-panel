@@ -313,6 +313,10 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
     ['identify-song', 'Alt+Shift+I'],
   ]);
   const onInstalledHandlers = [];
+  const onStartupHandlers = [];
+  const idleListeners = [];
+  const alarmListeners = [];
+  const alarms = new Map();
 
   const chrome = {
     action: {
@@ -353,6 +357,11 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
       onInstalled: {
         addListener(fn) {
           onInstalledHandlers.push(fn);
+        },
+      },
+      onStartup: {
+        addListener(fn) {
+          onStartupHandlers.push(fn);
         },
       },
       onMessage: {
@@ -399,6 +408,62 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
       },
       async closeDocument() {
         this._closed++;
+      },
+    },
+
+    idle: {
+      _state: 'active',
+      _detectionInterval: null,
+      async setDetectionInterval(seconds) {
+        this._detectionInterval = seconds;
+      },
+      async queryState(seconds) {
+        if (typeof seconds === 'number') this._detectionInterval = seconds;
+        return this._state;
+      },
+      onStateChanged: {
+        addListener(fn) {
+          idleListeners.push(fn);
+        },
+      },
+    },
+
+    alarms: {
+      _alarms: alarms,
+      create(name, info = {}) {
+        if (typeof name === 'object' && name) {
+          info = name;
+          name = '';
+        }
+        const alarmName = String(name ?? '');
+        const scheduledTime =
+          typeof info.when === 'number'
+            ? info.when
+            : Date.now() + (Number(info.delayInMinutes) || 0) * 60000;
+        alarms.set(alarmName, {
+          name: alarmName,
+          scheduledTime,
+          periodInMinutes: info.periodInMinutes,
+        });
+      },
+      async clear(name) {
+        return alarms.delete(String(name ?? ''));
+      },
+      async clearAll() {
+        alarms.clear();
+        return true;
+      },
+      async get(name) {
+        const a = alarms.get(String(name ?? ''));
+        return a ? { ...a } : undefined;
+      },
+      async getAll() {
+        return [...alarms.values()].map((a) => ({ ...a }));
+      },
+      onAlarm: {
+        addListener(fn) {
+          alarmListeners.push(fn);
+        },
       },
     },
 
@@ -775,6 +840,20 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
       },
       fireInstalled() {
         for (const fn of onInstalledHandlers) fn();
+      },
+      fireStartup() {
+        for (const fn of onStartupHandlers) fn();
+      },
+      fireIdle(state) {
+        chrome.idle._state = state;
+        for (const fn of idleListeners) fn(state);
+      },
+      fireAlarm(name) {
+        const alarm = alarms.get(name);
+        if (!alarm) return false;
+        alarms.delete(name);
+        for (const fn of alarmListeners) fn({ ...alarm });
+        return true;
       },
       badgeText() {
         const calls = chrome.action._calls.filter((c) => c.fn === 'setBadgeText');
