@@ -26,7 +26,7 @@
 import { pagePause, pageProbe, pageToggle } from './lib/page.js';
 import { adapterFor } from './lib/adapters.js';
 import { installSpeedManager } from './lib/manager.js';
-import { loadSettings } from './lib/settings.js';
+import { awayMinutes, loadSettings, saveSettings } from './lib/settings.js';
 import { makeSignature } from './lib/signature.js';
 import { recognize } from './lib/providers.js';
 import {
@@ -161,6 +161,268 @@ async function refreshSettings() {
   identifyService = s.identifyService === 'audd' ? 'audd' : 'shazam';
   if (!s.recentTabs) void chrome.storage.session.remove('recent').catch(() => {});
   if (badgeChanged) void updateBadge();
+  await queueAway(() => applyAwaySettings(s));
+}
+
+// --- away timer ---------------------------------------------------------------------
+//
+// The popup writes settings directly; this worker owns the countdown and the
+// single alarm. The countdown state lives under storage.local 'awayState' so a
+// suspended worker (and the open popup) can always read the same truth:
+//   awayState = { countdown: { mode: 'timer'|'away', endsAt } | null, notice }
+// No setTimeout is used for scheduling. A browser startup clears any saved
+// countdown (and turns the time-mode setting back off, since that mode is one
+// chosen countdown), while the "When I'm away" preference stays armed.
+
+const AWAY_ALARM = 'away-pause';
+const IDLE_DETECTION_SECONDS = 60;
+
+let awayMode = 'off';
+let awayDuration = 30;
+let awayCustomHours = 1;
+let awaySettingsLoaded = false;
+let awayState = { countdown: null, notice: false };
+let awayStateReady = null;
+let settingsReady = null;
+let awayChain = Promise.resolve();
+
+function normalizeAwayState(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const c = src.countdown;
+  const countdown =
+    c &&
+    typeof c === 'object' &&
+    (c.mode === 'timer' || c.mode === 'away') &&
+    typeof c.endsAt === 'number' &&
+    Number.isFinite(c.endsAt)
+      ? { mode: c.mode, endsAt: c.endsAt }
+      : null;
+  return { countdown, notice: src.notice === true };
+}
+
+function ensureAwayState() {
+  if (!awayStateReady) {
+    awayStateReady = (async () => {
+      try {
+        const stored = (await chrome.storage.local.get('awayState')).awayState;
+        awayState = normalizeAwayState(stored);
+      } catch {
+        awayState = { countdown: null, notice: false };
+      }
+    })().catch(() => {
+      awayStateReady = null; // retry on the next event
+    });
+  }
+  return awayStateReady;
+}
+
+async function writeAwayState() {
+  try {
+    await chrome.storage.local.set({ awayState });
+  } catch {
+    // storage unavailable: in-memory state still governs this worker life
+  }
+}
+
+function queueAway(fn) {
+  const run = awayChain.then(async () => {
+    await ensureAwayState();
+    return fn();
+  });
+  awayChain = run.catch(() => {});
+  return run;
+}
+
+function ensureSettingsLoaded() {
+  if (!settingsReady) {
+    settingsReady = refreshSettings().catch(() => {
+      settingsReady = null; // retry on the next event
+    });
+  }
+  return settingsReady;
+}
+
+async function clearAwayAlarm() {
+  try {
+    await chrome.alarms.clear(AWAY_ALARM);
+  } catch {
+    // alarms unavailable: nothing to clear
+  }
+}
+
+async function setAwayAlarm(endsAt) {
+  try {
+    await chrome.alarms.create(AWAY_ALARM, { when: endsAt });
+  } catch {
+    // alarms unavailable: the stored countdown still reflects intent
+  }
+}
+
+async function clearAwayCountdown() {
+  await clearAwayAlarm();
+  if (awayState.countdown) {
+    awayState = { ...awayState, countdown: null };
+    await writeAwayState();
+  }
+}
+
+async function startAwayCountdown(mode, delayMs) {
+  const endsAt = Date.now() + Math.max(0, delayMs);
+  awayState = { countdown: { mode, endsAt }, notice: false };
+  await writeAwayState();
+  await setAwayAlarm(endsAt);
+}
+
+async function setAwayIdleInterval() {
+  try {
+    await chrome.idle.setDetectionInterval(IDLE_DETECTION_SECONDS);
+  } catch {
+    // idle unavailable: nothing to configure
+  }
+}
+
+async function applyAwaySettings(s) {
+  const first = !awaySettingsLoaded;
+  const prev = { mode: awayMode, duration: awayDuration, custom: awayCustomHours };
+  awayMode = s.awayMode;
+  awayDuration = s.awayDuration;
+  awayCustomHours = s.awayCustomHours;
+  awaySettingsLoaded = true;
+  const modeChanged = !first && prev.mode !== awayMode;
+  const durationChanged =
+    !first && (prev.duration !== awayDuration || prev.custom !== awayCustomHours);
+  const effectiveMs = awayMinutes(s) * 60000;
+  const countdown = awayState.countdown;
+
+  if (awayMode === 'off') {
+    if (countdown) await clearAwayCountdown();
+    else if (first) await clearAwayAlarm();
+    return;
+  }
+
+  if (awayMode === 'away') {
+    if (countdown?.mode === 'timer' || (modeChanged && prev.mode === 'timer')) {
+      await clearAwayCountdown();
+    } else if (countdown && durationChanged) {
+      // a new duration restarts a running away countdown from now
+      await startAwayCountdown(
+        'away',
+        Math.max(0, effectiveMs - IDLE_DETECTION_SECONDS * 1000),
+      );
+      await setAwayIdleInterval();
+      return;
+    } else if (countdown && first) {
+      // worker restart while an away countdown was already running: re-arm the
+      // same end time (not a stale past time, which startup clears) rather
+      // than extending or clearing it
+      if (countdown.endsAt > Date.now()) await setAwayAlarm(countdown.endsAt);
+    }
+    await setAwayIdleInterval();
+    return;
+  }
+
+  // awayMode === 'timer'
+  if (countdown?.mode === 'away' || modeChanged || durationChanged || !countdown) {
+    await startAwayCountdown('timer', effectiveMs);
+  } else if (first) {
+    if (countdown.endsAt > Date.now()) await setAwayAlarm(countdown.endsAt);
+  }
+}
+
+async function pauseAndNoticeAway() {
+  await clearAwayCountdown();
+  await pauseAllTabs();
+  awayState = { ...awayState, notice: true };
+  await writeAwayState();
+}
+
+async function handleIdleState(state) {
+  await ensureSettingsLoaded();
+  await queueAway(async () => {
+    if (awayMode !== 'away') return;
+    if (state === 'locked') {
+      await pauseAndNoticeAway();
+      return;
+    }
+    if (state === 'idle') {
+      const restMs = Math.max(
+        0,
+        awayMinutes({ awayDuration, awayCustomHours }) * 60000 - IDLE_DETECTION_SECONDS * 1000,
+      );
+      await startAwayCountdown('away', restMs);
+      return;
+    }
+    if (state === 'active') await clearAwayCountdown();
+  });
+}
+
+async function handleAwayAlarm() {
+  await ensureSettingsLoaded();
+  await queueAway(async () => {
+    const countdown = awayState.countdown;
+    if (!countdown) return; // stale alarm
+    if (
+      (countdown.mode === 'timer' && awayMode !== 'timer') ||
+      (countdown.mode === 'away' && awayMode !== 'away')
+    ) {
+      await clearAwayCountdown();
+      return;
+    }
+    awayState = { ...awayState, countdown: null };
+    await writeAwayState();
+    await clearAwayAlarm();
+    await pauseAllTabs();
+    if (countdown.mode === 'away') {
+      awayState = { ...awayState, notice: true };
+      await writeAwayState();
+    } else {
+      const s = await loadSettings();
+      if (s.awayMode === 'timer') {
+        awayMode = 'off';
+        await saveSettings({ ...s, awayMode: 'off' });
+      }
+    }
+  });
+}
+
+async function handleAwayCancel() {
+  await queueAway(async () => {
+    const hadCountdown = !!awayState.countdown;
+    await clearAwayCountdown();
+    if (hadCountdown && awayMode === 'timer') {
+      const s = await loadSettings();
+      if (s.awayMode === 'timer') {
+        awayMode = 'off';
+        await saveSettings({ ...s, awayMode: 'off' });
+      }
+    }
+  });
+}
+
+async function handleAwayDismiss() {
+  await queueAway(async () => {
+    if (!awayState.notice) return;
+    awayState = { ...awayState, notice: false };
+    await writeAwayState();
+  });
+}
+
+// A browser startup never resumes a stale countdown: clear the alarm/state and
+// turn the one-shot time mode back off. The persistent away-mode preference
+// stays set for the next idle period.
+async function handleBrowserStartup() {
+  await queueAway(async () => {
+    await clearAwayAlarm();
+    if (awayState.countdown) {
+      awayState = { ...awayState, countdown: null };
+      await writeAwayState();
+    }
+    const s = await loadSettings();
+    if (s.awayMode === 'timer') {
+      awayMode = 'off';
+      await saveSettings({ ...s, awayMode: 'off' });
+    }
+  });
 }
 
 // --- speed policy -----------------------------------------------------------------
@@ -1379,6 +1641,7 @@ async function routeMessage(msg, sender) {
   // policy commands and reports never race the startup state load
   if (msg.type.startsWith('mcp-speed-')) await ensureSpeedState();
   if (msg.type.startsWith('mcp-boost-')) await ensureBoostState();
+  if (msg.type.startsWith('mcp-away-')) await ensureSettingsLoaded();
   switch (msg.type) {
     // --- from page managers --------------------------------------------------
     case 'mcp-speed-report': {
@@ -1668,6 +1931,16 @@ async function routeMessage(msg, sender) {
       return;
     }
 
+    // --- away timer: from the popup ------------------------------------------------
+    case 'mcp-away-cancel': {
+      await handleAwayCancel();
+      return;
+    }
+    case 'mcp-away-dismiss': {
+      await handleAwayDismiss();
+      return;
+    }
+
     // --- identification: from the popup ------------------------------------------
     case 'mcp-identify-start': {
       if (typeof msg.tabId !== 'number') return;
@@ -1867,8 +2140,21 @@ chrome.runtime.onInstalled.addListener(() => {
   // light chip, burgundy digit: readable on both toolbar themes
   void chrome.action.setBadgeBackgroundColor({ color: '#f4f4f5' });
   void chrome.action.setBadgeTextColor({ color: '#8a1f41' });
-  void refreshSettings();
+  void ensureSettingsLoaded();
   void ensureSpeedState().then(() => requestSpeedEverywhere());
+});
+
+chrome.idle.onStateChanged.addListener((state) => {
+  void handleIdleState(state);
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm?.name !== AWAY_ALARM) return;
+  void handleAwayAlarm();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void handleBrowserStartup();
 });
 
 // initial state after every worker start — the speed re-sync is what makes
@@ -1876,7 +2162,7 @@ chrome.runtime.onInstalled.addListener(() => {
 // the boost reconciliation makes a vanished offscreen document converge on
 // truthful (cleared) state
 void (async () => {
-  await refreshSettings();
+  await ensureSettingsLoaded();
   await ensureSpeedState();
   await ensureBoostState();
   await ensureIdentifyState();
@@ -1896,28 +2182,37 @@ void (async () => {
 
 // --- keyboard commands ------------------------------------------------------------
 
+/**
+ * Pause every tab that could be playing: sounding now, or media tabs from this
+ * session (muted playback isn't audible but still needs pausing). pagePause
+ * no-ops on tabs with nothing playing. Shared by the pause-all command and the
+ * away timer's pause paths — pause only, never mute, close or auto-resume.
+ */
+async function pauseAllTabs() {
+  const [audible, stored] = await Promise.all([
+    chrome.tabs.query({ audible: true }),
+    chrome.storage.session.get('recent').catch(() => ({})),
+  ]);
+  const ids = new Set(audible.map((t) => t.id).filter((id) => id !== undefined));
+  if (Array.isArray(stored.recent)) {
+    for (const id of stored.recent) if (typeof id === 'number') ids.add(id);
+  }
+  await Promise.allSettled(
+    [...ids].map((tabId) =>
+      chrome.scripting
+        .executeScript({ target: { tabId, allFrames: true }, func: pagePause })
+        .catch(() => {}),
+    ),
+  );
+}
+
 chrome.commands.onCommand.addListener((command) => {
   void handleCommand(command);
 });
 
 async function handleCommand(command) {
   if (command === 'pause-all') {
-    // every tab that could be playing: sounding now, or media tabs from this
-    // session (muted playback isn't audible but still needs pausing);
-    // pagePause no-ops on tabs with nothing playing
-    const [audible, stored] = await Promise.all([
-      chrome.tabs.query({ audible: true }),
-      chrome.storage.session.get('recent').catch(() => ({})),
-    ]);
-    const ids = new Set(audible.map((t) => t.id).filter((id) => id !== undefined));
-    if (Array.isArray(stored.recent)) {
-      for (const id of stored.recent) if (typeof id === 'number') ids.add(id);
-    }
-    for (const tabId of ids) {
-      chrome.scripting
-        .executeScript({ target: { tabId, allFrames: true }, func: pagePause })
-        .catch(() => {});
-    }
+    await pauseAllTabs();
     return;
   }
 

@@ -103,6 +103,30 @@ svg { display: block; flex: none; }
 .nav-label { font-size: 12px; font-weight: 510; color: var(--muted); white-space: nowrap; }
 .speedbar-note { margin-left: -4px; font-size: 11px; font-weight: 510; color: var(--accent-text); white-space: nowrap; }
 
+/* thin away-timer status row under the command bar */
+.away-row {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 20px;
+  padding: 0 var(--gutter) 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.away-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.away-sep { color: var(--faint); }
+.away-action {
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--accent-text);
+  font: inherit;
+  font-weight: 510;
+}
+.away-action:hover { text-decoration: underline; text-underline-offset: 2px; }
+.away-action:focus-visible { outline-offset: 0; border-radius: 2px; }
+
 /* --- steppers: one bordered group, reset sits outside it ------------------ */
 .stepper {
   display: flex;
@@ -180,6 +204,7 @@ svg { display: block; flex: none; }
 .setting { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 12px; }
 .setting + .setting { border-top: 1px solid var(--hairline); }
 .setting-stack { flex-direction: column; align-items: stretch; gap: 8px; }
+.setting-stack .segmented { align-self: flex-start; max-width: 100%; }
 .setting-text label, .setting-text .setting-label { font-size: 13px; font-weight: 510; cursor: pointer; }
 .setting-text .setting-label { cursor: default; }
 .setting-text p { margin: 2px 0 0; font-size: 11px; color: var(--muted); }
@@ -197,7 +222,7 @@ svg { display: block; flex: none; }
 .setting-text p.error { color: var(--danger); }
 .key-row { display: flex; align-items: center; gap: 6px; }
 .key-saved { font-size: 11px; font-weight: 510; color: var(--accent-text); }
-.key-input {
+.key-input, .hours-input {
   flex: 1 1 auto;
   min-width: 0;
   height: 26px;
@@ -209,6 +234,14 @@ svg { display: block; flex: none; }
   font: inherit;
   font-size: 12px;
 }
+.hours-input {
+  flex: none;
+  width: 64px;
+  padding: 0 6px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.unit { font-size: 11px; color: var(--muted); }
 .link-btn {
   display: inline;
   padding: 0;

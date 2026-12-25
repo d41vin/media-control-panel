@@ -26,7 +26,15 @@ import {
   pagePiP,
 } from './lib/page.js';
 import { adapterFor } from './lib/adapters.js';
-import { DEFAULT_SETTINGS, THEMES, loadSettings, saveSettings } from './lib/settings.js';
+import {
+  AWAY_CUSTOM_HOURS_MAX,
+  AWAY_CUSTOM_HOURS_MIN,
+  AWAY_CUSTOM_HOURS_STEP,
+  DEFAULT_SETTINGS,
+  THEMES,
+  loadSettings,
+  saveSettings,
+} from './lib/settings.js';
 import {
   AUDD_KEY,
   HISTORY_KEY,
@@ -105,8 +113,19 @@ const settingInputs = {
   autoPauseOnOpen: document.getElementById('set-autopause'),
   badge: document.getElementById('set-badge'),
   recentTabs: document.getElementById('set-recent'),
+  youtubeHideShorts: document.getElementById('set-yt-shorts'),
+  youtubeHideHome: document.getElementById('set-yt-home'),
+  youtubeHideRelated: document.getElementById('set-yt-related'),
+  youtubeHideEndScreens: document.getElementById('set-yt-end'),
 };
 const themeButtons = [...document.querySelectorAll('[data-theme-value]')];
+const awayRow = document.getElementById('away-row');
+const awayText = document.getElementById('away-text');
+const awayAction = document.getElementById('away-action');
+const awayModeButtons = [...document.querySelectorAll('[data-away-mode-value]')];
+const awayDurationButtons = [...document.querySelectorAll('[data-away-duration-value]')];
+const awayCustomRow = document.getElementById('set-away-custom-row');
+const awayCustomHours = document.getElementById('set-away-custom-hours');
 const gspeedValue = document.getElementById('gspeed-value');
 const gspeedDec = document.getElementById('gspeed-dec');
 const gspeedInc = document.getElementById('gspeed-inc');
@@ -155,6 +174,8 @@ function icon(name) {
 const rows = new Map();
 let pinnedTabId = null;
 let settings = { ...DEFAULT_SETTINGS };
+/** Mirror of storage.local 'awayState': a running countdown or one away notice. */
+let awayState = { countdown: null, notice: false };
 /** Which view is visible: 'media' | 'songs' | 'settings' (one at a time). */
 let currentView = 'media';
 
@@ -2735,6 +2756,81 @@ function renderSettings() {
   identifyStatusEl.textContent = status.text;
   identifyStatusEl.classList.toggle('error', status.error);
   renderCommandShortcuts();
+  renderAwaySettings();
+}
+
+function fmtClock(ms) {
+  return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+
+function renderAwaySettings() {
+  for (const btn of awayModeButtons) {
+    btn.setAttribute('aria-checked', String(btn.dataset.awayModeValue === settings.awayMode));
+  }
+  for (const btn of awayDurationButtons) {
+    const value = btn.dataset.awayDurationValue;
+    const selected =
+      value === 'custom' ? settings.awayDuration === 'custom' : Number(value) === settings.awayDuration;
+    btn.setAttribute('aria-checked', String(selected));
+  }
+  const custom = settings.awayDuration === 'custom';
+  setHidden(awayCustomRow, !custom);
+  if (custom) setInputValue(awayCustomHours, settings.awayCustomHours);
+}
+
+function normalizeAwayState(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const c = src.countdown;
+  return {
+    countdown:
+      c &&
+      typeof c === 'object' &&
+      (c.mode === 'timer' || c.mode === 'away') &&
+      typeof c.endsAt === 'number' &&
+      Number.isFinite(c.endsAt)
+        ? { mode: c.mode, endsAt: c.endsAt }
+        : null,
+    notice: src.notice === true,
+  };
+}
+
+function renderAwayRow() {
+  const countdown = awayState.countdown;
+  if (countdown) {
+    setHidden(awayRow, false);
+    setText(awayText, `Pausing at ${fmtClock(countdown.endsAt)}`);
+    setText(awayAction, 'Cancel');
+    awayAction.setAttribute('aria-label', 'Cancel away timer');
+  } else if (awayState.notice) {
+    setHidden(awayRow, false);
+    setText(awayText, 'Paused while you were away');
+    setText(awayAction, 'Dismiss');
+    awayAction.setAttribute('aria-label', 'Dismiss away notice');
+  } else {
+    setHidden(awayRow, true);
+    setText(awayText, '');
+    setText(awayAction, '');
+  }
+}
+
+function commitAwayCustomHours() {
+  const raw = awayCustomHours.value.trim();
+  if (raw === '') {
+    setInputValue(awayCustomHours, settings.awayCustomHours);
+    return;
+  }
+  let n = Number(raw);
+  if (!Number.isFinite(n)) {
+    setInputValue(awayCustomHours, settings.awayCustomHours);
+    return;
+  }
+  n = Math.min(AWAY_CUSTOM_HOURS_MAX, Math.max(AWAY_CUSTOM_HOURS_MIN, n));
+  n = Math.round(n / AWAY_CUSTOM_HOURS_STEP) * AWAY_CUSTOM_HOURS_STEP;
+  n = Number(n.toFixed(2));
+  setInputValue(awayCustomHours, n);
+  if (n === settings.awayCustomHours) return;
+  settings = { ...settings, awayCustomHours: n };
+  void changeSetting('awayCustomHours', n);
 }
 
 function showAuddSaved() {
@@ -3095,7 +3191,7 @@ async function init() {
     chrome.storage.session
       .get(['target', 'recent', 'speedOverrides', 'boosts', IDENTIFY_KEY, SHORTCUT_KEY])
       .catch(() => ({})),
-    chrome.storage.local.get([HISTORY_KEY, AUDD_KEY, STATUS_KEY]).catch(() => ({})),
+    chrome.storage.local.get([HISTORY_KEY, AUDD_KEY, STATUS_KEY, 'awayState']).catch(() => ({})),
   ]);
   const shortcutAt = Number(stored[SHORTCUT_KEY]);
   const shortcutRecent =
@@ -3105,11 +3201,14 @@ async function init() {
   settings = await loadSettings();
   applyTheme(settings.theme);
   renderTheme();
+  renderAwaySettings();
   globalSpeed = await loadGlobalSpeed();
   identifyStates = new Map(Object.entries(stored.identify ?? {}).map(([k, v]) => [Number(k), v]));
   songHistory = Array.isArray(local[HISTORY_KEY]) ? local[HISTORY_KEY] : [];
   auddKeySaved = typeof local[AUDD_KEY] === 'string' && !!local[AUDD_KEY];
   identifyStatus = local[STATUS_KEY] ?? null;
+  awayState = normalizeAwayState(local.awayState);
+  renderAwayRow();
   overrides = new Map(
     Object.entries(
       stored.speedOverrides && typeof stored.speedOverrides === 'object' ? stored.speedOverrides : {},
@@ -3132,6 +3231,40 @@ async function init() {
     input.checked = settings[key];
     input.addEventListener('change', () => void changeSetting(key, input.checked));
   }
+  for (const btn of awayModeButtons) {
+    btn.addEventListener('click', () => {
+      const value = btn.dataset.awayModeValue;
+      if (settings.awayMode === value) return;
+      settings = { ...settings, awayMode: value };
+      renderAwaySettings();
+      void changeSetting('awayMode', value);
+    });
+  }
+  for (const btn of awayDurationButtons) {
+    btn.addEventListener('click', () => {
+      const raw = btn.dataset.awayDurationValue;
+      const value = raw === 'custom' ? 'custom' : Number(raw);
+      if (settings.awayDuration === value) return;
+      settings = { ...settings, awayDuration: value };
+      renderAwaySettings();
+      void changeSetting('awayDuration', value);
+    });
+  }
+  awayCustomHours.addEventListener('change', commitAwayCustomHours);
+  awayCustomHours.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    commitAwayCustomHours();
+  });
+  awayAction.addEventListener('click', () => {
+    const type = awayState.countdown
+      ? 'mcp-away-cancel'
+      : awayState.notice
+        ? 'mcp-away-dismiss'
+        : null;
+    if (!type) return;
+    void chrome.runtime.sendMessage({ type }).catch(() => {});
+  });
   for (const btn of themeButtons) {
     btn.addEventListener('click', () => {
       const theme = btn.dataset.themeValue;
@@ -3236,8 +3369,13 @@ async function init() {
         applyTheme(s.theme);
         renderTheme();
         for (const [key, input] of Object.entries(settingInputs)) input.checked = s[key];
+        renderAwaySettings();
         if (currentView === 'settings') renderSettings();
       });
+    }
+    if (area === 'local' && changes.awayState) {
+      awayState = normalizeAwayState(changes.awayState.newValue);
+      renderAwayRow();
     }
     if (area === 'local' && changes.speed) {
       // while our own serialized writes are in flight, an event carrying an

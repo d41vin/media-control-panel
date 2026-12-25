@@ -1,0 +1,56 @@
+/* YouTube cleanup — static rules keyed off attributes set on <html> by
+   content-youtube.js. Selectors based on levelsio/superlevels unhook.js (MIT),
+   verified and extended against live YouTube. Never hide player controls:
+   .ytp-next-button / .ytp-prev-button are outside these rules.
+
+   Rules per switch:
+   - Hide Shorts: Shorts shelves, sidebar and mini-sidebar entries, Shorts in
+     search and subscriptions, and channel Shorts tabs. The content script also
+     rewrites /shorts/ID to /watch?v=ID.
+   - Hide home feed: home recommendations and category chips only; scoped to
+     page-subtype="home" so search and subscriptions stay.
+   - Hide related videos: the related recommendations container and its
+     renderer only — the playlist panel, live chat and description are siblings
+     elsewhere in #secondary-inner / the watch page and stay visible.
+   - Hide end screens: end-of-video cards, suggestion grid and card teasers. */
+
+/* --- Hide Shorts ----------------------------------------------------------------- */
+html[data-mcp-hide-shorts] ytd-rich-shelf-renderer[is-shorts],
+html[data-mcp-hide-shorts] ytd-reel-shelf-renderer,
+html[data-mcp-hide-shorts] grid-shelf-view-model:has(a[href^="/shorts/"]),
+html[data-mcp-hide-shorts] ytm-shorts-lockup-view-model,
+html[data-mcp-hide-shorts] ytm-shorts-lockup-view-model-v2,
+html[data-mcp-hide-shorts] ytd-guide-entry-renderer:has(a[href="/shorts/"]),
+html[data-mcp-hide-shorts] ytd-guide-entry-renderer:has(a[href="/shorts"]),
+html[data-mcp-hide-shorts] ytd-guide-entry-renderer:has(a[title="Shorts"]),
+html[data-mcp-hide-shorts] ytd-mini-guide-entry-renderer:has(a[href="/shorts/"]),
+html[data-mcp-hide-shorts] ytd-mini-guide-entry-renderer:has(a[aria-label="Shorts"]),
+html[data-mcp-hide-shorts] ytd-rich-item-renderer:has(a[href^="/shorts/"]),
+html[data-mcp-hide-shorts] ytd-video-renderer:has(a[href^="/shorts/"]),
+html[data-mcp-hide-shorts] ytd-grid-video-renderer:has(a[href^="/shorts/"]),
+html[data-mcp-hide-shorts] yt-lockup-view-model:has(a[href^="/shorts/"]),
+html[data-mcp-hide-shorts] yt-tab-shape[tab-title="Shorts"],
+html[data-mcp-hide-shorts] tp-yt-paper-tab[aria-label="Shorts"],
+html[data-mcp-hide-shorts] ytd-tab-renderer:has([title="Shorts"]) {
+  display: none !important;
+}
+
+/* --- Hide home feed -------------------------------------------------------------- */
+html[data-mcp-hide-home] ytd-browse[page-subtype="home"] ytd-rich-grid-renderer,
+html[data-mcp-hide-home] ytd-browse[page-subtype="home"] ytd-feed-filter-chip-bar-renderer {
+  display: none !important;
+}
+
+/* --- Hide related videos --------------------------------------------------------- */
+html[data-mcp-hide-related] #related,
+html[data-mcp-hide-related] ytd-watch-next-secondary-results-renderer {
+  display: none !important;
+}
+
+/* --- Hide end screens ------------------------------------------------------------ */
+html[data-mcp-hide-end-screens] .ytp-ce-element,
+html[data-mcp-hide-end-screens] .ytp-endscreen-content,
+html[data-mcp-hide-end-screens] .ytp-suggestion-set,
+html[data-mcp-hide-end-screens] .ytp-cards-teaser {
+  display: none !important;
+}

@@ -14,10 +14,47 @@ export const DEFAULT_SETTINGS = Object.freeze({
   theme: 'system',
   // song-identification service (the AudD key lives on its own storage key)
   identifyService: 'shazam',
+  // YouTube cleanup switches (all off by default)
+  youtubeHideShorts: false,
+  youtubeHideHome: false,
+  youtubeHideRelated: false,
+  youtubeHideEndScreens: false,
+  // away timer (off by default): mode, preset minutes or 'custom', custom hours
+  awayMode: 'off',
+  awayDuration: 30,
+  awayCustomHours: 1,
 });
 
 export const THEMES = ['system', 'light', 'dark'];
 export const IDENTIFY_SERVICES = ['shazam', 'audd'];
+export const AWAY_MODES = ['off', 'away', 'timer'];
+export const AWAY_DURATIONS = [15, 30, 60];
+export const AWAY_CUSTOM_HOURS_MIN = 0.5;
+export const AWAY_CUSTOM_HOURS_MAX = 12;
+export const AWAY_CUSTOM_HOURS_STEP = 0.5;
+
+/** Custom hours must be 0.5–12 in 0.5-hour steps. */
+export function validCustomHours(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return false;
+  if (typeof value === 'string' && value.trim() === '') return false;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return false;
+  if (n < AWAY_CUSTOM_HOURS_MIN || n > AWAY_CUSTOM_HOURS_MAX) return false;
+  const steps = n / AWAY_CUSTOM_HOURS_STEP;
+  return Math.abs(steps - Math.round(steps)) < 1e-9;
+}
+
+/** Effective away duration in minutes for a settings object. */
+export function awayMinutes(raw) {
+  const src = raw && typeof raw === 'object' ? raw : DEFAULT_SETTINGS;
+  if (src.awayDuration === 'custom') {
+    return validCustomHours(src.awayCustomHours)
+      ? Number(src.awayCustomHours) * 60
+      : DEFAULT_SETTINGS.awayCustomHours * 60;
+  }
+  const dur = Number(src.awayDuration);
+  return AWAY_DURATIONS.includes(dur) ? dur : DEFAULT_SETTINGS.awayDuration;
+}
 
 function normalize(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
@@ -29,6 +66,13 @@ function normalize(raw) {
   out.identifyService = IDENTIFY_SERVICES.includes(src.identifyService)
     ? src.identifyService
     : DEFAULT_SETTINGS.identifyService;
+  out.awayMode = AWAY_MODES.includes(src.awayMode) ? src.awayMode : DEFAULT_SETTINGS.awayMode;
+  if (src.awayDuration === 'custom') out.awayDuration = 'custom';
+  else if (AWAY_DURATIONS.includes(Number(src.awayDuration))) out.awayDuration = Number(src.awayDuration);
+  else out.awayDuration = DEFAULT_SETTINGS.awayDuration;
+  out.awayCustomHours = validCustomHours(src.awayCustomHours)
+    ? Number(src.awayCustomHours)
+    : DEFAULT_SETTINGS.awayCustomHours;
   return out;
 }
 

@@ -1,15 +1,23 @@
 {
   "manifest_version": 3,
   "name": "Media Control Panel",
-  "version": "2.3.1",
-  "description": "Every tab playing media in one popup — play, pause, seek, volume, global and per-page speed, tab boost, mute, and song identification.",
+  "version": "2.4.0",
+  "description": "Every tab playing media in one popup — play, pause, seek, volume, global and per-page speed, tab boost, mute, song identification, YouTube cleanup and an away timer.",
   "minimum_chrome_version": "123",
-  "permissions": ["scripting", "storage", "activeTab", "tabCapture", "offscreen", "webNavigation"],
+  "permissions": ["scripting", "storage", "activeTab", "tabCapture", "offscreen", "webNavigation", "idle", "alarms"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": ["*://www.youtube.com/*"],
+      "js": ["content-youtube.js"],
+      "css": ["youtube-cleanup.css"],
+      "run_at": "document_start"
+    }
+  ],
   "action": {
     "default_title": "Media Control",
     "default_popup": "popup.html",
