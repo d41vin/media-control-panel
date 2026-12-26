@@ -2,21 +2,19 @@
 
 How to test every feature by hand and what to expect. Automated scripts cover
 only their stated assertions; this human pass checks real Chrome, real sites,
-browser-owned UI and **actual audibility**. Through v2.4 the static checks and
-mock harness cover the new defaults/settings/away-timer state machine
-(`npm test` and `npm run harness` pass; background-mock PASS 151; popup v2.4
-settings/away row checks pass), and `npm run youtube-check` was executed on
-headed Chrome 159.0.8154.113 (signed out, fresh profile): 29/29 real-site
-checks passed with 4 explicit SKIPs (`.ytp-ce-element` absent on the tested
-video, mounted `ytd-live-chat-frame` not present signed out, signed-in checks,
-and the existing playlist no-Previous setup limitation). That covers the four
-cleanup switches on live YouTube plus playlist Next/Previous with cleanup on;
-see README's verification table and selector notes. The remaining manual checks
-below (including **actual audibility**, signed-in YouTube sidebar/Subscriptions,
-headed E2E/capture and Edge) remain **unexecuted** in v2.4. E2E, shots and
-serve-check were not rerun in v2.4; v2.3.1 historical results are retained in
-README. Chrome is the primary target; Edge is optional (`MCP_BROWSER=edge`)
-and currently unverified.
+browser-owned UI and **actual audibility**. Through v2.5 the static checks,
+mock harness and E2E cover the new pause hold/rollback, card sizing, loop
+button + injected guard, song notes, away-settings helper/duration and the
+deterministic broken-art harness fix; verification results for the current
+release are recorded in README's verification table. A headed real-YouTube
+v2.5 pass (Chrome 159.0.8154.113, signed out) observed instant pause staying
+paused 350 ms later while `tab.audible` was still true, a full 19 s replay loop,
+playlist Next clearing our loop with the popup closed, and the Loop button
+disabled during a served ad. The remaining manual checks below (including
+**actual audibility**, real-YouTube mid-roll loop suspend/restore, signed-in
+YouTube sidebar/Subscriptions, headed E2E/capture and Edge) remain manual.
+Chrome is the primary target; Edge is optional (`MCP_BROWSER=edge`) and
+currently unverified.
 
 **Setup:** `chrome://extensions` → Developer mode → **Load unpacked** → select
 `extension/`. After every code update click **Reload** on the extension card
@@ -28,10 +26,13 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 |---|---|---|---|
 | 0 | Install | Load unpacked; click the **puzzle piece** in the toolbar | "Media Control" listed → **pin it**; icon visible on dark *and* light toolbars |
 | 1 | Detection | Open YouTube, play any video; click the toolbar icon | One card: artwork/favicon, video title, `YOUTUBE.COM`, equalizer badge + pause icon |
-| 2 | Card anatomy | Look at a card | Art + title + source on top, seek bar with times, controls row below — **no details chevron anywhere** |
+| 2 | Card anatomy | Look at a card | 44 px art + title + source on top, 44 px play button (20 px glyph), seek bar with times, controls row below — **no details chevron anywhere** |
+| 2b | Card sizing | Compare card art/play with match card and history | Card art and play are 44 px (play radius 8 px, glyph 20 px); favicon stays a centred 20 px image; title/site stay vertically centred; match art stays 56 px and history art 32 px |
 | 3 | Artwork | Open a site that sets mediaSession artwork (e.g. YouTube) | Card art shows the media artwork; sites without it fall back to favicon, then letter tile |
-| 4 | Playing state | Pause the video in the tab; reopen the popup | Card shows play icon, no equalizer, lighter title; sorts below playing cards |
-| 5 | Card play/pause | Click the card's play/pause button | The tab's video starts/stops; card icon flips |
+| 4 | Playing state | Pause the video in the tab; reopen the popup | Card shows play icon, no equalizer, lighter title; sorts below playing cards when the popup reopens |
+| 5 | Card play/pause | Click the card's play/pause button | The tab's video starts/stops; icon, equalizer, `.paused` and `Pause all` state flip on click with no spinner; the card does not jump |
+| 5b | Instant pause with lagging audible | Play a YouTube video, click pause, and watch the card in the same second | Icon flips to Play, equalizer hides, `.paused` applies and Pause all disables immediately despite Chrome's lagging `tab.audible`; after 3 s the row re-reads truth once. A later external resume flips it back at once; a failed command rolls back |
+| 5c | Stable card order | With two playing cards, play/pause and Alt+solo them | Cards stay where they are; order changes only when the popup opens, tabs appear/disappear, or pin changes |
 | 6 | Exclusive playback | Two tabs playing → `Alt+click` play on one card | The clicked tab plays, the other pauses; nothing changes if the clicked card has no playable media |
 | 7 | Seek / duration boundaries | Drag the position slider on finite loaded media; then test media whose duration is still unknown and a LIVE stream, including focused-card arrow keys | Loaded finite media jumps and matches the page player. Unknown duration shows `—` with seek, ±10 s and keyboard seeking truthfully disabled until finite metadata arrives (never falsely labelled LIVE). Actual LIVE (`duration === Infinity`) shows the red LIVE tag and disables the same seek controls |
 | 8 | ±10 s | Click `−10S` / `+10S` | Page skips 10 s back/forward |
@@ -47,6 +48,11 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 | 13 | Close tab | Menu → `Close tab` | Tab closes; card disappears; badge updates |
 | 14 | PiP | Click `PIP` on a video card | Floating video window; button accent while active; click again to return. No PiP button on audio-only cards |
 | 15 | Track adapters | Manually open a playable YouTube / Spotify / SoundCloud queue; click Next, then Previous | Each click must change the actual track identity and then return it—not merely click. Card title, artwork and position/duration must refresh to the new track; Previous/Next availability must follow the site's exposed state. On YouTube's first playlist video, hidden/aria-disabled/disabled Previous makes the popup's Previous disabled. Spotify/SoundCloud live behavior is **manual/unverified**; mock mappings are not live proof |
+| 15b | Loop button | Look at the controls row on a finite video/audio card | 28 px loop icon button directly after the speed group and before mute, `aria-label="Loop"`, `aria-pressed`, burgundy `.on` when active; row does not wrap when reset + boost + PiP are all showing; disabled on live streams and when there is no element |
+| 15c | Loop replay | Turn Loop on for a normal video (e.g. YouTube) and let it reach the end | The same video replays from the start; turning Loop off stops looping at the next end |
+| 15d | Loop track ownership | With Loop on, switch to another video or playlist track; also turn on YouTube's own right-click Loop without our button | Our loop turns off on the new track even with the popup closed; a loop set by the page itself shows on our button and is never automatically turned off |
+| 15e | Loop and ads | With Loop on, let a pre-roll or mid-roll ad appear | The ad plays once (not looped); our loop is suspended during `.ad-showing` and restored when the video returns; the Loop button is disabled while the ad shows |
+| 15f | Loop URL scope | On a non-YouTube SPA/media page, turn Loop on and change the URL/track; also set `video.loop = true` directly in the page console | Our loop (if enabled by the button) turns off on the URL change; a page-set loop stays untouched |
 | 16 | Tab mute | Click the speaker icon in the card's controls row | Tab silenced **without pausing**; struck-speaker badge appears; hold for 3+ s - it stays muted, the icon stays struck (accent), and the tab strip agrees. Unmute restores . The popover's `TAB AUDIO` row shows and toggles the same state |
 | 16b | Boosted tab mute | Boost a tab, then click its card speaker (and the popover's `TAB AUDIO` row) | The boosted audio goes silent and the icon stays muted (no quick flip back, even if Chrome reverts the browser tab mute). Unmute restores the boost at the same gain. A second, unboosted tab mutes through the browser as usual |
 | 17 | Mute all / Unmute all | Two tabs playing, one boosted → `MUTE ALL` | Both tabs silenced (the boosted one through its capture chain); the label flips to `UNMUTE ALL` right away; click restores. The players' own mute state is untouched |
@@ -143,9 +149,12 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 | 66 | Idle / Listen row | Current tab silent, open Songs | One `Identify this tab` card with the tab title and Listen button (no idle row stacked above results); clicking Listen starts listening |
 | 67 | Match card | Identify a well-known song | Burgundy card with 56 px artwork, 15 px/590 title, 12 px muted artist, 11 px muted album; row 1 Copy (primary) + Listen again; row 2 equal-width plain-text YouTube, Spotify, Apple Music, plus Shazam only when a link was returned. No brand artwork |
 | 68 | History | Identify two different songs | One rounded container with hairline dividers: artwork, title, artist, 11 px muted `time · site` (today shows time, yesterday `Yesterday`, older `Dec 14` plus year if different), ⋯. Footer shows song count left and borderless Clear all right |
-| 69 | Row actions | Expand a history row | 3-column grid of equal plain-text buttons: Copy `Artist – Title`, YouTube, Spotify, Apple Music, Shazam (when returned), Source (reopens the page; YouTube adds `t=`); Delete below, right-aligned in danger red |
-| 70 | Dedupe | Identify the same song twice in the same tab within 10 min | The existing entry updates (no duplicate row) |
-| 71 | Search / Export | Type in the search field; run Export CSV, JSON and Copy as text | The list filters on title/artist/album/site; CSV downloads with a UTF-8 BOM (`EF BB BF`), quotes every field and defuses `= + - @` prefixes; JSON is the entry array; text copies readable lines |
+| 69 | Row actions | Expand a history row | 3-column grid of equal plain-text buttons (Copy `Artist – Title`, YouTube, Spotify, Apple Music, Shazam when returned, Source — YouTube adds `t=`); below, one line with **Add note** / **Edit note** left and Delete right-aligned in danger red |
+| 69b | Note preview and full note | Add or seed a multi-line note on a history entry; collapse and expand it | Collapsed row shows the first line under the meta at 11 px `--muted`, truncated with ellipsis; expanded row shows the whole note with line breaks preserved; no HTML is interpreted (type `<b>x</b>` and see literal text) |
+| 69c | Note editor | Expand a row → Add note; type multi-line text; try Ctrl/Cmd+Enter, Escape, Cancel, Save, and saving only whitespace | Textarea has 3 rows and max 500 chars with Save/Cancel; Ctrl/Cmd+Enter saves; Escape closes only the editor (row stays expanded); Cancel discards; saving whitespace removes the note and returns to Add note; a storage re-render/new identification while typing keeps the draft and focus |
+| 69d | Note persistence and export | Re-identify the same song in the same tab; search for note text; export CSV/JSON/Copy as text | The note survives the re-identification; search matches note text; CSV has a Note column with formula prefixes defused; JSON includes `note`; Copy as text includes the note; saving while a new identification arrives cannot lose either change |
+| 70 | Dedupe | Identify the same song twice in the same tab within 10 min | The existing entry updates (no duplicate row) and keeps its note |
+| 71 | Search / Export | Type in the search field; run Export CSV, JSON and Copy as text | The list filters on title/artist/album/site/note; CSV downloads with a UTF-8 BOM (`EF BB BF`), quotes every field, has Title/Artist/Album/Identified at/Source URL/Link/Note and defuses `= + - @` prefixes; JSON is the entry array with notes; text copies readable lines including notes |
 | 72 | Clear all | Click `Clear all` | An inline confirm appears; Clear empties the history, Cancel keeps it |
 | 73 | Empty history | Fresh profile, open Songs | Search, Export and the footer are hidden; `No songs yet` with `Press the note button while something is playing.` |
 | 74 | No match / Nothing audible | Identify an unknown jingle, then silence | Two distinct neutral results: `No match` (Retry) and `Nothing audible` (Retry); `Try with AudD` appears only when an AudD key is saved |
@@ -162,7 +171,7 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 | 85 | Result scoping | Identify on page A, navigate to page B, reopen Songs; also wait >5 min on the same URL | Stored result/error is hidden (idle card) when the URL differs or it is older than 5 min; listening/matching states stay visible regardless |
 | 86 | Rate-corrected Source | Play at 2×, identify after ~4 s of capture, expand the row's Source | The YouTube `t=` position is match-time position minus captured seconds × playback rate (8 s earlier here), floored at 0 |
 | 87 | Broken artwork fallback | Use a missing or failing cover image in a match and in history | Match card shows the note-icon tile; history row shows the title's letter tile; no broken-image glyph |
-| 88 | Settings/note toggle focus | Open Songs, return, open Settings via gear, return; use `Esc` inside either view | Back receives focus on open; leaving returns focus to the button that opened the view (or note toggle fallback after Try now); `Esc` closes menus/expanded rows before leaving the view |
+| 88 | Settings/note toggle focus | Open Songs, return, open Settings via gear, return; use `Esc` inside either view | Back receives focus on open; leaving returns focus to the button that opened the view (or note toggle fallback after Try now); `Esc` closes menus/note editor/expanded rows before leaving the view |
 
 ## YouTube cleanup
 
@@ -185,11 +194,14 @@ All four switches live in Settings → **YouTube** and are off by default.
 ## Away timer
 
 All timer settings live in Settings → **Away timer** and are off by default.
-Helper text: `Watching without touching the mouse or keyboard counts as away.`
+Helper text follows the mode: Off `Pause everything automatically.`, When I'm
+away `Watching without touching the mouse or keyboard counts as away.`, After
+a set time `Pauses when the time is up, whether you're here or not.` Duration
+is hidden while the mode is Off.
 
 | # | Feature | How to test | Expected |
 |---|---|---|---|
-| 100 | Defaults, layout and custom validation | Open Settings | Mode Off (default), Duration 30 min (default), 15/30/60/Custom options; Custom reveals hours field 0.5–12 step 0.5; `0.3` clamps to `0.5`, `13` clamps to `12`, empty/invalid reverts; nothing pauses with mode Off |
+| 100 | Defaults, layout and custom validation | Open Settings | Mode Off (default) shows the Off helper copy and hides Duration; choose When I'm away → helper switches to the watching copy and Duration (30 min) appears; choose After a set time → timer helper copy appears; 15/30/60/Custom options; Custom reveals hours field 0.5–12 step 0.5; `0.3` clamps to `0.5`, `13` clamps to `12`, empty/invalid reverts; returning to Off hides Duration/Custom; nothing pauses with mode Off |
 | 101 | When I'm away: idle | Choose When I'm away, play media, leave mouse/keyboard untouched for 60 s | `chrome.idle` becomes idle; an alarm is set for the rest of the duration (duration − 60 s); the popup shows `Pausing at <time> · Cancel` |
 | 102 | When I'm away: active again | While that countdown runs, move the mouse/type | Chrome reports active; alarm/countdown clear, the row disappears, nothing pauses |
 | 103 | When I'm away: locked | Play media, choose When I'm away, lock the screen | Media pauses immediately (no waiting for the duration); the next popup shows `Paused while you were away · Dismiss`; Dismiss hides it once |
@@ -244,4 +256,9 @@ fallback selectors (`tp-yt-paper-tab`, `ytd-tab-renderer`, `ytd-video-renderer`,
 Shorts variants, mini-guide aria-label variant). `.ytp-cards-teaser` exists but
 is already `display:none` at rest. The away timer depends on Chrome's idle
 detection and alarms while the browser is running; if the browser is closed the
-countdown is cleared on next startup rather than firing retroactively.
+countdown is cleared on next startup rather than firing retroactively. Loop is
+element-level: it follows the media element and is cleared by our injected
+guard on a YouTube `v` change or a URL change elsewhere (even with the popup
+closed); a loop set by the page is never cleared automatically. Ad suspension
+relies on the `.ad-showing` marker. Pause uses a 3 s hold over stale
+`tab.audible`; after the hold the row re-reads the tab truth once.

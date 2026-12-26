@@ -8,14 +8,7 @@ optional YouTube cleanup switches, an opt-in away timer, and a keyboard command
 surface. Built as pure HTML/CSS/JS: no framework, no build step, one bundled
 font, nothing to compile.
 
-**Implementation status.** v2.4 adds optional YouTube cleanup switches (Hide
-Shorts, Hide home feed, Hide related videos, Hide end screens — all off by
-default) and an away timer (Off / When I'm away / After a set time, 15/30/60
-min or a custom 0.5–12 h duration, also off by default) on top of v2.3.1's
-song-identification polish release, v2.1 and the integrated correction plans
-through 036. Current verification is in [Testing](#testing) below: `npm test`
-and `npm run harness` pass, and the real-site YouTube cleanup checks are
-recorded there with the selectors that could not be verified.
+**Implementation status.** v2.5 makes pause instant (a 3 s per-row hold ignores Chrome's lagging `tab.audible` after the element stops, and cards no longer reorder on play/pause), grows card art and the play button to 44 px, adds a per-track **Loop** control (with an injected, self-removing guard that clears our loop on video/URL changes, never clears a page-set loop, and suspends/restores around mid-roll ads), adds plain-text **notes** to song history (inline editor, search, CSV/JSON/text export, preserved across re-identification), and polishes the away-timer settings (Duration hidden while Off, mode-specific helper copy). Built on v2.4's optional YouTube cleanup switches and away timer, v2.3.1's song-identification polish, v2.1 and the integrated correction plans through 036. Current verification is in [Testing](#testing) below.
 
 There are no accounts or analytics. Audio never leaves the device for the
 boost: its processing is on-device. Song identification is the one explicit
@@ -53,7 +46,7 @@ identification payload described above.
 
 | Song match (light) | Song match (dark) | History expanded (light) | Empty history (dark) |
 |---|---|---|---|
-| ![Match card with artwork, plain text actions and song links](docs/screenshots/songs/match-art-light.png) | ![Match card in dark theme](docs/screenshots/songs/match-art-dark.png) | ![Expanded history row with three-column actions](docs/screenshots/songs/history-expanded-light.png) | ![No songs yet empty state](docs/screenshots/songs/empty-dark.png) |
+| ![Match card with artwork, plain text actions and song links](docs/screenshots/songs/match-art-light.png) | ![Match card in dark theme](docs/screenshots/songs/match-art-dark.png) | ![Expanded history row with note text, Add/Edit note, actions and Delete](docs/screenshots/songs/history-expanded-light.png) | ![No songs yet empty state](docs/screenshots/songs/empty-dark.png) |
 
 The screenshots are captured from the **real toolbar action popup**
 (`chrome.action.openPopup()` in a headed Chrome window), not from `popup.html`
@@ -71,25 +64,40 @@ each top and scrolled-to-identification). Each of the 32 states is captured in
 light and dark. State shots seed the same `chrome.storage` data a real run
 produces; the popup, CSS and rendering are the real action popup.
 
-## Features (v2.4)
+## Features (v2.5)
 
-- **Media cards** — one rounded card per media tab: artwork (from the page's
-  media session when available, favicon or letter tile otherwise), media title,
-  source, live position bar with times (or a LIVE tag on streams), and every
-  everyday control directly on the card — no details panel to expand.
+- **Media cards** — one rounded card per media tab: 44 px artwork (from the
+  page's media session when available, a centred 20 px favicon or letter tile
+  otherwise), media title, source, live position bar with times (or a LIVE tag
+  on streams), and every everyday control directly on the card — no details
+  panel to expand.
 - **Card controls** — a transport row around the seek slider (previous →
-  back 10 s → position/progress → forward 10 s → next), then prominent
-  play/pause (Alt+click solos the tab), previous/next track (YouTube, Spotify,
-  SoundCloud — always in place, disabled where the site has no control, and
-  mirroring the site's own disabled state where it exposes one), ±10 s,
-  tab mute (accent while muted), a volume popover (0–100 % in 5 % steps,
-  element volume, plus two labelled state rows that keep the browser's tab
-  mute and the page player's own mute apart — each its own toggle), a tab
-  boost chip, Picture-in-Picture (video only), an overflow menu (pin target,
-  switch to tab, close tab), and a per-page speed stepper. The volume and
-  boost sliders also step with the mouse wheel while their popover is open.
-  The controls row reads **Speed → Mute → Volume → Boost → PiP → More**,
-  speed at the left edge and the media controls right-aligned.
+  back 10 s → position/progress → forward 10 s → next), then a 44 px
+  play/pause button with a 20 px icon (Alt+click solos the tab; state flips
+  instantly on click — a 3 s hold ignores Chrome's lagging `tab.audible`
+  after the element pauses, and cards stay in place instead of reordering on
+  play/pause), previous/next track (YouTube, Spotify, SoundCloud — always in
+  place, disabled where the site has no control, and mirroring the site's own
+  disabled state where it exposes one), ±10 s, loop, tab mute (accent while
+  muted), a volume popover (0–100 % in 5 % steps, element volume, plus two
+  labelled state rows that keep the browser's tab mute and the page player's
+  own mute apart — each its own toggle), a tab boost chip,
+  Picture-in-Picture (video only), an overflow menu (pin target, switch to
+  tab, close tab), and a per-page speed stepper. The volume and boost sliders
+  also step with the mouse wheel while their popover is open. The controls
+  row reads **Speed → Loop → Mute → Volume → Boost → PiP → More**, speed at
+  the left edge and the media controls right-aligned; the row never wraps
+  when the speed reset, boost chip and PiP are all showing.
+- **Loop** — the loop button drives the primary media element's `loop`
+  property, with state read back from `element.loop` in probe and ping (so
+  YouTube's own right-click Loop is reflected). It is disabled on live
+  streams, during `.ad-showing`, and when there is no element. Turning it on
+  injects a self-removing page guard (the same injected, event-driven pattern
+  as the speed manager) that owns only the loop this extension set: the loop
+  belongs to the track it was turned on for, so a YouTube `v` change (or any
+  URL change elsewhere) clears it even while the popup is closed, a loop the
+  page set itself is never claimed or cleared, and mid-roll ads suspend then
+  restore our loop once `.ad-showing` ends.
 - **Global speed** — the command row under the header: 0.25×–16.00× in 0.25× steps,
   reset to 1.00×, persisted in `chrome.storage.local`. It is the default rate
   for media across tabs — including media that starts later, new pages, and
@@ -190,8 +198,10 @@ produces; the popup, CSS and rendering are the real action popup.
   artwork tile (with a note-icon fallback), title/artist/album hierarchy,
   Copy (primary) and Listen again, then equal-width plain-text YouTube /
   Spotify / Apple Music / Shazam links. Every result lands in the Songs
-  history (one rounded list, dated meta line, search, CSV with UTF-8 BOM /
-  JSON / text export, rate-corrected Source links, delete, clear all).
+  history (one rounded list, dated meta line, search including notes, CSV
+  with UTF-8 BOM / JSON / text export, rate-corrected Source links, one
+  plain-text note per entry, delete, clear all). A re-identification that
+  updates an entry keeps its note.
   Provider requests time out after 10 s and errors use plain-language copy
   with raw details behind Details. Optional AudD with your own key. Shazam's
   endpoint is unofficial; AudD is official and receives a short clip. See
@@ -220,9 +230,13 @@ produces; the popup, CSS and rendering are the real action popup.
   levelsio/superlevels `unhook.js` (MIT) and were checked/extended against live
   YouTube (see the verification table and caveats).
 - **Away timer (off by default)** — Settings → **Away timer** offers **Off** /
-  **When I'm away** / **After a set time** and a duration of **15** / **30** /
-  **60 min** or **Custom** hours (0.5–12, step 0.5, validated; invalid stored
-  values fall back to default). **When I'm away** uses `chrome.idle` with a
+  **When I'm away** / **After a set time** and, while a mode is selected, a
+  duration of **15** / **30** / **60 min** or **Custom** hours (0.5–12,
+  step 0.5, validated; invalid stored values fall back to default). The
+  helper text matches the mode: Off `Pause everything automatically.`, When
+  I'm away `Watching without touching the mouse or keyboard counts as away.`,
+  After a set time `Pauses when the time is up, whether you're here or not.`
+  **When I'm away** uses `chrome.idle` with a
   60 s detection interval: on idle it sets one `chrome.alarms` alarm for the
   rest of the duration (duration minus 60 s); becoming active clears it, and
   locking pauses at once. **After a set time** is one countdown starting when
@@ -247,9 +261,11 @@ produces; the popup, CSS and rendering are the real action popup.
   whether **paused media tabs stay listed**, and the real pause-all / mute-all
   shortcut bindings from `chrome.commands.getAll()` (or `Not set`) with a
   **Change** button opening `chrome://extensions/shortcuts`. **YouTube** holds
-  the four cleanup switches. **Away timer** holds the mode, duration and
-  custom-hours field, with the helper line `Watching without touching the
-  mouse or keyboard counts as away.` **Song
+  the four cleanup switches. **Away timer** holds the mode, duration (hidden
+  while Off) and custom-hours field, with mode-specific helper text (Off
+  `Pause everything automatically.`, When I'm away `Watching without touching
+  the mouse or keyboard counts as away.`, After a set time `Pauses when the
+  time is up, whether you're here or not.`). **Song
   identification** holds the service choice, the AudD key (Enter saves, a
   brief `Saved` confirmation, Remove), the last-status line (`Last match:
   Midnight City, 10:56 PM` or one plain error sentence) with **Try now**, and
@@ -257,8 +273,8 @@ produces; the popup, CSS and rendering are the real action popup.
   `chrome.storage.local`; nothing leaves the device.
 - **Views and focus** — the gear and note buttons toggle their views the same
   way; opening a view focuses its Back button and leaving returns focus to the
-  button that opened it. `Esc` closes an open popover/menu/expanded song first,
-  then returns from Songs or Settings to the media list.
+  button that opened it. `Esc` closes an open popover/menu/note editor/expanded
+  song first, then returns from Songs or Settings to the media list.
 - **Keyboard** — `↑`/`↓` move between cards, `Home`/`End` jump, `←`/`→` seek
   ±10 s on the focused card. While a slider has focus, all four arrows adjust
   the slider. Everything also stays reachable with `Tab` alone.
@@ -281,9 +297,19 @@ the song in the current tab and opens the Songs view; the history lives there
 too, newest first, with search and CSV / JSON / text export. One rounded
 history container holds hairline-separated rows; meta lines use 11 px muted
 text with time for today, `Yesterday`, then dates (`Dec 14`, with a year when
-different). An expanded row shows a three-column grid of equal plain-text
-buttons (Copy, YouTube, Spotify, Apple Music, Shazam when available, Source)
-and Delete below, right-aligned in danger red. With no history, Search,
+different). Collapsed rows with a note show its first line below the meta line
+at 11 px muted, truncated; the expanded row shows the whole note with line
+breaks preserved. An expanded row shows a three-column grid of equal plain-text
+buttons (Copy, YouTube, Spotify, Apple Music, Shazam when available, Source),
+then one line with **Add note** / **Edit note** on the left and **Delete**
+right-aligned in danger red. Editing opens a 3-row, 500-character textarea
+below the actions with **Save** and **Cancel**; Ctrl/Cmd+Enter saves, `Esc`
+closes only the editor, and saving an empty note removes it. Notes are plain
+text rendered with `textContent`, searched with the other fields, exported in a
+CSV `Note` column (same formula guard), JSON and Copy as text, and preserved
+when a re-identification updates the entry; edits save through the same
+serialized history path as Delete and a re-render never drops the draft or
+focus. With no history, Search,
 Export and the footer are hidden and the empty state reads `No songs yet` +
 `Press the note button while something is playing.` Broken or missing
 artwork falls back to the letter tile in history and the note-icon tile in the
@@ -307,7 +333,8 @@ tracks first. Running state is mirrored in `chrome.storage.session`, so the
 popup can close mid-listen; a stored result/error is shown only when its
 `sourceUrl` matches the tab's current URL and it is less than 5 minutes old
 (running states are exempt). History is `chrome.storage.local` `songHistory`
-(1000 max, deduped per tab+song within 10 minutes); the recorded Source
+(1000 max, deduped per tab+song within 10 minutes, optional plain-text `note`
+per entry preserved across that dedupe); the recorded Source
 position subtracts the captured audio duration × playback rate from the
 match-time position, floored at 0, so YouTube `t=` links land near the match.
 
@@ -342,7 +369,9 @@ browser-protected pages (`Chrome doesn't allow listening to this page.`).
   the same outcomes.
 - **Exports** — CSV starts with a UTF-8 BOM so Excel reads non-Latin song names
   correctly, quotes every field and prefixes `= + - @` values with an
-  apostrophe; JSON is the public entry array; text copies readable lines.
+  apostrophe; its columns are Title, Artist, Album, Identified at, Source URL,
+  Link and Note. JSON is the public entry array (including `note`); Copy as
+  text copies readable lines including the note when present.
 
 ## Install (unpacked)
 
@@ -371,8 +400,9 @@ The browser-based commands below require **Node.js 22+** (they use Node's global
   document_start YouTube content script and idle/alarms permissions, icons,
   references, YouTube cleanup selectors/attribute/player-control guards,
   settings defaults and custom-duration normalization, a guard that injected
-  functions stay serialization-safe, and the Shazam fingerprint regression:
-  fixed peak count and SHA-256 on a deterministic signal).
+  functions — including the loop guard — stay serialization-safe, media
+  collection copies in sync, and the Shazam fingerprint regression: fixed peak
+  count and SHA-256 on a deterministic signal).
 - `npm run serve-check` — verifies the loopback fixture server's Host validation, fixture-only
   file exposure, documented imports, and MIME/content behavior; refuses an occupied test port.
 - `npm run harness` — runs separate mock groups in headless Chrome (Edge via
@@ -382,10 +412,14 @@ The browser-based commands below require **Node.js 22+** (they use Node's global
   groups. They cover command/speed/boost/away-timer state (all three modes, lock,
   active-again, cancel, custom-duration validation, settings defaults, browser
   startup), document/revision/frame lifetime, delayed startup cancellation,
-  restart reconciliation, adapter metadata/state, popup races and UI behavior
-  (v2.4 cleanup switches, custom-hours validation, countdown/notice row
-  cancel+dismiss). This describes source coverage, not a current run or a
-  combined assertion total; fresh-module restart mocks are not real workers.
+  restart reconciliation, adapter metadata/state, popup races and UI behavior,
+  plus v2.5 checks: stale-`audible` pause hold and later external resume, failed
+  command rollback, 44 px art/play and 20 px favicon geometry, loop button
+  order/size/icon/state/disable/wrap and element truth, injected loop guard
+  URL/v-change/ad/page-owned-loop/self-removal behavior, and song-note preview,
+  editor, draft/focus preservation, search and export. This describes source
+  coverage, not a current run or a combined assertion total; fresh-module
+  restart mocks are not real workers.
 - `npm run youtube-check` — real-site script on youtube.com in headed Chrome
   (needs internet; Edge via `MCP_BROWSER=edge`): asserts element/player/popup
   mute state across extension/native, active/background and activation paths;
@@ -434,7 +468,8 @@ The browser-based commands below require **Node.js 22+** (they use Node's global
   Songs-state + Settings gallery from the real action popup
   (`chrome.action.openPopup()` in a headed window; CDP captures the popup
   content, not the browser-owned bubble frame). State shots seed session/local
-  storage with the same shapes real runs write.
+  storage with the same shapes real runs write, including a note on the
+  expanded-history seed.
 
 ### Testing
 
@@ -444,19 +479,20 @@ checking both standard system locations and per-user installs under `%LOCALAPPDA
 For a custom install, set `MCP_BROWSER_PATH` to an existing `chrome.exe` or `msedge.exe`;
 it must match `MCP_BROWSER` when that is set, or its filename selects the family otherwise.
 
-### Current verification status — 2026-12-25
+### Current verification status — 2026-12-26
 
 | Command / layer | Current status |
 |---|---|
-| `npm test` | **Passed** in v2.4: static checks, storage/message contracts (16 storage keys, 29 message types, `identifyShortcutAt`, no brand assets or `mcpIdentify` hook), YouTube cleanup manifest/selector/attribute/player-control guards, v2.4 settings defaults and custom-duration normalization, and the Shazam fingerprint regression |
-| `npm run harness` | **Executed on Chrome 159.0.8154.113: all mock pages pass**, including background-mock (PASS 151; +17 v2.4 assertions covering settings defaults, custom-duration validation, away timer Off/When-I'm-away/After-a-set-time, idle rest-of-duration scheduling, active-again, locked, cancel, timer firing back to Off, dismiss notice, browser-startup cleanup), restart pages (5/4/3), and popup mock v2.4 checks (YouTube cleanup switches, away settings/helper/custom validation, countdown/notice row Cancel+Dismiss). v2.3.1 coverage remains included |
-| `npm run e2e` | **Not rerun in v2.4.** Last v2.3.1 run on Chrome 159.0.8154.108: PASS=162 FAIL=9 SKIP=13 (TOTAL=184); the persistent failures were the pre-existing popup-observation / current-primary cases plus the timing-sensitive clamp-window check, and the 13 skips were headless audibility/capture gates plus the `ServiceWorker` CDP domain. v2.4 popup settings/away-row behavior is covered by `npm run harness`; v2.4 does not change the speed/boost/media paths exercised by E2E |
-| `npm run shots` | **Not rerun in v2.4.** Last v2.3.1 run regenerated the README screenshots and Songs/Settings gallery from the real action popup (70 PNGs total); the v2.4 Settings groups (YouTube / Away timer) are not in those saved screenshots yet |
+| `npm test` | **Passed** in v2.5: static checks, storage/message contracts (16 storage keys, 31 message types, `identifyShortcutAt`, loop-check + history-note messages, no brand assets or `mcpIdentify` hook), YouTube cleanup manifest/selector/attribute/player-control guards, v2.4 settings defaults and custom-duration normalization, serialization guards (17 injected functions incl. `installLoopGuard`, collection copies 10+1+1, site-button checker 2), and the Shazam fingerprint regression |
+| `npm run harness` | **Executed on Chrome 159.0.8154.113: all mock pages pass**, including background-mock (PASS 153; v2.4 coverage plus v2.5 note/export/re-identification/history-note-message checks), restart pages (5/4/3), and popup mock v2.5 checks (stale-`audible` pause hold + external resume + failed-command rollback, 44 px art/play/favicon geometry, loop button order/size/icon/state/disable/no-wrap/element truth, injected loop guard URL/`v`/ad/page-owned/self-removal behavior, song-note preview/editor/draft-focus/search/remove, away helper/duration states, and the deterministic broken-art fallback). v2.4/v2.3.1 coverage remains included |
+| `npm run e2e` | **Executed in v2.5 on Chrome 159.0.8154.113: PASS=163 FAIL=8 SKIP=13 (TOTAL=184).** The 8 failures are the persistent pre-existing popup-observation (2 native/extension speed readout cases) and current-primary (6 cases) failures; the timing-sensitive clamp-window check passed in this run. The 13 skips are the headless audibility/capture gates plus the unavailable `ServiceWorker` CDP domain. v2.5 loop/notes/pause-hold behavior is covered by `npm run harness` |
+| `npm run shots` | **Executed in v2.5**: regenerated the README screenshots and the full Songs/Settings gallery from the real action popup (70 PNGs total), including the 44 px card art/play, loop control, away-timer settings and a seeded history note in the expanded history shot |
 | `npm run e2e:headed` | **Not run**; toolbar capture grant remains manual (#59d) |
-| `npm run youtube-check` | **Executed on Chrome 159.0.8154.113 (headed, fresh temp profile, signed out): final pass 29/29 real-site checks passed, 4 explicit SKIPs.** Existing mute/player/rate/readout checks pass, and v2.4 cleanup checks pass: defaults off, live `storage.onChanged`, home feed + category chips hidden while search stays, search Shorts shelves/lockups + mini-sidebar hidden, channel Shorts tab + Shorts shelf hidden, direct and `yt-navigate` `/shorts/ID` → `/watch?v=ID` redirects (history length 1), Hide related hides `#related` and its renderer while keeping description/playlist/`#chat-container`, Hide end screens hides endscreen/suggestions/teaser with player next/prev/play intact, and playlist Next changes live video identity then Previous returns with all four cleanup switches on. Explicit SKIPs: `.ytp-ce-element` absent on the tested video; `ytd-live-chat-frame` not mounted on the signed-out live page (`#chat-container` verified visible); signed-in-only checks; existing playlist no-Previous setup limitation. Visual volume indicator / speed-menu sync stays manual (#45b/#45c) |
-| `npm run verify-capture` | **Not rerun in v2.4**; toolbar grant, audibility and audio quality stay manual |
-| `npm run serve-check` | **Not rerun in v2.4** |
-| Real-popup Copy / export | **Verified manually from the real action popup**: Copy writes `Artist – Title`; Export CSV downloads a UTF-8 BOM CSV with quoted fields and formula defusing; Export JSON downloads the entry array; Copy as text writes readable lines |
+| `npm run youtube-check` | **Not rerun in v2.5.** Last v2.4 run (Chrome 159.0.8154.113, headed, fresh temp profile, signed out): 29/29 real-site checks passed with 4 explicit SKIPs (`.ytp-ce-element` absent on the tested video; `ytd-live-chat-frame` not mounted signed out; signed-in-only checks; playlist no-Previous setup limitation). Real-site v2.5 manual pause/loop results are in the `Real YouTube v2.5 manual check` row below; YouTube cleanup coverage is unchanged |
+| `npm run verify-capture` | **Not rerun in v2.5**; toolbar grant, audibility and audio quality stay manual |
+| `npm run serve-check` | **Passed** in v2.5 (all 58 loopback fixture-server checks) |
+| Real-popup Copy / export | **Verified in unit/harness coverage in v2.5**: Copy writes `Artist – Title`; CSV has a UTF-8 BOM, quoted fields, formula defusing and the Note column; JSON is the entry array including `note`; Copy as text includes notes |
+| Real YouTube v2.5 manual check | **Executed on Chrome 159.0.8154.113 (headed, fresh profile, signed out)** on `watch?v=aqz-KE-bpKQ`: pause flipped the icon/equalizer/`.paused`/Pause-all synchronously and stayed paused 350 ms later while `chrome.tabs.get().audible` still reported true (the stale-audible case), then resume restored playback; Loop set `video.loop = true` and showed `.on`/`aria-pressed="true"`; on a 19 s video (`watch?v=jNQXAC9IVRw`) it completed a full 0 → 19.02 s → 0.02 s replay from start to finish with Loop on; on the Official Blender playlist, enabling Loop, closing the popup and clicking Next changed to the next video id with `video.loop === false`; a YouTube ad appeared after that switch and the Loop button was disabled with `Loop disabled during ads`. Mid-roll ad suspend/restore while our loop remains active was not forced on real YouTube (covered by the injected-guard harness test) |
 | Edge | The extension itself was not loaded in Edge in this pass; Edge remains an optional, unverified secondary target |
 
 Historical evidence, not current release verification: independent E2E runs
@@ -482,16 +518,21 @@ While the popup is closed the extension has sleeping event listeners (badge +
 keyboard commands), plus a small YouTube cleanup content script that runs only
 on `www.youtube.com` (reads the four switches; with all switches off it hides
 nothing and only removes its own attributes) and event-driven page managers
-while a speed policy needs enforcing. There are **no other persistent manifest
+while a speed policy needs enforcing or an extension-owned loop is active.
+There are **no other persistent manifest
 content scripts**; active-policy managers are injected (`chrome.scripting`)
 across **every open injectable tab plus previously managed tabs**, not only
 detected media tabs, so silent pages and tabs no longer listed receive
-policy/teardown. Managers use media/load listeners and mutation-scoped
-observation rather than polling, and disconnect when no policy remains. The
+policy/teardown; the loop guard is injected only into the frame where the user
+turned loop on and removes its listeners, observer and global as soon as that
+loop ends or the track changes. Managers use media/load listeners and
+mutation-scoped observation rather than polling, and disconnect when no policy
+remains. The
 away timer uses `chrome.idle` (with a 60 s detection interval set while When
 I'm away is selected) and one `chrome.alarms` alarm only while a countdown is
 running — never a polling loop or `setTimeout`. At factory defaults nothing is
-injected or polled by the speed policy, no alarm is created, and the offscreen
+injected or polled by the speed policy, no loop guard exists, no alarm is
+created, and the offscreen
 audio document is torn down when no boost/pending reservation needs it.
 
 Detection uses `tabs.query`; control injection is on demand. While the popup is
@@ -556,14 +597,15 @@ extension/
                    + identification coordination (capture, attempts, history) + away timer
   content-youtube.js  YouTube cleanup switches -> html attributes + /shorts/ID redirect
   youtube-cleanup.css static YouTube cleanup rules keyed off html attributes
-  lib/page.js      injected functions (probe/ping/toggle/pause/seek/volume/mute/PiP)
+  lib/page.js      injected functions (probe/ping/toggle/pause/seek/volume/mute/loop/PiP)
   lib/manager.js   injected page-level speed manager (event-driven, self-removing)
+  lib/loop.js      injected per-track loop guard (event-driven, self-removing; ad suspend/restore)
   lib/speed.js     shared speed model: range/stepping/format + storage helpers
   lib/adapters.js  per-site capabilities: next/prev track (YouTube, Spotify, SoundCloud)
                    + YouTube private-player sync (MAIN world, host-gated, feature-detected)
   lib/settings.js  settings model shared by popup, background and content script
                    (chrome.storage.local); includes YouTube cleanup + away timer validation
-  lib/identify.js  shared identification model: history, dedupe, search links, CSV/JSON/text
+  lib/identify.js  shared identification model: history, notes, dedupe, search links, CSV/JSON/text
   lib/signature.js Shazam-compatible fingerprint (SongRec port, GPL-3.0-or-later)
   lib/providers.js Shazam (unofficial) and AudD (official, keyed) behind one interface,
                     both with a 10 s request timeout
@@ -624,12 +666,26 @@ is built the way it is.
   is running; `chrome.idle` fires after a 60 s detection interval, so the idle
   alarm is scheduled for the remaining duration (duration − 60 s). Alarms are
   approximate and a closed browser clears the countdown on next startup rather
-  than pausing retroactively. All timer modes are off by default.
+  than pausing retroactively. All timer modes are off by default; Duration is
+  hidden while the mode is Off and the helper line describes the selected mode.
+- A card pause ignores a lagging `tab.audible` for 3 s (Chrome can keep it true
+  briefly after sound stops); after 3 s the row re-reads the tab truth, and a
+  probe/ping/command reporting playing ends the hold immediately. Play/pause
+  never reorders cards; ordering updates when the popup opens, tabs appear or
+  disappear, or the pin changes.
 - Identification needs a few seconds of recognizable audio: very short clips,
   speech, silence and heavily processed audio may produce "No match" or
   "Nothing audible".
 - Next/previous track only exists on sites with an adapter (YouTube, Spotify, SoundCloud); other
   sites expose no next/prev control an extension could drive.
+- Loop is element-level (`media.loop`). The injected guard belongs to the track
+  where loop was enabled: on YouTube it compares the URL's `v` parameter, and
+  elsewhere the full URL (so URL changes, even same-document ones, turn our
+  loop off while the popup is closed). A page-owned loop is never touched.
+  Ad suspension/restore relies on YouTube's `.ad-showing` class; if the page
+  reuses the element without changing the URL and without that marker, the
+  loop follows the element as usual. Live streams are disabled by duration
+  (`Infinity`).
 - Native player UI synchronization is implemented only for YouTube, through the player's
   internal (undocumented) `#movie_player` methods; it may break if YouTube changes them, and it
   falls back to element-level control when they are absent. Spotify and SoundCloud's web players

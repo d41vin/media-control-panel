@@ -409,6 +409,7 @@ async function main() {
       tabTitle: 'Midnight City — M83 (Official Video) - YouTube',
       positionSec: 42,
       at: atToday,
+      note: 'Play this one again soon\nSecond line stays in the full note',
       ...extra,
     });
     const odysseusEntry = {

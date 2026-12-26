@@ -1,4 +1,4 @@
-# Design — v2.4 "Quiet media cards"
+# Design — v2.5 "Quiet media cards"
 
 A compact control surface for a 440 px toolbar popup. The reference is Chrome's
 Global Media Controls for *behavior*; the look is quiet and neutral: Linear's
@@ -32,7 +32,8 @@ native player choices, see R5).
 | Identification run (capture + attempts) | background worker | in memory |
 | Identification running state / last result | background worker | `storage.session` `identify` |
 | Last shortcut identification timestamp | background worker | `storage.session` `identifyShortcutAt` |
-| Song history | background worker | `storage.local` `songHistory` |
+| Song history | background worker (popup edits notes via `mutateHistory`) | `storage.local` `songHistory` |
+| Loop ownership + guard | popup sets ownership, injected loop guard owns teardown | in-page isolated markers (`__mcpLoopElement`, `__mcpLoopGuard`); no storage |
 | AudD token | popup writes / worker reads | `storage.local` `auddKey` |
 | Last service status | background worker | `storage.local` `identifyStatus` |
 | Settings (incl. appearance, service, YouTube cleanup, away timer) | popup writes / worker reads | `storage.local` `settings` |
@@ -234,8 +235,12 @@ from its existing chain stream (no second capture, boost graph untouched).
   Songs history).
 - **S4 (history).** `storage.local` `songHistory` keeps at most 1000 entries,
   newest first: `{id, title, artist, album, art, links, service, sourceUrl,
-  tabTitle, positionSec, at}`. The same song from the same tab within 10
-  minutes updates the existing entry (keeping its id). The recorded
+  tabTitle, positionSec, at, note}` (`note` is an optional plain-text string,
+  max 500 characters, absent when empty). The same song from the same tab
+  within 10 minutes updates the existing entry (keeping its id and any note).
+  Notes save through the same background `mutateHistory` chain as Delete so
+  they cannot race a re-identification; a history re-render preserves an open
+  editor's draft and focus. The recorded
   `positionSec` reads the player position at match time minus the captured
   audio seconds × playback rate, floored at 0, so a 2× video matched after 4 s
   of capture points 8 s earlier (never below 0). Missing or failed artwork
@@ -249,8 +254,9 @@ from its existing chain stream (no second capture, boost graph untouched).
   updates the service choice and the Try-with-AudD availability.
 - **S6 (export).** CSV starts with a UTF-8 BOM (`\uFEFF`) so Excel reads
   non-Latin titles, quotes every field, prefixes `= + - @` values with an
-  apostrophe, and has the columns Title, Artist, Album, Identified at, Source
-  URL, Link; JSON is the entry array; text is readable lines.
+  apostrophe (notes included), and has the columns Title, Artist, Album,
+  Identified at, Source URL, Link, Note; JSON is the entry array (with
+  `note`); text is readable lines including the note when present.
 - **S7 (service failures and timeouts).** Both provider requests carry
   `AbortSignal.timeout(10000)`. A request timeout or network failure —
   including one while reading the response body — becomes a `service-error`
@@ -269,6 +275,45 @@ from its existing chain stream (no second capture, boost graph untouched).
   off; a shortcut-started run then paints `✓` for a match or `!` otherwise
   for 4 s and restores the playing count. Opening the popup within 60 s of
   `identifyShortcutAt` lands on Songs (without auto-starting a second run).
+
+## Loop lifecycle (normative)
+
+The loop button sets `loop` on the primary media element; probe and ping read
+`element.loop` back so a loop set by the page itself (e.g. YouTube's
+right-click Loop) is displayed truthfully. The button is disabled when there
+is no element, on live streams (`duration === -1`), and while the frame
+reports `.ad-showing`.
+
+- **L1 (ownership).** Enabling loop marks the element as extension-owned in the
+  isolated world and injects `lib/loop.js`'s `installLoopGuard` into that frame
+  (the same event-driven, self-removing pattern as the speed manager: no
+  polling, all listeners/observer/global removed on teardown). The guard never
+  claims or turns off a loop the page set itself.
+- **L2 (track binding).** The loop belongs to the track it was turned on for.
+  On YouTube the track identity is the URL's `v` parameter; elsewhere it is the
+  full URL. A change clears our loop and tears the guard down even when the
+  popup is closed (page `yt-navigate-finish` / Navigation API / popstate /
+  hashchange / attribute observer plus background `mcp-loop-check` messages on
+  history/fragment updates).
+- **L3 (ads).** While `.ad-showing` is present the guard suspends our loop
+  (`loop = false`, ownership kept) so an ad plays once; when the marker
+  disappears it restores our loop. Popup state still reflects `element.loop`,
+  and the button is disabled during ads.
+- **L4 (page/user turn-off).** If the page turns our loop off, the guard drops
+  ownership and self-removes without re-setting it; the popup toggling loop
+  off clears ownership and triggers the same teardown.
+
+## Pause hold and card ordering (normative)
+
+- **P1 (instant pause).** When the element goes playing → paused — our toggle,
+  Pause all, exclusive play, or a ping/probe — the row ignores stale
+  `tab.audible` for 3 s, then runs one more `updateRow`. A probe, ping or
+  command reporting playing ends the hold at once; a failed command rolls the
+  optimistic state (and any prior hold) back. Icon, equalizer, `.paused` and
+  Pause-all state flip on click without a spinner.
+- **P2 (stable cards).** Play/pause never reorders cards. Ordering (pinned
+  first, then playing, then paused/muted; stable within groups) is recomputed
+  only when the popup opens, tabs appear or disappear, or the pin changes.
 
 ## YouTube cleanup lifecycle (normative)
 
@@ -315,8 +360,10 @@ All timer settings are off by default: `awayMode` (`off` | `away` | `timer`,
 default `off`), `awayDuration` (`15` | `30` | `60` | `custom`, default `30`),
 `awayCustomHours` (`0.5`–`12` in `0.5` steps, default `1`). Invalid stored
 values normalize back to defaults; effective minutes are custom hours × 60 or
-the preset minutes. Helper copy: `Watching without touching the mouse or
-keyboard counts as away.`
+the preset minutes. The Duration control is hidden while the mode is `off`.
+The helper line matches the mode: Off `Pause everything automatically.`,
+`away` `Watching without touching the mouse or keyboard counts as away.`,
+`timer` `Pauses when the time is up, whether you're here or not.`
 
 Runtime state is `storage.local` `awayState`:
 `{ countdown: { mode: 'timer' | 'away', endsAt } | null, notice: boolean }`.
@@ -492,12 +539,12 @@ shadow belong to the browser and are not styled by the extension.
 2. **The grid is non-negotiable.** 8 px baseline, 12–14 px gutters, 8 px card
    gap. Everything aligns to it.
 3. **Neutral + one accent.** Burgundy means *live or chosen by the user*:
-   playing, switched on, muted, boosted, overridden, pinned, focused, slider
-   hover. Coral means destructive or failed (Close tab, boost errors).
+   playing, switched on, muted, boosted, overridden, looped, pinned, focused,
+   slider hover. Coral means destructive or failed (Close tab, boost errors).
    Everything else is grey. Never decoration. One glyph per meaning: mute is
-   the speaker / struck speaker, volume is faders, boost is the bolt, and
-   ±10 s are circular arrows carrying the 10 — never confusable with
-   prev/next track.
+   the speaker / struck speaker, volume is faders, boost is the bolt, loop is
+   the two-arrow cycle, and ±10 s are circular arrows carrying the 10 — never
+   confusable with prev/next track.
 4. **Flat, softly.** Zero shadows, zero gradients, 1 px hairlines. Radii:
    4 badges, 6 controls, 8 artwork and play, 12 cards, pill switches. The
    popup document fills the browser-owned bubble edge to edge in the theme
@@ -546,7 +593,7 @@ Type scale (Inter Variable, 100–900; system UI is the fallback):
 | Card title | 13 px / 590 (510 paused) | tab or media title, one line, ellipsis |
 | Card site | 11 px / 400 | hostname, `· ×N` multi-element count |
 | Match title / artist / album | 15 px / 590 · 12 px muted · 11 px muted | 56 px artwork tile, note-icon fallback |
-| Song list row | 12 px / 590 title · 11 px muted artist · 11 px muted meta | meta shows date + site; one hairline-separated container |
+| Song list row | 12 px / 590 title · 11 px muted artist · 11 px muted meta | meta shows date + site; optional note preview 11 px muted ellipsis under meta; one hairline-separated container |
 | Times, readouts | 11–12 px / 510 | `font-variant-numeric: tabular-nums` |
 | Empty label | 14 px / 590 | `Nothing playing`; hint 12 px muted |
 | LIVE tag | 11 px / 590, +0.06 em, uppercase | the one tracked all-caps |
@@ -562,7 +609,7 @@ dirs, just the pattern:
 | shadcn | Our take |
 |---|---|
 | Card | `.card` — 1 px hairline, 12 px radius, burgundy border when pinned |
-| Button (ghost / icon) | `.icon-btn` 28×28, 6 px radius (play 40×40, 8 px radius, burgundy fill) |
+| Button (ghost / icon) | `.icon-btn` 28×28, 6 px radius (play 44×44, 8 px radius, 20 px glyph, burgundy fill) |
 | Button (text) | header text buttons: 26 px tall, 12 px/510, hairline border, sentence case |
 | Stepper | one 26 px hairline `.stepper` group around the readout; reset is a separate 24 px button outside it |
 | Badge / chip | `.boost-btn` chip (bolt + percentage) — quiet at 100 %, burgundy soft while active |
@@ -589,7 +636,7 @@ dirs, just the pattern:
 │ │        youtube.com · ×6                    │ │
 │ │ ⏮ ↺10 ────●────────────── ↻10 ⏭            │ │  timeline row
 │ │              0:12 / 3:45                    │ │  (time under the track)
-│ │ [− 1.00× +] ↺   🔈  ☷  ⚡ 180%  ▣  ⋯        │ │  controls row
+│ │ [− 1.00× +] ↺  ⟳  🔈  ☷  ⚡ 180%  ▣  ⋯        │ │  controls row
 │ │    └ popover: Volume ────●──  80 %          │ │  inline, on demand
 │ └────────────────────────────────────────────┘ │
 │ ┌────────────────────────────────────────────┐ │
@@ -605,13 +652,18 @@ the browser owns it: Chromium draws the action bubble's frame, shadow and
 decorations. The document paints the theme colour edge to edge; the rounded
 surfaces are the cards and popovers inside.
 
-- **Art** (40 px, 8 px radius): mediaSession artwork when the page provides
-  it, favicon otherwise (contained with 10 px padding, never stretched),
-  letter tile (first character of the host) as the last resort. The
+- **Art** (44 px, 8 px radius): mediaSession artwork when the page provides
+  it, favicon otherwise (contained as a centred 20 px image with 12 px
+  padding, never stretched), letter tile (first character of the host) as the
+  last resort. The
   equalizer badge (3 CSS bars, 4 px radius) sits on the art's corner while
-  playing; a struck speaker marks a muted tab.
-- **Play control**: burgundy fill with a white glyph while playing; neutral
-  raised surface while paused, burgundy on hover. Alt+click solos the tab.
+  playing; a struck speaker marks a muted tab. Match-card art stays 56 px and
+  history art stays 32 px.
+- **Play control**: 44×44, burgundy fill with a 20 px white glyph while
+  playing; neutral raised surface while paused, burgundy on hover. Alt+click
+  solos the tab. Play/pause flips the icon, equalizer, `.paused` style and
+  Pause-all state immediately; a 3 s per-row hold absorbs Chrome's lagging
+  `tab.audible` and cards never reorder on play/pause.
 - **Timeline row** (Chromium-transport arrangement): prev → back-10 →
   scrubber → forward-10 → next, with the time readout (`0:12 / 3:45`) on its
   own line under the scrubber. The transport buttons and the scrubber share
@@ -624,12 +676,16 @@ surfaces are the cards and popovers inside.
   group (`− 1.00× +`) with the `↺` reset outside it, shown only while
   overridden — the group then takes the burgundy border and soft background
   and the value turns burgundy. It sits at the left edge; the media controls
-  read **Mute → Volume → Boost → PiP → More** and hug the right edge: the tab
+  read **Loop → Mute → Volume → Boost → PiP → More** and hug the right edge:
+  the loop icon button (28 px, `aria-label="Loop"`, `aria-pressed`, burgundy
+  `.on` when active; disabled on live streams, during `.ad-showing` and with
+  no element), the tab
   mute toggle (speaker/struck speaker, burgundy soft while muted), the volume
   button (faders, opens the popover), the boost chip (bolt + percentage,
   burgundy soft while active or open), PiP (only when the primary element is
   video), and the overflow menu (pin target, switch to tab, close tab — each
-  with its glyph; close is coral).
+  with its glyph; close is coral). The row never wraps, including when speed
+  reset, boost chip and PiP are all showing.
 - **Popovers** are inline collapsible sections inside the card, not floating
   layers: they cannot clip, overlap, or escape the popup. They animate height
   with `interpolate-size: allow-keywords` and no fixed `max-height`, so any
@@ -655,9 +711,12 @@ surfaces are the cards and popovers inside.
   with a Change button opening `chrome://extensions/shortcuts`. **YouTube**
   holds the four cleanup switches (Hide Shorts, Hide home feed, Hide related
   videos, Hide end screens), all off by default. **Away timer** holds the mode
-  segmented control (Off / When I'm away / After a set time) with the helper
-  line `Watching without touching the mouse or keyboard counts as away.`,
-  the duration segmented control (15 / 30 / 60 min / Custom) and a custom
+  segmented control (Off / When I'm away / After a set time) with
+  mode-specific helper text (Off `Pause everything automatically.`, When I'm
+  away `Watching without touching the mouse or keyboard counts as away.`,
+  After a set time `Pauses when the time is up, whether you're here or not.`),
+  the duration segmented control (15 / 30 / 60 min / Custom — hidden while the
+  mode is Off) and a custom
   hours field (0.5–12, step 0.5). **Song
   identification** holds the service choice, the masked AudD key with
   Save/Remove (Enter saves; `Saved` appears briefly) and a link to its
@@ -683,16 +742,21 @@ surfaces are the cards and popovers inside.
   when history exists; one rounded history container with hairline-separated
   rows (32 px artwork or letter-tile fallback, title, artist, 11 px muted
   meta = time today / `Yesterday` / `Dec 14` (+year when different) · site,
-  ⋯). A row expands on click to a 3-column grid of equal plain-text buttons
-  (Copy, YouTube, Spotify, Apple Music, Shazam when known, Source) with
-  Delete below, right-aligned in `--danger`. Footer: song count left,
+  optional collapsed note preview — first line, 11 px muted, truncated — under
+  the meta, ⋯). A row expands on click to a 3-column grid of equal plain-text
+  buttons (Copy, YouTube, Spotify, Apple Music, Shazam when known, Source),
+  the full plain-text note with line breaks preserved when present, then one
+  line with **Add note** / **Edit note** left and **Delete** right-aligned in
+  `--danger`. Editing opens a 3-row, 500-character textarea under the
+  actions with Save and Cancel; Ctrl/Cmd+Enter saves, `Esc` closes only the
+  editor, an empty save removes the note. Footer: song count left,
   borderless `Clear all` right with inline confirm. Empty history hides
   Search, Export and footer and shows `No songs yet` +
   `Press the note button while something is playing.`
 - **Icons**: one glyph per meaning on a 24×24 grid at 1.75 stroke; transport
   glyphs are solid. mute = speaker / struck speaker · volume = faders ·
-  boost = bolt · ±10 s = circular arrows carrying the 10. There is no second
-  speaker glyph.
+  boost = bolt · loop = two-arrow cycle · ±10 s = circular arrows carrying
+  the 10. There is no second speaker glyph.
 - The pinned card shows the burgundy border; there is no footer.
 
 ## States
@@ -721,6 +785,20 @@ surfaces are the cards and popovers inside.
 - **Away timer**: countdown row shows the local end time (`Pausing at 11:40
   PM · Cancel`); coming back from a When-I'm-away pause shows `Paused while
   you were away · Dismiss` once. No row when the timer is off (the default).
+  In Settings, Duration is hidden while Off and the helper text names the
+  selected mode.
+- **Loop**: button `.on`/`aria-pressed` while the primary element's `loop` is
+  true (including a page-set loop), disabled on live streams, during ads and
+  without an element. Our loop clears on a YouTube `v` change or URL change
+  elsewhere, even with the popup closed; page-set loops stay untouched; ads
+  suspend and restore our loop.
+- **Pause hold**: after a pause a stale `tab.audible` is ignored for 3 s;
+  playing probe/ping/command ends the hold immediately; failed commands roll
+  back; cards stay in their positions across play/pause.
+- **Song notes**: one plain-text note per history entry; first line preview
+  under the meta when collapsed, full note in the expanded row; editor with
+  Save/Cancel and Ctrl/Cmd+Enter; preserved across re-identification; included
+  in search, CSV Note column, JSON and Copy as text.
 - **Identification**: one status slot switches among idle, listening/matching
   (tab title, animated bars static under reduced motion, `Listening. N of
   12 s`/`Matching.`, Cancel), match, and result/error. Results stay URL-scoped
@@ -739,7 +817,9 @@ surfaces are the cards and popovers inside.
 - **Focus**: every control has a `:focus-visible` ring in `--accent-text`;
   segments and popover rows use an inset offset so the ring is never clipped.
   `Tab` order runs header → speed bar → card controls in DOM order.
-- **Sorting**: pinned target first, then playing, then paused/muted.
+- **Sorting**: pinned target first, then playing, then paused/muted. Order is
+  recomputed when the popup opens, tabs appear or disappear, or the pin
+  changes — never on play/pause.
 
 ## Motion
 
@@ -755,7 +835,7 @@ disabled under `prefers-reduced-motion`.
 card's other controls natively), `Home`/`End` jump, and `←`/`→` seek ±10 s on
 the focused card. While a slider has focus, all four arrows belong to the
 slider — native adjustment, no card navigation, no ±10 s seek. `Esc` closes
-any open popover, export menu or expanded song first, then returns from Songs
-or Settings to the media list. Opening a non-media view focuses its Back
-button; leaving restores focus to the button that opened it (falling back to
-the note toggle when that opener is now hidden).
+any open popover, export menu, note editor or expanded song first, then
+returns from Songs or Settings to the media list. Opening a non-media view
+focuses its Back button; leaving restores focus to the button that opened it
+(falling back to the note toggle when that opener is now hidden).
