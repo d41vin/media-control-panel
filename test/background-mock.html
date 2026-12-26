@@ -2058,6 +2058,37 @@
     }
 
     {
+      const readHist = async () => (await chrome.storage.local.get('songHistory')).songHistory ?? [];
+      const history = await readHist();
+      const id = history.find((e) => e?.title === 'Mock Song')?.id;
+      await chrome.runtime.sendMessage({ type: 'mcp-identify-history-note', id, note: '  Verse one\nChorus  ' });
+      let savedEntry = null;
+      await until(async () => {
+        const entry = (await readHist()).find((e) => e?.id === id);
+        if (entry?.note === 'Verse one\nChorus') {
+          savedEntry = entry;
+          return true;
+        }
+        return false;
+      });
+      await chrome.runtime.sendMessage({ type: 'mcp-identify-history-note', id, note: '   ' });
+      let removedEntry = null;
+      await until(async () => {
+        const entry = (await readHist()).find((e) => e?.id === id);
+        if (entry && !('note' in entry)) {
+          removedEntry = entry;
+          return true;
+        }
+        return false;
+      });
+      assert(
+        'history note messages save and remove through the serialized history chain',
+        savedEntry?.note === 'Verse one\nChorus' && !!removedEntry,
+        `saved=${JSON.stringify(savedEntry)} removed=${JSON.stringify(removedEntry)}`,
+      );
+    }
+
+    {
       fetchMode = 'none';
       const callsBefore = shazamCalls.length;
       await startIdentifyAndTap();
@@ -2134,7 +2165,7 @@
     }
 
     {
-      const { addHistoryEntry, exportCsv } = await import(extBase + 'identify.js');
+      const { addHistoryEntry, exportCsv, exportJson, exportText, setHistoryNote } = await import(extBase + 'identify.js');
       const base = {
         title: 'Same Song',
         artist: 'Same Artist',
@@ -2170,6 +2201,27 @@
           csv.includes(`"'-danger"`) &&
           csv.startsWith('\uFEFF"Title","Artist"'),
         JSON.stringify(csv.slice(0, 20)),
+      );
+
+      let noted = addHistoryEntry([], { ...base, id: 'note-id', at: 1_000_000 });
+      noted = setHistoryNote(noted, 'note-id', '  First line\nSecond line  ');
+      const noteStored = noted.length === 1 && noted[0].note === 'First line\nSecond line';
+      noted = addHistoryEntry(noted, { ...base, at: 1_001_000 });
+      const noteKept = noted.length === 1 && noted[0].id === 'note-id' && noted[0].note === 'First line\nSecond line';
+      const notedCopy = setHistoryNote(noted, 'note-id', '   ');
+      const noteRemoved = !('note' in notedCopy[0]);
+      const exportEntry = { ...base, note: '=HYPERLINK("http://x")' };
+      const csvNote = exportCsv([exportEntry]);
+      const jsonNote = JSON.parse(exportJson([exportEntry]));
+      const textNote = exportText([exportEntry]);
+      assert(
+        'song notes survive re-identification, remove when empty, and export in CSV/JSON/text',
+        noteStored && noteKept && noteRemoved &&
+          csvNote.startsWith('\uFEFF"Title","Artist","Album","Identified at","Source URL","Link","Note"') &&
+          csvNote.includes(`"'=HYPERLINK(""http://x"")"`) &&
+          jsonNote[0]?.note === '=HYPERLINK("http://x")' &&
+          textNote.includes('=HYPERLINK("http://x")'),
+        JSON.stringify({ noteStored, noteKept, noteRemoved, csv: csvNote, json: jsonNote[0], text: textNote }),
       );
     }
 

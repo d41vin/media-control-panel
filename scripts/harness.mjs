@@ -432,6 +432,7 @@ async function main() {
              links: { shazam: 'https://www.shazam.com/track/1' }, service: 'shazam',
              sourceUrl: 'https://www.youtube.com/watch?v=x', tabTitle: 'YouTube', positionSec: 12, at: nowMs },
            { id: 's2', title: 'Yesterday Song', artist: 'Artist Two', album: '', art: null, links: {},
+             note: 'Remember the chorus\\nSecond line of the note',
              service: 'shazam', sourceUrl: 'https://open.spotify.com/track/2', tabTitle: 'Spotify', positionSec: 0, at: yesterday },
            { id: 's3', title: 'Older Song', artist: 'Artist Three', album: '', art: null, links: {},
              service: 'shazam', sourceUrl: 'https://vimeo.com/3', tabTitle: 'Vimeo', positionSec: 0, at: sameYearMs },
@@ -468,6 +469,20 @@ async function main() {
          expect('previous-year meta includes the year', metaOf('=Formula') === expectedPrevYear + ' \u00b7 open.spotify.com', metaOf('=Formula'));
          const fallbackLetters = [...document.querySelectorAll('#history-list .song-art')].map((n) => text(n));
          expect('no-art history rows use letter tiles', fallbackLetters.includes('S') && fallbackLetters.includes('Y') && fallbackLetters.includes('O'), fallbackLetters);
+         const histArtRect = document.querySelector('#history-list .song-art').getBoundingClientRect();
+         expect('history art stays 32px', Math.round(histArtRect.width) === 32 && Math.round(histArtRect.height) === 32,
+           { w: histArtRect.width, h: histArtRect.height });
+         const rowByTitle = (title) => [...document.querySelectorAll('#history-list .song-row')].find((r) => text(r.querySelector('.song-title')) === title);
+         const notedPreview = rowByTitle('Yesterday Song').querySelector('.song-note-preview');
+         expect('collapsed row with a note shows its truncated first line at 11px muted',
+           !!notedPreview &&
+             text(notedPreview) === 'Remember the chorus' &&
+             getComputedStyle(notedPreview).fontSize === '11px' &&
+             getComputedStyle(notedPreview).color === getComputedStyle(document.querySelector('#history-list .song-meta')).color &&
+             getComputedStyle(notedPreview).whiteSpace === 'nowrap' &&
+             getComputedStyle(notedPreview).textOverflow === 'ellipsis',
+           notedPreview ? { text: text(notedPreview), font: getComputedStyle(notedPreview).fontSize, color: getComputedStyle(notedPreview).color } : null);
+         expect('row without a note has no note preview', !rowByTitle('Song One').querySelector('.song-note-preview'));
 
          // Expand the first row: 3-column action grid + right-aligned danger Delete
          document.querySelector('#history-list .song-row .song-main').click();
@@ -487,6 +502,13 @@ async function main() {
            deleteWrapRect.top >= actionsRect.bottom &&
            getComputedStyle(del).color !== getComputedStyle(expanded.querySelector('.song-actions .text-btn')).color;
          expect('delete sits below right-aligned in danger style', deleteAligned, del ? { text: text(del), del: getComputedStyle(del).color, action: getComputedStyle(expanded.querySelector('.song-actions .text-btn')).color, delRight: Math.round(delRect.right), actionsRight: Math.round(actionsRect.right), deleteTop: Math.round(deleteWrapRect.top), actionsBottom: Math.round(actionsRect.bottom) } : null);
+         const addNoteBtn = expanded.querySelector('.song-foot .note-btn');
+         const addNoteRect = addNoteBtn?.getBoundingClientRect();
+         expect('expanded row has Add note left and Delete right on the same line',
+           !!addNoteBtn && text(addNoteBtn) === 'Add note' && !!delRect && !!addNoteRect &&
+             addNoteRect.left <= actionsRect.left + 1 &&
+             Math.abs(addNoteRect.top - delRect.top) <= 1,
+           addNoteBtn && delRect ? { note: text(addNoteBtn), noteLeft: Math.round(addNoteRect.left), delLeft: Math.round(delRect.left), noteTop: Math.round(addNoteRect.top), delTop: Math.round(delRect.top) } : null);
          expect('history list is one rounded container', getComputedStyle(document.getElementById('history-list')).borderRadius !== '0px' && getComputedStyle(document.querySelector('#history-list .song-row')).borderRadius === '0px');
 
          // Copy + Source actions
@@ -540,6 +562,91 @@ async function main() {
          document.querySelector('.listen-card .text-btn').click();
          await until(() => chrome._mock.identifyMessages.some((m) => m.type === 'mcp-identify-cancel' && m.tabId === 1), 'cancel message');
 
+         // Notes: full text in expanded row, editor draft/focus across re-render,
+         // Ctrl/Cmd+Enter save, Escape closes only the editor, empty save removes.
+         rowByTitle('Yesterday Song').querySelector('.song-main').click();
+         await until(() => !!rowByTitle('Yesterday Song')?.querySelector('.song-expanded'), 'noted row expands');
+         let noted = rowByTitle('Yesterday Song');
+         const fullNote = noted.querySelector('.song-expanded .song-note');
+         expect('expanded row shows the whole note with line breaks preserved',
+           !!fullNote && fullNote.textContent === 'Remember the chorus\\nSecond line of the note' &&
+             getComputedStyle(fullNote).whiteSpace === 'pre-wrap',
+           fullNote ? { text: fullNote.textContent, ws: getComputedStyle(fullNote).whiteSpace } : null);
+         const editNoteBtn = noted.querySelector('.song-foot .note-btn');
+         expect('noted row offers Edit note', !!editNoteBtn && text(editNoteBtn) === 'Edit note', editNoteBtn ? text(editNoteBtn) : null);
+         editNoteBtn.click();
+         await until(() => !!rowByTitle('Yesterday Song')?.querySelector('.song-note-input'), 'note editor opens');
+         noted = rowByTitle('Yesterday Song');
+         const noteInput = noted.querySelector('.song-note-input');
+         const noteActionButtons = [...noted.querySelectorAll('.song-note-actions .text-btn')].map((b) => text(b));
+         expect('note editor is a 3-row 500-char textarea with Save and Cancel',
+           noteInput.tagName === 'TEXTAREA' && noteInput.rows === 3 && noteInput.maxLength === 500 &&
+             noteInput.value === 'Remember the chorus\\nSecond line of the note' &&
+             JSON.stringify(noteActionButtons) === JSON.stringify(['Save', 'Cancel']),
+           { rows: noteInput?.rows, max: noteInput?.maxLength, value: noteInput?.value, buttons: noteActionButtons });
+         // A history re-render while typing (e.g. a new identification arrives)
+         // must keep the draft, caret and focus.
+         noteInput.value = 'Draft line one\\nDraft line two';
+         noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+         noteInput.focus();
+         noteInput.setSelectionRange(5, 8);
+         await chrome.storage.local.set({ songHistory: baseHistory.map((e) => ({ ...e })) });
+         await sleep(80);
+         const noteInputAfter = rowByTitle('Yesterday Song')?.querySelector('.song-note-input');
+         expect('history re-render keeps the note draft, caret and focus',
+           !!noteInputAfter && noteInputAfter.value === 'Draft line one\\nDraft line two' &&
+             document.activeElement === noteInputAfter &&
+             noteInputAfter.selectionStart === 5 && noteInputAfter.selectionEnd === 8,
+           noteInputAfter ? { value: noteInputAfter.value, focused: document.activeElement === noteInputAfter, sel: [noteInputAfter.selectionStart, noteInputAfter.selectionEnd] } : null);
+         noteInputAfter.value = '  Updated note\\nLine 2  ';
+         noteInputAfter.dispatchEvent(new Event('input', { bubbles: true }));
+         noteInputAfter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+         await until(() => chrome._mock.identifyMessages.some((m) => m.type === 'mcp-identify-history-note' && m.id === 's2' && m.note === 'Updated note\\nLine 2'), 'Ctrl+Enter saves note');
+         await sleep(80);
+         noted = rowByTitle('Yesterday Song');
+         expect('Ctrl+Enter saves the trimmed note and closes the editor',
+           !noted.querySelector('.song-note-input') &&
+             noted.querySelector('.song-expanded .song-note')?.textContent === 'Updated note\\nLine 2' &&
+             text(noted.querySelector('.song-foot .note-btn')) === 'Edit note',
+           noted.querySelector('.song-note')?.textContent);
+         // Search matches notes
+         search.value = 'Updated note';
+         search.dispatchEvent(new Event('input', { bubbles: true }));
+         await sleep(30);
+         expect('search matches note text', document.querySelectorAll('#history-list .song-row').length === 1 && text(document.querySelector('#history-list .song-title')) === 'Yesterday Song');
+         search.value = '';
+         search.dispatchEvent(new Event('input', { bubbles: true }));
+         await sleep(30);
+         expect('clearing note search restores all rows', document.querySelectorAll('#history-list .song-row').length === 4);
+         // Escape closes only the editor (expanded row stays)
+         rowByTitle('Yesterday Song').querySelector('.song-foot .note-btn').click();
+         await until(() => !!rowByTitle('Yesterday Song')?.querySelector('.song-note-input'), 'editor reopens');
+         const escInput = rowByTitle('Yesterday Song').querySelector('.song-note-input');
+         escInput.value = 'discard me';
+         escInput.dispatchEvent(new Event('input', { bubbles: true }));
+         escInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+         await sleep(40);
+         noted = rowByTitle('Yesterday Song');
+         expect('Escape closes only the editor, keeping the row expanded',
+           !noted.querySelector('.song-note-input') && !!noted.querySelector('.song-expanded') &&
+             noted.querySelector('.song-note')?.textContent === 'Updated note\\nLine 2');
+         // Saving an empty note removes it
+         noted.querySelector('.song-foot .note-btn').click();
+         await until(() => !!rowByTitle('Yesterday Song')?.querySelector('.song-note-input'), 'editor opens for removal');
+         const emptyInput = rowByTitle('Yesterday Song').querySelector('.song-note-input');
+         emptyInput.value = '   ';
+         emptyInput.dispatchEvent(new Event('input', { bubbles: true }));
+         rowByTitle('Yesterday Song').querySelector('.song-note-actions .note-save').click();
+         await until(() => chrome._mock.identifyMessages.some((m) => m.type === 'mcp-identify-history-note' && m.id === 's2' && m.note === ''), 'empty note save message');
+         await sleep(80);
+         noted = rowByTitle('Yesterday Song');
+         expect('saving an empty note removes it and returns to Add note',
+           !noted.querySelector('.song-note') && text(noted.querySelector('.song-foot .note-btn')) === 'Add note');
+         // collapse the noted row before the remaining history checks
+         noted.querySelector('.song-main').click();
+         await sleep(30);
+         expect('collapsed row without a note has no preview', !rowByTitle('Yesterday Song').querySelector('.song-note-preview'));
+
          // Bug 1: terminal states are URL-scoped and expire after 5 minutes
          const match = { title: 'Midnight City', artist: 'M83', album: "Hurry Up, We're Dreaming", art: null, links: { shazam: 'https://www.shazam.com/track/2' } };
          await seedIdentify(baseState({ state: 'matched', match, sourceUrl: 'https://www.youtube.com/watch?v=somewhere-else' }));
@@ -588,8 +695,14 @@ async function main() {
          const linkWidths3 = [...document.querySelectorAll('.match-links .text-btn')].map((b) => Math.round(b.getBoundingClientRect().width));
          expect('three match links fill three equal columns', linkTracks3.length === 3 && new Set(linkWidths3).size === 1 && linkWidths3[0] > 100, { tracks: linkTracks3, widths: linkWidths3 });
          await seedIdentify(baseState({ state: 'matched', match: { title: 'Broken Cover', artist: 'Artist', album: null, art: 'https://img.invalid/cover.jpg', links: {} } }));
-         await until(() => !!document.querySelector('#songs-status .match-card img.match-art'), 'broken art img appears');
-         document.querySelector('#songs-status img.match-art').dispatchEvent(new Event('error'));
+         // The real network error can land before this poll sees the <img>.
+         // Accept either the image (then dispatch error) or the already-swapped
+         // fallback, so the test is deterministic on slow/fast DNS failures.
+         const brokenMatchArt = await until(
+           () => document.querySelector('#songs-status img.match-art') || document.querySelector('#songs-status .match-art-fallback svg'),
+           'broken art img or fallback appears',
+         );
+         if (brokenMatchArt && brokenMatchArt.tagName === 'IMG') brokenMatchArt.dispatchEvent(new Event('error'));
          await until(() => !!document.querySelector('#songs-status .match-art-fallback svg'), 'broken art falls back to note tile');
          expect('failed match artwork falls back to note-icon tile', !document.querySelector('#songs-status img.match-art'));
 
@@ -673,8 +786,12 @@ async function main() {
            { id: 'broken', title: 'Broken Art', artist: 'Artist B', album: '', art: 'https://img.invalid/hist.jpg', links: {}, service: 'shazam',
              sourceUrl: 'https://vimeo.com/broken', tabTitle: 'Vimeo', positionSec: 0, at: nowMs },
          ] });
-         await until(() => !!document.querySelector('#history-list img.song-art'), 'broken history img');
-         document.querySelector('#history-list img.song-art').dispatchEvent(new Event('error'));
+         await until(
+           () => document.querySelector('#history-list img.song-art') || document.querySelector('#history-list span.song-art'),
+           'broken history img or fallback',
+         );
+         const brokenHistoryArt = document.querySelector('#history-list img.song-art');
+         if (brokenHistoryArt) brokenHistoryArt.dispatchEvent(new Event('error'));
          await until(() => !!document.querySelector('#history-list span.song-art'), 'history art fallback');
          const histFallback = document.querySelector('#history-list span.song-art');
          expect('failed history artwork falls back to letter tile', text(histFallback) === 'B' && !document.querySelector('#history-list img.song-art'), histFallback ? text(histFallback) : null);
@@ -823,7 +940,10 @@ async function main() {
          await until(() => !document.getElementById('settings').hidden, 'settings opens');
          const groups = [...document.querySelectorAll('#settings .group-title')].map(text);
          expect('Settings has YouTube and Away timer groups', groups.includes('YouTube') && groups.includes('Away timer'), groups);
-         expect('away helper copy is present', [...document.querySelectorAll('#settings p')].some((p) => text(p) === 'Watching without touching the mouse or keyboard counts as away.'));
+         const awayHelp = document.getElementById('set-away-mode-help');
+         const durationRow = document.getElementById('set-away-duration-row');
+         expect('away Off helper copy and hidden Duration',
+           text(awayHelp) === 'Pause everything automatically.' && !!durationRow && durationRow.hidden, { help: text(awayHelp), hidden: durationRow?.hidden });
 
          const ytMap = [
            ['set-yt-shorts', 'youtubeHideShorts'],
@@ -847,12 +967,18 @@ async function main() {
          const modeBtn = (v) => document.querySelector('[data-away-mode-value="' + v + '"]');
          const durBtn = (v) => document.querySelector('[data-away-duration-value="' + v + '"]');
          const hours = document.getElementById('set-away-custom-hours');
-         expect('away mode defaults to Off and duration to 30 min', modeBtn('off').getAttribute('aria-checked') === 'true' && durBtn('30').getAttribute('aria-checked') === 'true' && document.getElementById('set-away-custom-row').hidden);
+         expect('away mode defaults to Off and duration to 30 min', modeBtn('off').getAttribute('aria-checked') === 'true' && durBtn('30').getAttribute('aria-checked') === 'true' && document.getElementById('set-away-custom-row').hidden && durationRow.hidden);
          modeBtn('away').click();
          await until(async () => (await stored()).awayMode === 'away', 'away mode saves');
-         expect('When I\\'m away selects and persists', modeBtn('away').getAttribute('aria-checked') === 'true');
+         expect('When I\\'m away selects, persists, shows Duration and its helper',
+           modeBtn('away').getAttribute('aria-checked') === 'true' && !durationRow.hidden &&
+             text(awayHelp) === 'Watching without touching the mouse or keyboard counts as away.',
+           { help: text(awayHelp), hidden: durationRow.hidden });
          modeBtn('timer').click();
          await until(async () => (await stored()).awayMode === 'timer', 'timer mode saves');
+         expect('After a set time helper copy matches the mode',
+           text(awayHelp) === "Pauses when the time is up, whether you're here or not." && !durationRow.hidden,
+           { help: text(awayHelp), hidden: durationRow.hidden });
          durBtn('15').click();
          await until(async () => (await stored()).awayDuration === 15, '15 min saves');
          expect('After a set time and 15 min persist', modeBtn('timer').getAttribute('aria-checked') === 'true' && durBtn('15').getAttribute('aria-checked') === 'true');
@@ -877,7 +1003,11 @@ async function main() {
          await until(async () => (await stored()).awayDuration === 30, '30 min saves again');
          modeBtn('off').click();
          await until(async () => (await stored()).awayMode === 'off', 'off saves again');
-         expect('away timer resets to Off / 30 / 1 h', document.getElementById('set-away-custom-row').hidden && modeBtn('off').getAttribute('aria-checked') === 'true' && durBtn('30').getAttribute('aria-checked') === 'true');
+         expect('away timer resets to Off / 30 / 1 h and hides Duration + helper copy',
+           document.getElementById('set-away-custom-row').hidden && durationRow.hidden &&
+             modeBtn('off').getAttribute('aria-checked') === 'true' && durBtn('30').getAttribute('aria-checked') === 'true' &&
+             text(awayHelp) === 'Pause everything automatically.',
+           { help: text(awayHelp), durationHidden: durationRow.hidden, customHidden: document.getElementById('set-away-custom-row').hidden });
 
          const endsAt = Date.now() + 60 * 60000;
          await chrome.storage.local.set({ awayState: { countdown: { mode: 'away', endsAt }, notice: false } });
@@ -1327,6 +1457,87 @@ async function main() {
          });
          await sleep(50); // popup init installs its event listeners on the empty page
 
+         // 0. A stale tab.audible after an element pause must not keep the card
+         // showing playing; a later external resume ends the hold at once, and
+         // a failed pause command rolls back to the prior truth.
+         {
+           const tab = chrome._mock.addTab({
+             title: 'Pause hold',
+             url: 'https://example.com/pause-hold',
+             elements: [media('Pause hold', { playing: true })],
+           });
+           chrome._mock.fireUpdated(tab.id, { audible: true });
+           await until(() => {
+             const candidate = rowFor('Pause hold');
+             return candidate && !candidate.querySelector('.pos').disabled ? candidate : null;
+           }, 'Pause hold ready');
+           const row = rowFor('Pause hold');
+           const el = tab._elements[0];
+           const pauseAllBtn = document.getElementById('pause-all');
+           chrome._mock.setStaleAudible(tab.id, true);
+           const before = {
+             aria: row.querySelector('.play').getAttribute('aria-label'),
+             paused: row.classList.contains('paused'),
+           };
+           row.querySelector('.play').click();
+           await sleep(300); // the mock reported "unchanged 300 ms after click"
+           const afterPause = {
+             elPaused: el.paused,
+             audible: tab.audible,
+             aria: row.querySelector('.play').getAttribute('aria-label'),
+             eqHidden: row.querySelector('.eq').hidden,
+             paused: row.classList.contains('paused'),
+             pauseAllDisabled: pauseAllBtn.disabled,
+           };
+           // later external resume on the page: ping/probe reports playing
+           el.play();
+           chrome._mock.fireUpdated(tab.id, { audible: true });
+           const resumed = await settle(
+             () =>
+               row.querySelector('.play').getAttribute('aria-label') === 'Pause' &&
+               !row.classList.contains('paused') &&
+               !row.querySelector('.eq').hidden &&
+               !pauseAllBtn.disabled,
+             2000,
+           );
+           record(
+             'pauseHoldStaleAudible',
+             before.aria === 'Pause' && !before.paused &&
+               afterPause.elPaused && afterPause.audible === true &&
+               afterPause.aria === 'Play' && afterPause.eqHidden === true &&
+               afterPause.paused === true && afterPause.pauseAllDisabled === true &&
+               resumed,
+             { before, afterPause, resumed },
+           );
+           chrome._mock.setStaleAudible(tab.id, false);
+           await sleep(30);
+           chrome._mock.failNextExecuteScript(tab.id, 'pause command failed', 'pageToggle');
+           const failBefore = {
+             aria: row.querySelector('.play').getAttribute('aria-label'),
+             paused: row.classList.contains('paused'),
+           };
+           row.querySelector('.play').click();
+           const rolledBack = await settle(
+             () =>
+               row.querySelector('.play').getAttribute('aria-label') === 'Pause' &&
+               !row.classList.contains('paused') &&
+               !row.querySelector('.eq').hidden &&
+               !el.paused,
+             2000,
+           );
+           record(
+             'pauseFailureRollsBack',
+             failBefore.aria === 'Pause' && !failBefore.paused && rolledBack,
+             { failBefore, after: {
+               aria: row.querySelector('.play').getAttribute('aria-label'),
+               paused: row.classList.contains('paused'),
+               elPaused: el.paused,
+             } },
+           );
+           await chrome.tabs.remove(tab.id);
+           await sleep(50);
+         }
+
          // 1. An older element ping must not restore its captured volume after
          // a newer ping has already landed.
          {
@@ -1649,6 +1860,7 @@ async function main() {
       60000,
     );
     const expectedRaces = [
+      'pauseHoldStaleAudible', 'pauseFailureRollsBack',
       'oldPingNewPingVolume', 'oldPingNewPingAdapter', 'delayedMainAfterQuickMute',
       'sameMillisecondCommand', 'oldProbeAfterNavigation', 'sameFrameAtoB',
       'sameFrameControlsOnB', 'crossFrameAtoB', 'crossFrameControlsOnB',
@@ -1665,6 +1877,300 @@ async function main() {
       console.log('  ok  popup deferred races: old ping/probe/MAIN responses lose, same-ms commands win, adapter reconciliation composes');
       console.log('  ok  popup current primary: same/cross-frame A→B, replacement/no-media, volume/seek/PiP on B, single-frame steady ping');
       console.log('  ok  popup keyboard seek boundaries: LIVE/unknown refuse, finite primary ±10 works, sliders own arrows, invalid writes refuse');
+    }
+
+    // --- v2.5 loop button + injected loop guard --------------------------------
+    const loopTargetPage = await cdp.send('Target.createTarget', {
+      url: `http://127.0.0.1:${SERVE_PORT}/test/popup-mock.html?races=1`,
+    });
+    const loopSession = (
+      await cdp.send('Target.attachToTarget', { targetId: loopTargetPage.targetId, flatten: true })
+    ).sessionId;
+    await cdp.send('Runtime.enable', {}, loopSession);
+    await waitFor(() => evalIn(cdp, loopSession, `!!chrome._mock`), 15000);
+    const loopUi = await evalIn(
+      cdp,
+      loopSession,
+      `(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const until = async (fn, label, ms = 5000) => {
+           const end = Date.now() + ms;
+           let last;
+           while (Date.now() < end) {
+             last = await fn();
+             if (last) return last;
+             await sleep(20);
+           }
+           throw new Error(label + ': last=' + JSON.stringify(last));
+         };
+         const failures = [];
+         const expect = (name, ok, detail) => {
+           if (!ok) failures.push(detail === undefined ? name : name + ':' + JSON.stringify(detail));
+         };
+         const rows = () => [...document.querySelectorAll('.row')];
+         const rowFor = (title) => rows().find((r) => r.querySelector('.t-title').textContent.includes(title));
+         const videoDef = (title, extra = {}) => ({
+           title,
+           url: 'https://www.youtube.com/watch?v=' + encodeURIComponent(title),
+           favicon: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2232%22 height=%2232%22%3E%3Crect width=%2232%22 height=%2232%22 fill=%22%23f00%22/%3E%3C/svg%3E',
+           elements: [{ tag: 'VIDEO', playing: true, time: 10, duration: 100, volume: 0.8, ...extra }],
+         });
+         await sleep(60); // popup init on the empty page
+
+         const tab = chrome._mock.addTab(videoDef('Loop video'));
+         chrome._mock.fireUpdated(tab.id, { audible: true });
+         await until(() => {
+           const r = rowFor('Loop video');
+           return r && !r.querySelector('.pos').disabled && !r.querySelector('.fav').hidden ? r : null;
+         }, 'loop row ready');
+         const row = rowFor('Loop video');
+         const art = row.querySelector('.art');
+         const play = row.querySelector('.play');
+         const fav = row.querySelector('.fav');
+         const stack = row.querySelector('.t-stack');
+         const artRect = art.getBoundingClientRect();
+         const playRect = play.getBoundingClientRect();
+         const playIconRect = play.querySelector('svg').getBoundingClientRect();
+         const stackRect = stack.getBoundingClientRect();
+         const favStyle = getComputedStyle(fav);
+         expect('card art and play are 44px; play icon is 20px with 8px radius',
+           Math.round(artRect.width) === 44 && Math.round(artRect.height) === 44 &&
+             Math.round(playRect.width) === 44 && Math.round(playRect.height) === 44 &&
+             Math.round(playIconRect.width) === 20 && Math.round(playIconRect.height) === 20 &&
+             getComputedStyle(play).borderRadius === '8px',
+           { art: [artRect.width, artRect.height], play: [playRect.width, playRect.height],
+             icon: [playIconRect.width, playIconRect.height], radius: getComputedStyle(play).borderRadius });
+         expect('favicon stays 20px and centred; title/site stay vertically centred',
+           !fav.hidden && favStyle.objectFit === 'contain' &&
+             favStyle.paddingLeft === '12px' && favStyle.paddingRight === '12px' &&
+             favStyle.paddingTop === '12px' && favStyle.paddingBottom === '12px' &&
+             Math.round(fav.getBoundingClientRect().width - 24) === 20 &&
+             Math.abs((stackRect.top + stackRect.height / 2) - (artRect.top + artRect.height / 2)) <= 1,
+           { padding: favStyle.padding, favWidth: fav.getBoundingClientRect().width,
+             stackCenter: stackRect.top + stackRect.height / 2, artCenter: artRect.top + artRect.height / 2 });
+         const loopBtn = row.querySelector('.loop');
+         const speedCluster = row.querySelector('.speed-cluster');
+         const muteBtn = row.querySelector('.mute');
+         expect('loop is a 28px icon button directly after speed and before mute',
+           !!loopBtn && loopBtn.tagName === 'BUTTON' &&
+             speedCluster.nextElementSibling === loopBtn &&
+             loopBtn.nextElementSibling === muteBtn &&
+             Math.round(loopBtn.getBoundingClientRect().width) === 28 &&
+             Math.round(loopBtn.getBoundingClientRect().height) === 28 &&
+             loopBtn.getAttribute('aria-label') === 'Loop' &&
+             loopBtn.getAttribute('aria-pressed') === 'false' &&
+             loopBtn.getAttribute('title') === 'Loop off',
+           loopBtn ? {
+             afterSpeed: speedCluster.nextElementSibling === loopBtn,
+             beforeMute: loopBtn.nextElementSibling === muteBtn,
+             w: Math.round(loopBtn.getBoundingClientRect().width),
+             h: Math.round(loopBtn.getBoundingClientRect().height),
+             label: loopBtn.getAttribute('aria-label'),
+             pressed: loopBtn.getAttribute('aria-pressed'),
+             title: loopBtn.getAttribute('title'),
+           } : null);
+         expect('loop glyph uses the supplied 24-grid path',
+           loopBtn.querySelector('svg')?.getAttribute('viewBox') === '0 0 24 24' &&
+             loopBtn.querySelector('svg path')?.getAttribute('d') ===
+               'M17 2.5 20.5 6 17 9.5M3.5 12v-1.5a4.5 4.5 0 0 1 4.5-4.5h12.5M7 21.5 3.5 18 7 14.5M20.5 12v1.5A4.5 4.5 0 0 1 16 18H3.5',
+           loopBtn.querySelector('svg path')?.getAttribute('d'));
+
+         loopBtn.click();
+         await until(
+           () => tab._elements[0].loop === true && loopBtn.getAttribute('aria-pressed') === 'true' && loopBtn.classList.contains('on'),
+           'loop on',
+         );
+         expect('loop click sets element.loop and burgundy .on state',
+           tab._elements[0].loop === true && loopBtn.classList.contains('on') &&
+             loopBtn.getAttribute('aria-pressed') === 'true' &&
+             loopBtn.getAttribute('title') === 'Loop on');
+         expect('enabling loop installs the self-removing loop guard',
+           chrome._mock.scriptingCalls.some((c) => c.func === 'installLoopGuard' && c.target.tabId === tab.id));
+
+         // Reset + boost + PiP all showing must stay on one line.
+         row.querySelector('.rate-inc').click();
+         await until(() => !row.querySelector('.rate-reset').hidden, 'reset visible');
+         await chrome.storage.session.set({ boosts: { [tab.id]: { gain: 200, state: 'active' } } });
+         await until(() => row.querySelector('.boost-btn').classList.contains('active'), 'boost active');
+         const visibleControls = [...row.querySelectorAll('.card-controls > *')].filter(
+           (el) => !el.hidden && getComputedStyle(el).display !== 'none',
+         );
+         const centers = visibleControls.map((el) => {
+           const r = el.getBoundingClientRect();
+           return Math.round(r.top + r.height / 2);
+         });
+         expect('controls row does not wrap with reset, boost and PiP showing',
+           !row.querySelector('.rate-reset').hidden && !row.querySelector('.pip').hidden &&
+             new Set(centers).size === 1 &&
+             visibleControls.some((el) => el.classList.contains('loop')),
+           { centers, pipHidden: row.querySelector('.pip').hidden, resetHidden: row.querySelector('.rate-reset').hidden });
+         await chrome.storage.session.set({ boosts: {} });
+         row.querySelector('.rate-reset').click();
+         await until(() => row.querySelector('.rate-reset').hidden, 'reset hidden');
+
+         // Turn ours off, then let the page set loop itself: state comes from
+         // element.loop, and the page's loop is never claimed by the guard.
+         loopBtn.click();
+         await until(() => tab._elements[0].loop === false && loopBtn.getAttribute('aria-pressed') === 'false', 'loop off');
+         tab._elements[0].loop = true;
+         row.querySelector('.vol-btn').click(); // open popover -> fresh ping
+         await until(() => loopBtn.getAttribute('aria-pressed') === 'true', 'page-set loop reflected');
+         expect('page-set loop shows on and stays page-owned',
+           loopBtn.classList.contains('on') && tab._elements[0].__mcpLoopOwned !== true,
+           { owned: tab._elements[0].__mcpLoopOwned });
+         tab._elements[0].loop = false;
+         row.querySelector('.vol-btn').click(); // close
+         row.querySelector('.vol-btn').click(); // reopen -> fresh ping
+         await until(() => loopBtn.getAttribute('aria-pressed') === 'false', 'page loop off reflected');
+
+         // Disabled during .ad-showing
+         tab._frames.get(0)._adShowing = true;
+         row.querySelector('.vol-btn').click(); // close
+         row.querySelector('.vol-btn').click(); // reopen -> ping
+         await until(() => loopBtn.disabled && loopBtn.title === 'Loop disabled during ads', 'ad disables loop');
+         expect('loop button is disabled during .ad-showing', loopBtn.disabled && loopBtn.title === 'Loop disabled during ads');
+         tab._frames.get(0)._adShowing = false;
+         row.querySelector('.vol-btn').click(); // close
+         row.querySelector('.vol-btn').click(); // reopen -> ping
+         await until(() => !loopBtn.disabled, 'ad end re-enables loop');
+         expect('loop button re-enables after the ad', !loopBtn.disabled);
+
+         // Disabled on live streams
+         const liveTab = chrome._mock.addTab({
+           title: 'Loop live stream',
+           url: 'https://example.com/live',
+           elements: [{ tag: 'VIDEO', playing: true, time: 5, duration: Infinity }],
+         });
+         chrome._mock.fireUpdated(liveTab.id, { audible: true });
+         await until(() => {
+           const r = rowFor('Loop live stream');
+           return r && r.querySelector('.card-timeline')?.classList.contains('live') ? r : null;
+         }, 'live row ready');
+         const liveLoop = rowFor('Loop live stream').querySelector('.loop');
+         expect('loop is disabled on live streams',
+           liveLoop.disabled && liveLoop.title === 'Loop is unavailable on live streams',
+           { disabled: liveLoop.disabled, title: liveLoop.title });
+
+         // Disabled with no media element
+         const silentTab = chrome._mock.addTab({
+           title: 'Loop no element',
+           url: 'https://example.com/no-element',
+         });
+         chrome._mock.fireUpdated(silentTab.id, { audible: true });
+         await until(() => !!rowFor('Loop no element'), 'no-element row listed');
+         await sleep(80);
+         const emptyLoop = rowFor('Loop no element').querySelector('.loop');
+         expect('loop is disabled when there is no element', emptyLoop.disabled, { disabled: emptyLoop.disabled });
+
+         await chrome.tabs.remove(tab.id);
+         await chrome.tabs.remove(liveTab.id);
+         await chrome.tabs.remove(silentTab.id);
+         await sleep(50);
+         return { failures };
+       })()`,
+      true,
+      45000,
+    );
+    if (loopUi?.failures?.length) {
+      failed = true;
+      console.error(`FAIL  popup v2.5 loop button: ${JSON.stringify(loopUi)}`);
+    } else {
+      console.log('  ok  popup v2.5 loop: order/size/icon/aria, element truth, guard injection, no-wrap layout, ad/live/no-element disable');
+    }
+
+    // Injected loop guard in a real document: URL/v changes clear only our
+    // loop, page-owned loops survive, ads suspend and restore, teardown is clean.
+    const guardTarget = await cdp.send('Target.createTarget', {
+      url: `http://127.0.0.1:${SERVE_PORT}/test/media-audio.html`,
+    });
+    const guardSession = (
+      await cdp.send('Target.attachToTarget', { targetId: guardTarget.targetId, flatten: true })
+    ).sessionId;
+    await cdp.send('Runtime.enable', {}, guardSession);
+    await waitFor(() => evalIn(cdp, guardSession, `document.readyState === 'complete' && !!document.querySelector('audio')`));
+    const guardResult = await evalIn(
+      cdp,
+      guardSession,
+      `(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const { installLoopGuard } = await import('/extension/lib/loop.js');
+         const audio = document.querySelector('audio');
+         const failures = [];
+         const expect = (name, ok, detail) => {
+           if (!ok) failures.push(detail === undefined ? name : name + ':' + JSON.stringify(detail));
+         };
+         history.replaceState({}, '', '/test/media-audio.html?v=first');
+         audio.loop = true;
+         audio.__mcpLoopOwned = true;
+         globalThis.__mcpLoopElement = audio;
+         const first = installLoopGuard();
+         expect('guard installs for an owned loop', first.guarded === true && !!window.__mcpLoopGuard);
+
+         // Ad marker: suspend (no ad loop), then restore when it ends.
+         const player = document.createElement('div');
+         player.className = 'player';
+         document.body.append(player);
+         player.classList.add('ad-showing');
+         await sleep(30);
+         expect('guard suspends our loop during .ad-showing',
+           audio.loop === false && !!window.__mcpLoopGuard, { loop: audio.loop });
+         player.classList.remove('ad-showing');
+         await sleep(30);
+         expect('guard restores our loop after the ad', audio.loop === true);
+
+         // Video change (YouTube v parameter) turns our loop off, even with no popup.
+         history.pushState({}, '', '/test/media-audio.html?v=second');
+         window.dispatchEvent(new PopStateEvent('popstate'));
+         await sleep(30);
+         expect('v-parameter change clears our loop and self-removes',
+           audio.loop === false && !window.__mcpLoopGuard && audio.__mcpLoopOwned !== true && !globalThis.__mcpLoopElement,
+           { loop: audio.loop, guard: !!window.__mcpLoopGuard, owned: audio.__mcpLoopOwned });
+
+         // A loop the page set itself is never claimed or cleared.
+         audio.loop = true;
+         delete audio.__mcpLoopOwned;
+         globalThis.__mcpLoopElement = null;
+         const ignored = installLoopGuard();
+         history.pushState({}, '', '/test/media-audio.html?v=third');
+         window.dispatchEvent(new PopStateEvent('popstate'));
+         await sleep(30);
+         expect('page-set loop is never owned or turned off',
+           ignored.guarded === false && audio.loop === true && audio.__mcpLoopOwned !== true);
+
+         // URL elsewhere: full URL identifies the track.
+         history.replaceState({}, '', '/test/media-audio.html?clip=one');
+         audio.loop = true;
+         audio.__mcpLoopOwned = true;
+         globalThis.__mcpLoopElement = audio;
+         installLoopGuard();
+         history.pushState({}, '', '/test/media-audio.html?clip=two');
+         window.dispatchEvent(new PopStateEvent('popstate'));
+         await sleep(30);
+         expect('URL change elsewhere clears our loop',
+           audio.loop === false && !window.__mcpLoopGuard && audio.__mcpLoopOwned !== true);
+
+         // The page turning our loop off releases ownership and self-removes.
+         history.replaceState({}, '', '/test/media-audio.html?clip=one');
+         audio.loop = true;
+         audio.__mcpLoopOwned = true;
+         globalThis.__mcpLoopElement = audio;
+         installLoopGuard();
+         audio.loop = false;
+         await sleep(30);
+         expect('page turning off our loop self-removes the guard',
+           audio.loop === false && !window.__mcpLoopGuard && audio.__mcpLoopOwned !== true,
+           { loop: audio.loop, guard: !!window.__mcpLoopGuard, owned: audio.__mcpLoopOwned });
+         player.remove();
+         return { failures };
+       })()`,
+      true,
+      20000,
+    );
+    if (guardResult?.failures?.length) {
+      failed = true;
+      console.error(`FAIL  loop guard: ${JSON.stringify(guardResult)}`);
+    } else {
+      console.log('  ok  loop guard: v/URL changes clear only our loop, page-set loop survives, ads suspend/restore, self-removes');
     }
 
     // let any async fallout surface

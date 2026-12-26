@@ -29,6 +29,7 @@ for (const rel of [
   'lib/settings.js',
   'lib/speed.js',
   'lib/manager.js',
+  'lib/loop.js',
   'lib/identify.js',
   'lib/signature.js',
   'lib/providers.js',
@@ -261,6 +262,7 @@ ok('settings defaults (all v2.4 cleanup switches off, away mode off) and normali
 const pageSrc = readFileSync(join(ext, 'lib', 'page.js'), 'utf8');
 const adapterSrc = readFileSync(join(ext, 'lib', 'adapters.js'), 'utf8');
 const managerSrc = readFileSync(join(ext, 'lib', 'manager.js'), 'utf8');
+const loopSrc = readFileSync(join(ext, 'lib', 'loop.js'), 'utf8');
 
 // module-scope declared names of a file: top-level (column-0) declarations
 // and import bindings — the identifiers an injected function must never
@@ -326,6 +328,11 @@ if (!/export function installSpeedManager\(/.test(managerSrc)) {
 } else {
   checkSelfContained('lib/manager.js', managerSrc, ['installSpeedManager']);
 }
+if (!/export function installLoopGuard\(/.test(loopSrc)) {
+  fail('lib/loop.js must export installLoopGuard');
+} else {
+  checkSelfContained('lib/loop.js', loopSrc, ['installLoopGuard']);
+}
 
 // drift guard: the media-collection walk and the site-button checker are
 // deliberately inlined into every injected function ("keep them identical" —
@@ -344,8 +351,8 @@ for (const block of pageIifes) {
   else if (block.includes("'video'")) videoCopies++;
   else fail('lib/page.js: unrecognized collection IIFE (neither video,audio nor video)');
 }
-if (standardCopies.length !== 9 || videoCopies !== 1) {
-  fail(`lib/page.js: expected 9 standard + 1 video collection copies, found ${standardCopies.length} + ${videoCopies}`);
+if (standardCopies.length !== 10 || videoCopies !== 1) {
+  fail(`lib/page.js: expected 10 standard + 1 video collection copies, found ${standardCopies.length} + ${videoCopies}`);
 }
 if (standardCopies.length && new Set(standardCopies).size !== 1) {
   const first = standardCopies[0];
@@ -375,7 +382,7 @@ if (siteButtonCopies.length === 2 && siteButtonCopies[0] !== siteButtonCopies[1]
   fail('lib/page.js: the siteButtonState copies in pageProbe and pagePing have diverged');
 }
 ok(
-  `page.js + adapters.js + manager.js functions self-contained (${pageFns.length + new Set(adapterFns).size + 1} injected); collection copies in sync (9+1+1), siteButtonState in sync (2)`,
+  `page.js + adapters.js + manager.js + loop.js functions self-contained (${pageFns.length + new Set(adapterFns).size + 2} injected); collection copies in sync (10+1+1), siteButtonState in sync (2)`,
 );
 
 // One selector mapping and one serialized transport function drive every
@@ -408,6 +415,7 @@ const extFiles = {
   'lib/page.js': pageSrc,
   'lib/adapters.js': adapterSrc,
   'lib/manager.js': managerSrc,
+  'lib/loop.js': loopSrc,
   'lib/speed.js': readFileSync(join(ext, 'lib', 'speed.js'), 'utf8'),
   'lib/settings.js': readFileSync(join(ext, 'lib', 'settings.js'), 'utf8'),
   'lib/identify.js': readFileSync(join(ext, 'lib', 'identify.js'), 'utf8'),
@@ -421,6 +429,7 @@ const MESSAGE_CONTRACT = {
   'mcp-speed-sync': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-speed-apply': { send: ['background.js'], receive: ['lib/manager.js'] },
   'mcp-speed-disconnect': { send: ['background.js'], receive: ['lib/manager.js'] },
+  'mcp-loop-check': { send: ['background.js'], receive: ['lib/loop.js'] },
   'mcp-boost-start': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-boost-mute': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-boost-gain': { send: ['popup.js'], receive: ['background.js'] },
@@ -441,6 +450,7 @@ const MESSAGE_CONTRACT = {
   'mcp-identify-start': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-identify-cancel': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-identify-history-delete': { send: ['popup.js'], receive: ['background.js'] },
+  'mcp-identify-history-note': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-identify-history-clear': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-away-cancel': { send: ['popup.js'], receive: ['background.js'] },
   'mcp-away-dismiss': { send: ['popup.js'], receive: ['background.js'] },

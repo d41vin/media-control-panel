@@ -25,6 +25,7 @@ function fakeMedia(tag, props) {
     volume: props.volume ?? 1,
     playbackRate: props.rate ?? 1,
     defaultPlaybackRate: props.defaultRate ?? 1,
+    loop: !!props.loop,
     readyState: props.readyState ?? 4,
     isConnected: true,
     title: props.title ?? '',
@@ -70,6 +71,7 @@ function fakeTab(def) {
     url: def.url,
     favIconUrl: def.favicon ?? null,
     audible: false,
+    _staleAudible: false,
     active: !!def.active,
     mutedInfo: def.muted ? { muted: true, reason: 'extension' } : { muted: false, reason: '' },
     _injectable: def.injectable !== false,
@@ -156,6 +158,7 @@ function fakeTab(def) {
       trackIndex,
       title: currentTrack.title ?? frameDef.title ?? def.title,
       artwork: currentTrack.artwork ?? frameDef.artwork ?? null,
+      _adShowing: !!frameDef.adShowing,
       setTrack(index) {
         setTrack(this, index);
       },
@@ -228,6 +231,7 @@ function fakeTab(def) {
         return candidates(frame, sel); // no shadow roots in the fake pages
       },
       querySelector(sel) {
+        if (sel === '.ad-showing') return frame._adShowing ? { className: 'ad-showing' } : null;
         return candidates(frame, sel)[0] ?? null;
       },
       getElementById(id) {
@@ -262,6 +266,7 @@ function fakeTab(def) {
   };
   Object.defineProperty(tab, 'audible', {
     get() {
+      if (this._staleAudible === true) return true;
       return (
         !this.mutedInfo.muted &&
         [...this._frames.values()].some((f) => f._elements.some((el) => !el.paused && !el.ended))
@@ -566,7 +571,7 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
         // a test-installed one-shot failure (see failNextExecuteScript) —
         // thrown BEFORE running the function, like the real API
         const failOnce = chrome._mock._failOnce;
-        if (failOnce && failOnce.tabId === target.tabId) {
+        if (failOnce && failOnce.tabId === target.tabId && (!failOnce.func || failOnce.func === func?.name)) {
           chrome._mock._failOnce = null;
           (chrome._mock._failLog ??= []).push({ func: func?.name, msg: failOnce.message });
           throw new Error(failOnce.message);
@@ -805,8 +810,8 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
     /** Fail the next executeScript for this tab with this error (once) —
           the deterministic way to exercise the worker's transient-failure
           retry classification. */
-      failNextExecuteScript(tabId, message) {
-        this._failOnce = { tabId, message };
+      failNextExecuteScript(tabId, message, func = null) {
+        this._failOnce = { tabId, message, func };
       },
       /**
        * Capture the next matching injection's result, then hold its response.
@@ -875,6 +880,19 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
         if (!el) return;
         el.paused = !el.paused;
         fireUpdated(id, { audible: t.audible });
+      },
+      /** Keep a tab reporting audible=true (Chrome's lag after sound stops). */
+      setStaleAudible(id, stale = true) {
+        const t = tabs.get(id);
+        if (!t) return;
+        t._staleAudible = stale === true;
+        fireUpdated(id, { audible: t.audible });
+      },
+      /** Toggle YouTube's .ad-showing marker on the primary frame. */
+      setAdShowing(id, showing = true) {
+        const t = tabs.get(id);
+        if (!t) return;
+        for (const frame of t._frames.values()) frame._adShowing = showing === true;
       },
       mute(id) {
         const t = tabs.get(id);
