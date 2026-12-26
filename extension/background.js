@@ -37,6 +37,7 @@ import {
   IDENTIFY_KEY,
   SHORTCUT_KEY,
   addHistoryEntry,
+  setHistoryNote,
 } from './lib/identify.js';
 import {
   BOOST_ERROR_CLEAR_MS,
@@ -1960,6 +1961,12 @@ async function routeMessage(msg, sender) {
       await mutateHistory((history) => history.filter((e) => e?.id !== msg.id));
       return;
     }
+    case 'mcp-identify-history-note': {
+      if (typeof msg.id !== 'string') return;
+      const note = typeof msg.note === 'string' ? msg.note : '';
+      await mutateHistory((history) => setHistoryNote(history, msg.id, note));
+      return;
+    }
     case 'mcp-identify-history-clear': {
       await mutateHistory(() => []);
       return;
@@ -2033,12 +2040,15 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
   // same-document transition: the page keeps its override (R2/R3), and the
   // boost keeps running (tab-level capture)
   if (enforcementNeeded()) void syncSpeedTab(details.tabId);
+  // an injected loop guard compares the new URL against its track identity
+  void sendToTab(details.tabId, { type: 'mcp-loop-check' });
 });
 
 chrome.webNavigation.onReferenceFragmentUpdated.addListener((details) => {
   if (details.frameId !== 0 || details.tabId < 0) return;
   // hash-only change: still the same document — the override survives, and
   // the boost survives (tab-level capture)
+  void sendToTab(details.tabId, { type: 'mcp-loop-check' });
 });
 
 /** Record a subframe's committed document (frameId > 0). */

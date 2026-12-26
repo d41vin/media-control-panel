@@ -111,6 +111,7 @@ export function pageProbe(site) {
     muted: !!el.muted,
     volume: el.volume,
     rate: el.playbackRate,
+    loop: !!el.loop,
     hasVideo: el.tagName === 'VIDEO',
     title:
       el.title ||
@@ -118,12 +119,19 @@ export function pageProbe(site) {
       document.title ||
       null,
   }));
+  let adShowing = false;
+  try {
+    adShowing = !!document.querySelector('.ad-showing');
+  } catch {
+    // non-DOM stand-ins / unusual documents: no ad marker
+  }
   return {
     docTitle: document.title,
     pip: !!document.pictureInPictureElement,
     artwork,
     elements,
     siteButtons,
+    adShowing,
   };
 }
 
@@ -197,6 +205,12 @@ export function pagePing(site) {
   };
   const el = els.find((m) => !m.paused && !m.ended) || els[0];
   if (!el) return { present: false };
+  let adShowing = false;
+  try {
+    adShowing = !!document.querySelector('.ad-showing');
+  } catch {
+    // non-DOM stand-ins / unusual documents: no ad marker
+  }
   return {
     present: true,
     elementId: identityFor(el),
@@ -207,7 +221,9 @@ export function pagePing(site) {
     volume: el.volume,
     muted: !!el.muted,
     rate: el.playbackRate,
+    loop: !!el.loop,
     pip: !!document.pictureInPictureElement,
+    adShowing,
     siteButtons: site
       ? { next: siteButtonState(site.next), prev: siteButtonState(site.prev) }
       : null,
@@ -481,6 +497,68 @@ export function pageSetMuted({ muted }) {
   if (!el) return { acted: false };
   el.muted = !!muted;
   return { acted: true, muted: el.muted };
+}
+
+/**
+ * Loop the primary media element on its track. Ownership is marked in the
+ * isolated world so the injected loop guard can tell our loop from one the
+ * page set itself (and never clears a page-owned loop).
+ */
+export function pageSetLoop({ loop } = {}) {
+  const els = (() => {
+    // root worklist: every open shadow root is another root to search, so
+    // media nested inside component-in-component players is reached too
+    const found = [];
+    const seen = new Set();
+    const roots = [document];
+    while (roots.length) {
+      const root = roots.pop();
+      for (const el of root.querySelectorAll('video, audio')) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          if (el.isConnected) found.push(el);
+        }
+      }
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot && !seen.has(el.shadowRoot)) {
+          seen.add(el.shadowRoot);
+          roots.push(el.shadowRoot);
+        }
+      }
+    }
+    return found;
+  })();
+  const el = els.find((m) => !m.paused && !m.ended) || els[0];
+  if (!el) return { acted: false };
+  const next = !!loop;
+  try {
+    if (next) {
+      const prev = globalThis.__mcpLoopElement;
+      if (prev && prev !== el) {
+        try {
+          if (prev.__mcpLoopOwned === true) prev.loop = false;
+          delete prev.__mcpLoopOwned;
+        } catch {
+          // detached/wrapped previous element
+        }
+      }
+      el.loop = true;
+      el.__mcpLoopOwned = true;
+      globalThis.__mcpLoopElement = el;
+    } else {
+      el.loop = false;
+      delete el.__mcpLoopOwned;
+      if (globalThis.__mcpLoopElement === el) globalThis.__mcpLoopElement = null;
+    }
+  } catch {
+    return { acted: false };
+  }
+  try {
+    globalThis.__mcpLoopGuard?.check?.();
+  } catch {
+    // guard is optional; the popup installs it after enabling
+  }
+  return { acted: true, loop: !!el.loop };
 }
 
 /** Toggle Picture-in-Picture on the primary video. */

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Media Control Panel",
-  "version": "2.4.0",
-  "description": "Every tab playing media in one popup — play, pause, seek, volume, global and per-page speed, tab boost, mute, song identification, YouTube cleanup and an away timer.",
+  "version": "2.5.0",
+  "description": "Every tab playing media in one popup — play, pause, loop, seek, volume, global and per-page speed, tab boost, mute, song identification with notes, YouTube cleanup and an away timer.",
   "minimum_chrome_version": "123",
   "permissions": ["scripting", "storage", "activeTab", "tabCapture", "offscreen", "webNavigation", "idle", "alarms"],
   "host_permissions": ["<all_urls>"],

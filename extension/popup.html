@@ -183,7 +183,7 @@
         <div class="setting setting-stack">
           <div class="setting-text">
             <span id="set-away-mode-label" class="setting-label">Mode</span>
-            <p>Watching without touching the mouse or keyboard counts as away.</p>
+            <p id="set-away-mode-help">Pause everything automatically.</p>
           </div>
           <div class="segmented" role="radiogroup" aria-labelledby="set-away-mode-label">
             <button type="button" class="seg" data-away-mode-value="off" role="radio" aria-checked="true">Off</button>
@@ -191,7 +191,7 @@
             <button type="button" class="seg" data-away-mode-value="timer" role="radio" aria-checked="false">After a set time</button>
           </div>
         </div>
-        <div class="setting setting-stack">
+        <div id="set-away-duration-row" class="setting setting-stack" hidden>
           <div class="setting-text">
             <span id="set-away-duration-label" class="setting-label">Duration</span>
           </div>

@@ -23,8 +23,10 @@ import {
   pageSeekBy,
   pageSetVolume,
   pageSetMuted,
+  pageSetLoop,
   pagePiP,
 } from './lib/page.js';
+import { installLoopGuard } from './lib/loop.js';
 import { adapterFor } from './lib/adapters.js';
 import {
   AWAY_CUSTOM_HOURS_MAX,
@@ -39,12 +41,15 @@ import {
   AUDD_KEY,
   HISTORY_KEY,
   IDENTIFY_KEY,
+  NOTE_MAX,
   SHORTCUT_KEY,
   STATUS_KEY,
   exportCsv,
   exportJson,
   exportText,
+  noteText,
   searchLinks,
+  setHistoryNote,
   songLine,
   sourceWithTime,
 } from './lib/identify.js';
@@ -69,6 +74,10 @@ import {
 // then demotes the row to truthful paused state instead of a phantom
 // "playing" card with frozen readouts.
 const PRESENT_MISS_REPROBE = 3;
+// Chrome can keep tabs.audible true for a moment after sound stops. After we
+// observe an element go playing -> paused, ignore that stale tab-level signal
+// for this row for 3 s (a probe/ping/command reporting playing ends it early).
+const AUDIBLE_HOLD_MS = 3000;
 
 const listEl = document.getElementById('list');
 const emptyEl = document.getElementById('empty');
@@ -123,6 +132,8 @@ const awayRow = document.getElementById('away-row');
 const awayText = document.getElementById('away-text');
 const awayAction = document.getElementById('away-action');
 const awayModeButtons = [...document.querySelectorAll('[data-away-mode-value]')];
+const awayModeHelp = document.getElementById('set-away-mode-help');
+const awayDurationRow = document.getElementById('set-away-duration-row');
 const awayDurationButtons = [...document.querySelectorAll('[data-away-duration-value]')];
 const awayCustomRow = document.getElementById('set-away-custom-row');
 const awayCustomHours = document.getElementById('set-away-custom-hours');
@@ -151,6 +162,7 @@ const ICONS = {
   speakerX: svg(`${SPEAKER}<path d="m15.5 9.5 5 5M20.5 9.5l-5 5"/>`),
   vol: svg('<path d="M6 4v8M6 17v3M12 4v3M12 12v8M18 4v10M18 19v1"/><circle cx="6" cy="14.5" r="2.25"/><circle cx="12" cy="9.5" r="2.25"/><circle cx="18" cy="16.5" r="2.25"/>'),
   boost: svg('<path d="M13 3 5 13.5h6L10 21l8-10.5h-6z"/>'),
+  loop: svg('<path d="M17 2.5 20.5 6 17 9.5M3.5 12v-1.5a4.5 4.5 0 0 1 4.5-4.5h12.5M7 21.5 3.5 18 7 14.5M20.5 12v1.5A4.5 4.5 0 0 1 16 18H3.5"/>'),
   pip: svg(`<rect x="3" y="5" width="18" height="14" rx="3"/><rect ${solid} x="11.5" y="11.5" width="7" height="5" rx="1.25"/>`),
   menu: svg(`<circle ${solid} cx="5" cy="12" r="1.7"/><circle ${solid} cx="12" cy="12" r="1.7"/><circle ${solid} cx="19" cy="12" r="1.7"/>`),
   pin: svg('<path d="M8.5 4h7M9.5 4v5.5L7 13v2h10v-2l-2.5-3.5V4M12 15v5.5"/>'),
@@ -188,6 +200,8 @@ let auddKeySaved = false;
 let identifyStatus = null;
 let historySearch = '';
 let expandedSongId = null;
+let editingNoteId = null;
+let noteDraft = '';
 let clearConfirming = false;
 let detailsKey = null;
 let exportOpen = false;
@@ -318,6 +332,47 @@ function setDisabled(node, disabled) {
 function setInputValue(input, value) {
   const next = String(value);
   if (input.value !== next) input.value = next;
+}
+
+// --- pause hold ---------------------------------------------------------------------
+// After an element goes playing -> paused, tab.audible can remain true for a
+// moment (Chrome reacts asynchronously to the audio stopping). The row ignores
+// that stale tab signal for AUDIBLE_HOLD_MS, then runs one more updateRow; a
+// probe, ping or command that reports playing ends the hold immediately.
+
+function startAudibleHold(rec) {
+  if (!rec || rec.audibleHold) return;
+  rec.audibleHold = true;
+  if (rec.audibleHoldTimer !== undefined) clearTimeout(rec.audibleHoldTimer);
+  rec.audibleHoldTimer = setTimeout(() => {
+    rec.audibleHoldTimer = undefined;
+    if (!rec.audibleHold) return;
+    rec.audibleHold = false;
+    if (rows.get(rec.tab.id) === rec) updateRow(rec);
+  }, AUDIBLE_HOLD_MS);
+}
+
+function releaseAudibleHold(rec) {
+  if (!rec) return;
+  if (rec.audibleHoldTimer !== undefined) {
+    clearTimeout(rec.audibleHoldTimer);
+    rec.audibleHoldTimer = undefined;
+  }
+  rec.audibleHold = false;
+}
+
+/** Commit an element-level playing state, maintaining the stale-audible hold. */
+function applyElementPlaying(rec, next) {
+  if (next === true) {
+    releaseAudibleHold(rec);
+  } else if (next === false) {
+    if (!rec.audibleHold && (rec.mediaPlaying === true || rec.playing === true)) {
+      startAudibleHold(rec);
+    }
+  } else {
+    releaseAudibleHold(rec);
+  }
+  rec.mediaPlaying = next;
 }
 
 // --- record shape -----------------------------------------------------------------
@@ -532,6 +587,13 @@ function makeRow(tab) {
   boostBtn.setAttribute('aria-expanded', 'false');
   boostBtn.append(icon('boost'), el('span', 'boost-readout', '100%'));
 
+  const loopBtn = el('button', 'icon-btn loop');
+  loopBtn.type = 'button';
+  loopBtn.title = 'Loop';
+  loopBtn.setAttribute('aria-label', 'Loop');
+  loopBtn.setAttribute('aria-pressed', 'false');
+  loopBtn.replaceChildren(icon('loop'));
+
   const menuBtn = el('button', 'icon-btn menu-btn pop-opener');
   menuBtn.type = 'button';
   menuBtn.title = 'More actions';
@@ -539,7 +601,7 @@ function makeRow(tab) {
   menuBtn.setAttribute('aria-expanded', 'false');
   menuBtn.replaceChildren(icon('menu'));
 
-  controls.append(speedCluster, muteBtn, volBtn, boostBtn, pipBtn, menuBtn);
+  controls.append(speedCluster, loopBtn, muteBtn, volBtn, boostBtn, pipBtn, menuBtn);
 
   // popovers: inline collapsible sections under the controls row
   const volPop = el('div', 'popover vol-pop');
@@ -616,6 +678,7 @@ function makeRow(tab) {
   listEl.append(li);
 
   playBtn.addEventListener('click', (e) => void togglePlay(rows.get(tab.id), { exclusive: e.altKey }));
+  loopBtn.addEventListener('click', () => void toggleLoop(rows.get(tab.id)));
   prevBtn.addEventListener('click', () => void runAdapter(rows.get(tab.id), 'prev'));
   nextBtn.addEventListener('click', () => void runAdapter(rows.get(tab.id), 'next'));
   muteBtn.addEventListener('click', () => void muteTab(rows.get(tab.id)));
@@ -659,6 +722,10 @@ function makeRow(tab) {
     playing: !!tab.audible,
     mediaPlaying: null,
     pip: false,
+    adShowing: false,
+    /** Ignore a stale tab.audible=true after an element pause for 3 s. */
+    audibleHold: false,
+    audibleHoldTimer: undefined,
     openPopover: null,
     adapter: null,
     /** per-direction availability + the frame that owns it: {next, prev: {found, disabled, frameId}} */
@@ -687,6 +754,7 @@ function makeRow(tab) {
       back10,
       fwd10,
       pipBtn,
+      loopBtn,
       pos,
       posReadout,
       timeline: progress,
@@ -1155,6 +1223,8 @@ function invalidateIdentity(rec) {
   rec.playerMuted = null;
   rec.presentMisses = 0;
   rec.mediaPlaying = null;
+  releaseAudibleHold(rec);
+  rec.adShowing = false;
   rec.pip = false;
   stopPing(rec); // probe is already null, so this cannot schedule a stale last ping
 }
@@ -1186,6 +1256,9 @@ function applyTabState(rec, tab) {
   if (tab.index !== undefined) rec.tab.index = tab.index;
   updateRow(rec);
   refreshChrome();
+  // A fresh audible=true while a pause hold is active may be an external
+  // resume; ask the element itself (a ping reporting playing ends the hold).
+  if (tab.audible === true && rec.audibleHold && rec.probe) void pingNow(rec);
   // The old media title/artwork and probe frame targets cannot outrank a new
   // tab title or URL. Reconcile immediately, event-driven rather than polling.
   if (identityChanged) void refreshProbe(rec);
@@ -1245,8 +1318,10 @@ function updateRow(rec) {
   // Two truths, kept apart: tab.audible is tab-level and arrives via events;
   // rec.mediaPlaying is element-level (a muted video plays without being
   // audible) and comes from probes, pings and our own commands. The stale
-  // probe snapshot must never override a newer command or ping.
-  rec.playing = !!tab.audible || rec.mediaPlaying === true;
+  // probe snapshot must never override a newer command or ping. While the
+  // post-pause hold is active, tab.audible is a lagging signal and ignored.
+  const audibleHeld = rec.audibleHold === true && rec.mediaPlaying !== true;
+  rec.playing = rec.mediaPlaying === true || (!audibleHeld && !!tab.audible);
   const probe = rec.probe ? primaryOfProbe(rec.probe) : null;
 
   // title: the media title when it differs from the tab title (song names),
@@ -1355,6 +1430,7 @@ function updateRow(rec) {
   if (wantPing && rec.probe && !rec.ping) startPing(rec);
   if (rec.ping && !wantPing) stopPing(rec);
   syncCard(rec);
+  refreshChrome();
 }
 
 /** Fill a card's values from probe + policy state. The single render path. */
@@ -1443,6 +1519,28 @@ function syncCard(rec) {
       : playerMuted
         ? 'Unmute the page player'
         : 'Mute the page player',
+  );
+
+  // Loop state comes from the element itself (so YouTube's own right-click
+  // loop shows here); disabled on live streams, during ads and without media.
+  const loopActive = !!element?.loop;
+  n.loopBtn.classList.toggle('on', loopActive);
+  setAttr(n.loopBtn, 'aria-pressed', String(loopActive));
+  const loopLive = !!element && element.duration === -1;
+  const loopDisabled = disabled || !element || loopLive || rec.adShowing === true;
+  setDisabled(n.loopBtn, loopDisabled);
+  setAttr(
+    n.loopBtn,
+    'title',
+    !element
+      ? 'Loop'
+      : rec.adShowing
+        ? 'Loop disabled during ads'
+        : loopLive
+          ? 'Loop is unavailable on live streams'
+          : loopActive
+            ? 'Loop on'
+            : 'Loop off',
   );
 
   // Below: values the user may be holding — the render must not fight the
@@ -1601,6 +1699,7 @@ async function pingNow(rec) {
     p.element.muted = !!state.muted;
     p.element.rate = state.rate;
     rec.presentMisses = 0;
+    rec.adShowing = !!state.adShowing;
     if (playerState) {
       // a page without the player surface: the element is the truth
       rec.playerMuted = typeof playerState.muted === 'boolean' ? playerState.muted : null;
@@ -1621,8 +1720,9 @@ async function pingNow(rec) {
     // A read initiated while a play command was pending can refresh element
     // fields but cannot disprove that command's optimistic play/PiP state.
     if (!operation.commandPending && !rec.commandPending) {
-      rec.mediaPlaying = state.playing;
+      applyElementPlaying(rec, state.playing);
       rec.pip = !!state.pip;
+      p.element.loop = !!state.loop;
     }
     if (!rec.dragging) updateRow(rec);
     return state;
@@ -1662,8 +1762,11 @@ function stopPing(rec) {
  */
 async function pauseViaCommand(rec) {
   const operation = beginMediaOperation(rec);
+  const previousMediaPlaying = rec.mediaPlaying;
+  const wasPlaying = rec.playing;
   rec.commandPending = operation.generation;
   rec.mediaPlaying = false;
+  if (wasPlaying) startAudibleHold(rec);
   updateRow(rec);
   try {
     // all frames: media can live in embeds outside the primary frame
@@ -1672,7 +1775,13 @@ async function pauseViaCommand(rec) {
       func: pagePause,
     });
   } catch {
-    // tab gone; onRemoved cleans up
+    // A failed pause must roll back the optimistic state (and hold) instead
+    // of leaving the card pretending the media stopped.
+    if (playCommandCurrent(rec, operation)) {
+      rec.mediaPlaying = previousMediaPlaying;
+      releaseAudibleHold(rec);
+      updateRow(rec);
+    }
   } finally {
     // Only this command may clear its own pending generation. A later play
     // command remains optimistic even if this older response settled last.
@@ -1699,7 +1808,6 @@ async function pauseAll() {
   await Promise.allSettled(jobs);
   pausedByAll = resumable;
   refreshChrome();
-  reorder();
 }
 
 /** Play back only what Pause all paused, then drop the resume state. */
@@ -1709,18 +1817,27 @@ async function resumeAll() {
   refreshChrome();
   await Promise.allSettled([...resumable].map(([tabId, target]) => resumeTab(tabId, target)));
   refreshChrome();
-  reorder();
 }
 
 async function resumeTab(tabId, target) {
   const rec = rows.get(tabId);
   if (!rec) return;
+  const previousMediaPlaying = rec.mediaPlaying;
+  const previousHold = rec.audibleHold;
   const operation = beginMediaOperation(rec);
   rec.commandPending = operation.generation;
   rec.mediaPlaying = true; // optimistic, exactly like togglePlay
+  releaseAudibleHold(rec);
   updateRow(rec);
+  const rollback = () => {
+    if (!playCommandCurrent(rec, operation)) return;
+    rec.mediaPlaying = previousMediaPlaying;
+    releaseAudibleHold(rec);
+    if (previousHold) startAudibleHold(rec);
+    updateRow(rec);
+  };
   try {
-    await chrome.scripting.executeScript({
+    const results = await chrome.scripting.executeScript({
       target:
         target?.frameId !== undefined
           ? { tabId, frameIds: [target.frameId] }
@@ -1728,8 +1845,10 @@ async function resumeTab(tabId, target) {
       func: pagePlay,
       args: [target?.elementId !== undefined ? { elementId: target.elementId } : {}],
     });
+    if (results[0]?.result?.acted !== true) rollback();
   } catch {
-    // tab gone or uninjectable: the next ping restores the known truth
+    // tab gone, uninjectable or the command failed: roll back to the truth
+    rollback();
   } finally {
     if (playCommandCurrent(rec, operation)) {
       rec.commandPending = 0;
@@ -1850,26 +1969,45 @@ async function togglePlay(rec, { exclusive } = {}) {
     return;
   }
   const operation = beginMediaOperation(rec);
+  const previousMediaPlaying = rec.mediaPlaying;
+  const previousHold = rec.audibleHold;
+  const wasPlaying = rec.playing;
   rec.commandPending = operation.generation;
-  rec.mediaPlaying = rec.playing ? false : true;
+  rec.mediaPlaying = !wasPlaying;
+  if (rec.mediaPlaying) releaseAudibleHold(rec);
+  else if (wasPlaying) startAudibleHold(rec);
   updateRow(rec);
-  reorder();
+  const rollback = () => {
+    if (!playCommandCurrent(rec, operation)) return;
+    // nothing toggled (or the command failed): restore the prior truth and
+    // a hold that was active before an optimistic play attempt
+    rec.mediaPlaying = previousMediaPlaying;
+    releaseAudibleHold(rec);
+    if (previousHold) startAudibleHold(rec);
+    updateRow(rec);
+  };
   try {
     const results = await chrome.scripting.executeScript({ target: targetFor(rec), func: pageToggle });
-    const acted = results[0]?.result?.acted === true;
-    if (!acted && playCommandCurrent(rec, operation)) {
-      // nothing toggled: the optimistic flip was wrong (the media vanished
-      // or the tab turned uninjectable) — fall back to the known truth
-      rec.mediaPlaying = null;
-      updateRow(rec);
+    const result = results[0]?.result;
+    const acted = result?.acted === true;
+    if (!acted) rollback();
+    else if (playCommandCurrent(rec, operation)) {
+      // The page's own report wins: a command that reports playing ends any
+      // pause hold at once (and a reported pause keeps the hold for truth).
+      if (result.state === 'played') {
+        rec.mediaPlaying = true;
+        releaseAudibleHold(rec);
+        updateRow(rec);
+      } else if (result.state === 'paused' && rec.mediaPlaying !== false) {
+        rec.mediaPlaying = false;
+        startAudibleHold(rec);
+        updateRow(rec);
+      }
     }
   } catch {
     // Only the command that still owns play may retract its optimistic state;
     // an older response cannot roll back a newer command or document.
-    if (playCommandCurrent(rec, operation)) {
-      rec.mediaPlaying = null;
-      updateRow(rec);
-    }
+    rollback();
   } finally {
     if (playCommandCurrent(rec, operation)) {
       rec.commandPending = 0;
@@ -1901,6 +2039,7 @@ async function playExclusive(rec) {
   }
   if (!played || rows.get(rec.tab.id) !== rec || rec.identityVersion !== operation.identityVersion) return;
   rec.mediaPlaying = true;
+  releaseAudibleHold(rec);
   updateRow(rec);
   const jobs = [...rows.values()]
     .filter((r) => r !== rec && r.playing)
@@ -1908,7 +2047,6 @@ async function playExclusive(rec) {
   await Promise.allSettled(jobs);
   if (rows.get(rec.tab.id) !== rec || rec.identityVersion !== operation.identityVersion) return;
   refreshChrome();
-  reorder();
 }
 
 /** Next/previous track through the site's own player buttons. */
@@ -2064,6 +2202,57 @@ async function togglePlayerMute(rec) {
     if (!mediaOperationCurrent(operation)) return;
   }
   setTimeout(() => void pingNow(rec), 120);
+}
+
+/**
+ * Toggle loop on the primary media element. State is read back from the
+ * element (probe/ping); enabling installs the self-removing page guard that
+ * clears our loop when the track's URL changes and suspends/restores it
+ * around ads. A loop the page set itself is never claimed or turned off by
+ * the guard.
+ */
+async function toggleLoop(rec) {
+  if (!rec?.probe) return;
+  const primary = primaryOfProbe(rec.probe);
+  const element = primary?.element;
+  if (!element) return;
+  if (element.duration === -1 || rec.adShowing) return;
+  const operation = beginMediaOperation(rec);
+  rec.commandPending = operation.generation;
+  const target = !element.loop;
+  element.loop = target; // optimistic element truth
+  updateRow(rec);
+  const rollback = () => {
+    if (!playCommandCurrent(rec, operation)) return;
+    element.loop = !target;
+    updateRow(rec);
+  };
+  try {
+    const applied = await exec(rec, pageSetLoop, { loop: target }, operation);
+    if (!mediaOperationCurrent(operation)) return;
+    if (!applied?.acted) {
+      rollback();
+      return;
+    }
+    if (typeof applied.loop === 'boolean') element.loop = applied.loop;
+    if (element.loop) {
+      try {
+        await chrome.scripting.executeScript({ target: targetFor(rec), func: installLoopGuard });
+      } catch {
+        // guard injection is best-effort; the element loop itself landed
+      }
+    }
+    if (!mediaOperationCurrent(operation)) return;
+    updateRow(rec);
+  } catch {
+    rollback();
+  } finally {
+    if (playCommandCurrent(rec, operation)) {
+      rec.commandPending = 0;
+      updateRow(rec);
+    }
+  }
+  if (mediaOperationCurrent(operation)) setTimeout(() => void pingNow(rec), 120);
 }
 
 /** MAIN-world injection into the primary frame (page-JS player APIs). */
@@ -2538,10 +2727,46 @@ function filteredHistory() {
   const q = historySearch.trim().toLowerCase();
   if (!q) return songHistory;
   return songHistory.filter((e) =>
-    [e.title, e.artist, e.album, e.tabTitle, e.sourceUrl].some((v) =>
+    [e.title, e.artist, e.album, e.tabTitle, e.sourceUrl, noteText(e)].some((v) =>
       String(v ?? '').toLowerCase().includes(q),
     ),
   );
+}
+
+function openNoteEditor(entry) {
+  editingNoteId = entry.id;
+  noteDraft = noteText(entry);
+  renderHistory();
+  const input = historyList.querySelector('.song-note-input');
+  if (input) {
+    input.focus();
+    const end = input.value.length;
+    try {
+      input.setSelectionRange(end, end);
+    } catch {
+      // non-textarea stand-in
+    }
+  }
+}
+
+function closeNoteEditor() {
+  if (editingNoteId === null) return;
+  editingNoteId = null;
+  noteDraft = '';
+  renderHistory();
+}
+
+/** Save through the same store path as Delete (background mutateHistory chain). */
+function saveNote(entry, rawValue) {
+  const value = typeof rawValue === 'string' ? rawValue.trim() : '';
+  const note = value ? value.slice(0, NOTE_MAX) : '';
+  songHistory = setHistoryNote(songHistory, entry.id, note);
+  editingNoteId = null;
+  noteDraft = '';
+  renderHistory();
+  void chrome.runtime
+    .sendMessage({ type: 'mcp-identify-history-note', id: entry.id, note })
+    .catch(() => {});
 }
 
 function historyActions(entry) {
@@ -2564,17 +2789,71 @@ function historyActions(entry) {
   const source = sourceWithTime(entry.sourceUrl, entry.positionSec);
   if (source) add('Source', () => openLink(source));
   wrap.append(grid);
+
+  const note = noteText(entry);
+  if (note) {
+    // whole note, line breaks intact (textContent, never HTML)
+    wrap.append(el('div', 'song-note', note));
+  }
+
+  const foot = el('div', 'song-foot');
+  const noteBtn = el('button', 'text-btn note-btn', note ? 'Edit note' : 'Add note');
+  noteBtn.type = 'button';
+  noteBtn.setAttribute('aria-expanded', String(editingNoteId === entry.id));
+  noteBtn.addEventListener('click', () => openNoteEditor(entry));
   const deleteRow = el('div', 'song-delete');
   const del = el('button', 'text-btn danger', 'Delete');
   del.type = 'button';
   del.addEventListener('click', () => {
     expandedSongId = null;
+    if (editingNoteId === entry.id) {
+      editingNoteId = null;
+      noteDraft = '';
+    }
     songHistory = songHistory.filter((e) => e.id !== entry.id);
     renderHistory();
     void chrome.runtime.sendMessage({ type: 'mcp-identify-history-delete', id: entry.id }).catch(() => {});
   });
   deleteRow.append(del);
-  wrap.append(deleteRow);
+  foot.append(noteBtn, deleteRow);
+  wrap.append(foot);
+
+  if (editingNoteId === entry.id) {
+    const editor = el('div', 'song-note-editor');
+    const input = el('textarea', 'song-note-input');
+    input.rows = 3;
+    input.maxLength = NOTE_MAX;
+    input.placeholder = 'Add a note';
+    input.setAttribute('aria-label', 'Note');
+    input.value = noteDraft; // draft survives re-renders while typing
+    input.addEventListener('input', () => {
+      noteDraft = input.value;
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (editingNoteId === entry.id) saveNote(entry, input.value);
+      } else if (e.key === 'Escape') {
+        // Escape closes only this editor, not the expanded row or Songs view
+        e.preventDefault();
+        e.stopPropagation();
+        if (editingNoteId === entry.id) closeNoteEditor();
+      }
+    });
+    const noteActions = el('div', 'song-note-actions');
+    const save = el('button', 'text-btn primary note-save', 'Save');
+    save.type = 'button';
+    save.addEventListener('click', () => {
+      if (editingNoteId === entry.id) saveNote(entry, input.value);
+    });
+    const cancel = el('button', 'text-btn note-cancel', 'Cancel');
+    cancel.type = 'button';
+    cancel.addEventListener('click', () => closeNoteEditor());
+    noteActions.append(save, cancel);
+    editor.append(input, noteActions);
+    wrap.append(editor);
+  }
   return wrap;
 }
 
@@ -2595,6 +2874,9 @@ function historyRow(entry) {
   info.append(
     el('div', 'song-meta', [fmtWhen(entry.at), hostOf(entry.sourceUrl) || entry.service].filter(Boolean).join(' · ')),
   );
+  const note = noteText(entry);
+  const firstLine = note ? note.split(/\r?\n/)[0] : '';
+  if (!expanded && firstLine) info.append(el('div', 'song-note-preview', firstLine));
   const more = el('span', `song-more${expanded ? ' on' : ''}`);
   more.setAttribute('aria-hidden', 'true');
   more.replaceChildren(icon('menu'));
@@ -2609,32 +2891,61 @@ function historyRow(entry) {
 }
 
 function renderHistory() {
-  const hasHistory = songHistory.length > 0;
-  if (!hasHistory) {
+  // Preserve an in-progress note draft, caret and focus across re-renders
+  // (e.g. a new identification or note store update arriving while typing).
+  const active = document.activeElement;
+  const activeEditor =
+    active && active.classList && active.classList.contains('song-note-input') ? active : null;
+  if (activeEditor) noteDraft = activeEditor.value;
+  const editorSelection = activeEditor
+    ? [activeEditor.selectionStart, activeEditor.selectionEnd, activeEditor.scrollTop]
+    : null;
+  const hadHistory = songHistory.length > 0;
+  if (!hadHistory) {
     expandedSongId = null;
+    editingNoteId = null;
+    noteDraft = '';
     clearConfirming = false;
     if (historySearch) {
       historySearch = '';
       songsSearch.value = '';
     }
+  } else if (editingNoteId !== null && !songHistory.some((e) => e.id === editingNoteId)) {
+    editingNoteId = null;
+    noteDraft = '';
   }
   const entries = filteredHistory();
   historyList.replaceChildren(...entries.map(historyRow));
   setHidden(historyList, entries.length === 0);
   setHidden(historyEmpty, entries.length > 0);
   if (entries.length === 0) {
-    setText(historyEmptyTitle, hasHistory ? 'No matching songs' : 'No songs yet');
-    setHidden(historyEmptyHint, hasHistory);
-    if (!hasHistory) setText(historyEmptyHint, 'Press the note button while something is playing.');
+    setText(historyEmptyTitle, hadHistory ? 'No matching songs' : 'No songs yet');
+    setHidden(historyEmptyHint, hadHistory);
+    if (!hadHistory) setText(historyEmptyHint, 'Press the note button while something is playing.');
   }
-  setHidden(songsSearchWrap, !hasHistory);
-  setHidden(songsExportWrap, !hasHistory);
-  setHidden(historyFoot, !hasHistory);
-  setText(historyCount, hasHistory ? `${songHistory.length} ${songHistory.length === 1 ? 'song' : 'songs'}` : '');
-  setHidden(historyClear, !hasHistory || clearConfirming);
+  setHidden(songsSearchWrap, !hadHistory);
+  setHidden(songsExportWrap, !hadHistory);
+  setHidden(historyFoot, !hadHistory);
+  setText(historyCount, hadHistory ? `${songHistory.length} ${songHistory.length === 1 ? 'song' : 'songs'}` : '');
+  setHidden(historyClear, !hadHistory || clearConfirming);
   setHidden(historyConfirm, !clearConfirming);
   songsExport.disabled = entries.length === 0;
   if (!entries.length) setExportOpen(false);
+  if (activeEditor && editingNoteId !== null) {
+    const nextEditor = historyList.querySelector('.song-note-input');
+    if (nextEditor) {
+      nextEditor.focus();
+      const max = nextEditor.value.length;
+      const start = Math.min(editorSelection?.[0] ?? max, max);
+      const end = Math.min(editorSelection?.[1] ?? max, max);
+      try {
+        nextEditor.setSelectionRange(start, end);
+      } catch {
+        // non-textarea stand-in
+      }
+      if (editorSelection?.[2]) nextEditor.scrollTop = editorSelection[2];
+    }
+  }
 }
 
 function setExportOpen(open) {
@@ -2763,6 +3074,12 @@ function fmtClock(ms) {
   return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
+const AWAY_MODE_HELP = {
+  off: 'Pause everything automatically.',
+  away: "Watching without touching the mouse or keyboard counts as away.",
+  timer: "Pauses when the time is up, whether you're here or not.",
+};
+
 function renderAwaySettings() {
   for (const btn of awayModeButtons) {
     btn.setAttribute('aria-checked', String(btn.dataset.awayModeValue === settings.awayMode));
@@ -2773,9 +3090,14 @@ function renderAwaySettings() {
       value === 'custom' ? settings.awayDuration === 'custom' : Number(value) === settings.awayDuration;
     btn.setAttribute('aria-checked', String(selected));
   }
-  const custom = settings.awayDuration === 'custom';
+  const off = settings.awayMode === 'off';
+  setHidden(awayDurationRow, off);
+  const custom = !off && settings.awayDuration === 'custom';
   setHidden(awayCustomRow, !custom);
   if (custom) setInputValue(awayCustomHours, settings.awayCustomHours);
+  if (awayModeHelp) {
+    setText(awayModeHelp, AWAY_MODE_HELP[settings.awayMode] ?? AWAY_MODE_HELP.off);
+  }
 }
 
 function normalizeAwayState(raw) {
@@ -2914,11 +3236,14 @@ function applyProbe(rec, probe, operation) {
   // As with pings, a probe initiated while play was still pending refreshes
   // element truth without disproving the command's optimistic play/PiP state.
   if (!operation.commandPending && !rec.commandPending) {
-    rec.mediaPlaying = probe ? (primary?.element.playing ?? null) : null;
+    applyElementPlaying(rec, probe ? (primary?.element.playing ?? null) : null);
     rec.pip = probe
-      ? !!probe.frames.find((f) => f.frameId === rec.probe.primaryFrameId)?.pip
+      ? !!probe.frames.find((f) => f.frameId === probe.primaryFrameId)?.pip
       : false;
   }
+  rec.adShowing = probe
+    ? !!probe.frames.find((f) => f.frameId === probe.primaryFrameId)?.adShowing
+    : false;
   updateRow(rec);
   return true;
 }
@@ -3125,6 +3450,12 @@ document.addEventListener('keydown', (e) => {
       setExportOpen(false);
       return;
     }
+    if (editingNoteId !== null) {
+      // Escape closes only the note editor, leaving the history row expanded
+      e.preventDefault();
+      closeNoteEditor();
+      return;
+    }
     if (expandedSongId) {
       e.preventDefault();
       expandedSongId = null;
@@ -3309,6 +3640,9 @@ async function init() {
   });
   historyClearYes.addEventListener('click', () => {
     clearConfirming = false;
+    expandedSongId = null;
+    editingNoteId = null;
+    noteDraft = '';
     songHistory = [];
     renderHistory();
     void chrome.runtime.sendMessage({ type: 'mcp-identify-history-clear' }).catch(() => {});

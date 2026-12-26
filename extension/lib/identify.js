@@ -15,12 +15,26 @@ export const SHORTCUT_KEY = 'identifyShortcutAt';
 
 export const HISTORY_MAX = 1000;
 export const HISTORY_DEDUPE_MS = 10 * 60 * 1000;
+export const NOTE_MAX = 500;
 /** Seconds of audio at which a recognition attempt runs. */
 export const IDENTIFY_ATTEMPTS = [4, 8, 12];
 /** AudD charges per request: one attempt only, at the longest window. */
 export const AUDD_ATTEMPTS = [12];
 
 const text = (v) => (typeof v === 'string' ? v.trim() : '');
+
+/** Normalize a plain-text song note: trimmed, capped, null when empty. */
+export function normalizeNote(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, NOTE_MAX);
+}
+
+/** The note string for display/export ('', never null). */
+export function noteText(entry) {
+  return typeof entry?.note === 'string' ? entry.note : '';
+}
 
 /** Stable identity for "the same song from the same tab". */
 export function songKey(entry) {
@@ -39,7 +53,25 @@ export function addHistoryEntry(history, entry) {
   const existing = list.find((e) => e && songKey(e) === key && at - (e.at ?? 0) < HISTORY_DEDUPE_MS);
   const rest = list.filter((e) => e !== existing);
   const id = existing?.id ?? entry.id ?? crypto.randomUUID();
-  return [{ ...entry, id, at }, ...rest].slice(0, HISTORY_MAX);
+  // A re-identification updates the entry but keeps the user's note.
+  const note = normalizeNote(existing?.note) ?? normalizeNote(entry.note);
+  const merged = { ...entry, id, at };
+  if (note) merged.note = note;
+  else delete merged.note;
+  return [merged, ...rest].slice(0, HISTORY_MAX);
+}
+
+/** Set or remove one history entry's note (pure; returns a new list). */
+export function setHistoryNote(history, id, value) {
+  const list = Array.isArray(history) ? history : [];
+  const note = normalizeNote(value);
+  return list.map((e) => {
+    if (!e || e.id !== id) return e;
+    const next = { ...e };
+    if (note) next.note = note;
+    else delete next.note;
+    return next;
+  });
 }
 
 /** The exact public field set an entry (and every export) may carry. */
@@ -56,6 +88,7 @@ export function publicEntry(e) {
     tabTitle: e.tabTitle ?? null,
     positionSec: e.positionSec ?? null,
     at: e.at ?? null,
+    note: normalizeNote(e.note),
   };
 }
 
@@ -118,7 +151,7 @@ export function csvCell(value) {
 }
 
 export function exportCsv(entries) {
-  const rows = [['Title', 'Artist', 'Album', 'Identified at', 'Source URL', 'Link']];
+  const rows = [['Title', 'Artist', 'Album', 'Identified at', 'Source URL', 'Link', 'Note']];
   for (const e of entries) {
     rows.push([
       e.title,
@@ -127,6 +160,7 @@ export function exportCsv(entries) {
       e.at ? new Date(e.at).toISOString() : '',
       e.sourceUrl,
       primaryLink(e),
+      noteText(e),
     ]);
   }
   // UTF-8 BOM so Excel reads non-Latin titles correctly
@@ -143,7 +177,8 @@ export function exportText(entries) {
       const line = songLine(e);
       const album = text(e.album);
       const link = primaryLink(e);
-      return `${line}${album ? ` (${album})` : ''}${link ? `\r\n${link}` : ''}`;
+      const note = noteText(e);
+      return `${line}${album ? ` (${album})` : ''}${link ? `\r\n${link}` : ''}${note ? `\r\n${note}` : ''}`;
     })
     .join('\r\n\r\n');
 }
