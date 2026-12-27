@@ -9,17 +9,12 @@
 // toolbar, i.e. the real browser bubble, NOT a tab rendering of popup.html —
 // and its content is captured over CDP:
 //
-//   docs/screenshots/popup-card.png      one media card (real popup)
-//   docs/screenshots/popup-volume.png    volume popover: Tab audio / Player audio
-//   docs/screenshots/popup-settings.png  settings panel, light theme
-//   docs/screenshots/popup-settings-dark.png  settings panel, dark theme
-//   docs/screenshots/popup-light.png     light theme, multi-card
-//   docs/screenshots/popup-dark.png      dark theme, multi-card
-//   docs/screenshots/songs/*.png         every Songs state + Settings states,
-//                                        each in dark and light, seeded through
-//                                        the same chrome.storage keys real runs
-//                                        write (the popup itself is the real
-//                                        action popup)
+//   screenshots/dark.png         dark theme, multi-card (real popup)
+//   screenshots/light.png        light theme, multi-card
+//   screenshots/song-match.png   matched song card, light theme
+//   screenshots/settings.png     settings panel, dark theme
+//   screenshots/gallery/         every other state + full light/dark
+//                                Songs/Settings gallery (gitignored)
 //
 // What a CDP screenshot of the popup contains: the popup's own document, at
 // its real size, exactly what the browser renders inside the bubble. The
@@ -41,8 +36,8 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const EXT = existsSync(join(ROOT, 'extension', 'manifest.json')) ? join(ROOT, 'extension') : ROOT;
 const PORT = 9228;
 const SERVE_PORT = 8080;
-const OUT = join(ROOT, 'docs', 'screenshots');
-const SONGS_OUT = join(OUT, 'songs');
+const OUT = join(ROOT, 'screenshots');
+const GALLERY_OUT = join(OUT, 'gallery');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -251,6 +246,7 @@ async function main() {
       await sleep(350);
       const img = await cdp.send('Page.captureScreenshot', { format: 'png' }, s);
       const out = subdir ? join(subdir, name) : join(OUT, name);
+      mkdirSync(dirname(out), { recursive: true });
       writeFileSync(out, Buffer.from(img.data, 'base64'));
       console.log(`wrote ${out}`);
     };
@@ -272,7 +268,7 @@ async function main() {
     await evalIn(cdp, popup.session, `document.getElementById('settings-toggle').click()`);
     await sleep(400);
     await evalIn(cdp, popup.session, `document.activeElement?.blur?.()`);
-    await shot(popup.session, 'popup-card.png');
+    await shot(popup.session, 'popup-card.png', GALLERY_OUT);
     await closeActionPopup(popup.target);
 
     // --- 2..6) real popup with two cards, volume, settings, light/dark -------
@@ -292,35 +288,35 @@ async function main() {
     await evalIn(cdp, popup.session, `((${rowExpr}) || document.querySelector('.row')).querySelector('.player-audio').click()`).catch(() => {});
     await sleep(900);
     await evalIn(cdp, popup.session, `document.activeElement?.blur?.()`);
-    await shot(popup.session, 'popup-volume.png');
+    await shot(popup.session, 'popup-volume.png', GALLERY_OUT);
 
     // settings panel (close any open popover first)
     await evalIn(cdp, popup.session, `[...document.querySelectorAll('.row')].forEach((r) => { if (r.querySelector('.vol-pop').classList.contains('open')) r.querySelector('.vol-btn').click(); })`).catch(() => {});
     await sleep(300);
     await evalIn(cdp, popup.session, `document.getElementById('settings-toggle').click()`);
     await sleep(500);
-    await shot(popup.session, 'popup-settings.png');
+    await shot(popup.session, 'popup-settings-light.png', GALLERY_OUT);
 
     // light + dark multi-card (settings closed, theme via the real selector)
     await evalIn(cdp, popup.session, `document.getElementById('settings-toggle').click()`);
     await evalIn(cdp, popup.session, `document.querySelector('[data-theme-value="light"]').click()`);
     await sleep(500);
     await evalIn(cdp, popup.session, `document.activeElement?.blur?.()`);
-    await shot(popup.session, 'popup-light.png');
+    await shot(popup.session, 'light.png');
     await evalIn(cdp, popup.session, `document.getElementById('settings-toggle').click()`);
     await evalIn(cdp, popup.session, `document.querySelector('[data-theme-value="dark"]').click()`);
     await sleep(300);
     await evalIn(cdp, popup.session, `document.getElementById('settings-toggle').click()`);
     await sleep(500);
     await evalIn(cdp, popup.session, `document.activeElement?.blur?.()`);
-    await shot(popup.session, 'popup-dark.png');
+    await shot(popup.session, 'dark.png');
     await closeActionPopup(popup.target);
 
     // --- 7) Songs state + Settings gallery (dark + light) --------------------
     // Every state is rendered by the real action popup from the same
     // chrome.storage.session/local keys a real run writes. An idle local tab
     // is active so opening Songs cannot auto-start a real capture run.
-    mkdirSync(SONGS_OUT, { recursive: true });
+    mkdirSync(GALLERY_OUT, { recursive: true });
     const idleUrl = `http://localhost:${SERVE_PORT}/test/media-audio.html?shots=idle`;
     const idleTarget = await cdp.send('Target.createTarget', { url: idleUrl });
     const idleSession = (await cdp.send('Target.attachToTarget', { targetId: idleTarget.targetId, flatten: true })).sessionId;
@@ -517,7 +513,7 @@ async function main() {
       await localSet({ settings: baseSettings(theme) });
       const galleryPopup = await openActionPopup([], { waitRows: 0, settleMs: 1500 });
       const ps = galleryPopup.session;
-      const stateShot = (name) => shot(ps, `${name}-${theme}.png`, SONGS_OUT);
+      const stateShot = (name) => shot(ps, `${name}-${theme}.png`, GALLERY_OUT);
 
       await popupClick(ps, '#identify-toggle');
       await waitPopup(
@@ -552,6 +548,7 @@ async function main() {
         `document.querySelector('#songs-status .match-title')?.textContent === 'Midnight City' && document.querySelectorAll('#history-list .song-row').length === 1`,
       );
       await stateShot('match-art');
+      if (theme === 'light') await shot(ps, 'song-match.png');
 
       // match without artwork -> note-icon fallback
       await setIdentify({
@@ -833,10 +830,7 @@ async function main() {
       );
       await sleep(250);
       await stateShot('settings-saved');
-      await shot(
-        ps,
-        theme === 'light' ? 'popup-settings.png' : 'popup-settings-dark.png',
-      );
+      if (theme === 'dark') await shot(ps, 'settings.png');
       await evalIn(
         cdp,
         ps,
@@ -883,7 +877,7 @@ async function main() {
     await captureSongsTheme('light');
     await captureSongsTheme('dark');
 
-    console.log('screenshots written to docs/screenshots/ (real action popup)');
+    console.log('screenshots written to screenshots/ and screenshots/gallery/ (real action popup)');
   } catch (err) {
     console.error('Screenshot failure:', err.message);
     process.exitCode = 1;

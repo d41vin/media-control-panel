@@ -332,7 +332,7 @@
 
     // --- speed policy --------------------------------------------------------------
     // Coordination only — real rate application is covered by the E2E rig.
-    // Reports carry the tab's policy revision (DESIGN.md R1): the harness
+    // Reports carry the tab's policy revision (ARCHITECTURE.md R1): the harness
     // reads the current rev so every fired report is "current" unless a test
     // says else.
     const curRev = async (tabId) =>
@@ -1504,7 +1504,7 @@
     // clearOverride used to notify only the cleared tab: with global 1.00× the
     // other tabs kept live managers — still stamping media, still adopting page
     // rates as overrides, and the stamped defaultPlaybackRate outliving the
-    // lifted policy (DESIGN.md: "Disconnected everywhere when no policy
+    // lifted policy (ARCHITECTURE.md: "Disconnected everywhere when no policy
     // remains").
     await chrome.storage.session.set({ recent: [] });
     await chrome.storage.session.remove('target');

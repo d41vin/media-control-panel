@@ -496,7 +496,7 @@
         if (!msg || typeof msg.type !== 'string') return;
         if (msg.type === 'mcp-speed-page') {
           // refusal knob: a command that never lands drives the popup's
-          // fallback-to-stored-truth path (plan 006)
+          // fallback-to-stored-truth path
           if (chrome._mock.refuseSpeedPage) {
             chrome._mock.refuseSpeedPage = false;
             return;

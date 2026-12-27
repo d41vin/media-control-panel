@@ -2084,7 +2084,7 @@ async function runAdapter(rec, direction) {
   try {
     // Do not leave the pre-click capability actionable while execution and the
     // mandatory reconciliation are in flight. Independent directions keep
-    // their own state and frame ownership (plan 022 semantics stay unchanged).
+    // their own state and frame ownership semantics stay unchanged).
     rec.adapterState = { ...(rec.adapterState ?? {}), [direction]: null };
     updateRow(rec);
     let outcome = null;

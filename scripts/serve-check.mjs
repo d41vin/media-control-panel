@@ -243,12 +243,12 @@ async function main() {
 
     const forbiddenPaths = [
       '/README.md',
-      '/plans/035-fixture-server-host-and-root-restriction.md',
+      '/ARCHITECTURE.md',
       '/.git/config',
       '/package.json',
       '/serve.mjs',
       '/scripts/check.mjs',
-      '/docs/DESIGN.md',
+      '/screenshots/dark.png',
       '/test-sibling/media-page.html',
       '/testing/media-page.html',
       '/extension-evil/popup.js',

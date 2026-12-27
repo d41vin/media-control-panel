@@ -20,7 +20,7 @@
 // exit non-zero.
 //
 // Historical results (2026-10-29, Edge 156, Windows): recorded in
-// docs/RESEARCH.md and the README boost section. The activeTab refusal is a
+// ARCHITECTURE.md and the README boost section. The activeTab refusal is a
 // browser rule, not an Edge quirk.
 
 import { spawn } from 'node:child_process';
@@ -417,7 +417,7 @@ async function main() {
 
     console.log('\n=== capture verification findings ===');
     for (const f of findings) console.log(`  - ${f}`);
-    console.log('(headless E2E additionally covers the truthful error path; audibility needs ears — CHECKLIST #53)');
+    console.log('(headless E2E additionally covers the truthful error path; audibility needs ears - manual loudness check)');
   } catch (err) {
     console.error('verify-capture setup failure:', err.message);
     process.exitCode = 1;

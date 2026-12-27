@@ -10,7 +10,7 @@
 //
 // The rate model (mirrors lib/speed.js precedence rules):
 //   - `expected` is the rate this page should be at (override, else global).
-//     `rev` is this tab's policy revision (see DESIGN.md): override set/clear
+//     `rev` is this tab's policy revision (see ARCHITECTURE.md): override set/clear
 //     and each replacement top-level document advance it, with one navigation
 //     increment even when no override exists. Global-speed fan-out deliberately
 //     does not increment it, preserving native choices during queued applies.

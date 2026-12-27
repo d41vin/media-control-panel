@@ -437,7 +437,7 @@ async function handleBrowserStartup() {
 // (`speedRevs`). Override set/clear and every replacement top-level document
 // advance it exactly once, even when navigation has no override to clear;
 // ordinary global fan-out does not. Applies/reports carry that tab's revision,
-// so queued global applies can still honor native choices (DESIGN.md R1–R7).
+// so queued global applies can still honor native choices (ARCHITECTURE.md R1-R7).
 
 let globalSpeed = SPEED_DEFAULT;
 let overrides = {}; // tabId -> { url, rate, at }
@@ -446,7 +446,7 @@ let overrides = {}; // tabId -> { url, rate, at }
 // override deletion joins that increment. Tab removal clears an override under
 // the same rule, then removes revision bookkeeping. Global fan-out does NOT
 // bump: same-rev queued applies re-read live state so a native choice is still
-// honored. Applies/reports carry the tab's rev (DESIGN.md R1/R7).
+// honored. Applies/reports carry the tab's rev (ARCHITECTURE.md R1/R7).
 let tabRevs = {}; // tabId -> int
 // The tab's last COMMITTED top-level document, as webNavigation.onCommitted
 // reports it: a unique documentId (Chrome 106+, min version 116 here) plus
@@ -647,7 +647,7 @@ async function clearOverride(tabId, resync = true, invalidate = true) {
   }
   if (!enforcementNeeded()) {
     // the policy just lifted: EVERY previously managed tab must tear its
-    // manager down (DESIGN.md: "Disconnected everywhere when no policy
+    // manager down (ARCHITECTURE.md: "Disconnected everywhere when no policy
     // remains") — a lingering manager keeps stamping media and adopting
     // page rates as overrides, and the stamped defaultPlaybackRate survives
     // the policy lift. Sends are direct, never queued: callers include the

@@ -35,7 +35,7 @@ const SERVE_PORT = 8080;
 // - speed-suite.html: native adoption plus nested open-shadow media.
 // - frame-host.html / primary-switch.html: same-origin frame and primary moves.
 // Remote MP4/MP3 and cross-origin YouTube interoperability stay manual in
-// test/media-page.html; no local fixture claims the pending plan-033 live gate.
+// test/media-page.html; no local fixture claims live embedded-YouTube frame-origin support.
 const MEDIA_FIXTURE = '/test/e2e-media.html';
 const MEDIA_URL = `http://127.0.0.1:${SERVE_PORT}${MEDIA_FIXTURE}`;
 
@@ -385,7 +385,10 @@ async function main() {
       throw new Error('no rows after popup open');
     }
 
-    const row = (i) => `document.querySelectorAll('.row')[${i}]`;
+    const rowFor = (needle) =>
+      `[...document.querySelectorAll('.row')].find((r) => r.querySelector('.t-title').textContent.includes(${JSON.stringify(needle)}))`;
+    const rowA = rowFor('Local E2E Fixture');
+    const rowB = rowFor('Audio Fixture');
 
     // --- detection ---------------------------------------------------------
     const rowCount = await evalIn(cdp, popupSession, `document.querySelectorAll('.row').length`);
@@ -513,9 +516,13 @@ async function main() {
     await evalIn(
       cdp,
       popupSession,
-      `[...document.querySelectorAll('.row')].pop()
-         .querySelector('.play')
-         .dispatchEvent(new MouseEvent('click', { bubbles: true, altKey: true }))`,
+      `(() => {
+         const rows = [...document.querySelectorAll('.row')];
+         // Card order puts the current tab (media2) first; fall back to the
+         // last row if the active tab itself has no card.
+         const target = rows.find((r) => r.querySelector('.t-site').hasAttribute('data-current')) ?? rows.pop();
+         target.querySelector('.play').dispatchEvent(new MouseEvent('click', { bubbles: true, altKey: true }));
+       })()`,
     );
     await waitFor(() => evalIn(cdp, mediaSession, `document.querySelectorAll('audio')[0].paused`));
     await waitFor(() => evalIn(cdp, media2Session, `!document.querySelectorAll('audio')[0].paused`), 8000).catch(async (e) => {
@@ -781,7 +788,7 @@ async function main() {
       : 'both media tabs listed after recent-list reload (fallback; live audible adoption not claimed)');
 
     // B: page override via its card stepper
-    await evalIn(cdp, popupSession, `${row(1)}.querySelector('.rate-inc').click()`);
+    await evalIn(cdp, popupSession, `${rowB}.querySelector('.rate-inc').click()`);
     await waitFor(() =>
       evalIn(cdp, media2bSession, `Math.abs(document.querySelector('audio').playbackRate - 2.25) < 0.01`),
     );
@@ -796,7 +803,7 @@ async function main() {
     const ovMarked = await evalIn(
       cdp,
       popupSession,
-      `${row(1)}.querySelector('.speed-cluster').classList.contains('overridden') && !${row(1)}.querySelector('.rate-reset').hidden`,
+      `${rowB}.querySelector('.speed-cluster').classList.contains('overridden') && !${rowB}.querySelector('.rate-reset').hidden`,
     );
     ovMarked
       ? ok('card marks the override (accent + reset-to-global visible)')
@@ -832,7 +839,7 @@ async function main() {
     // (a user nudging the site control again is the same behavior) before
     // failing
     const readout110 = () =>
-      evalIn(cdp, popupSession, `${row(1)}.querySelector('.rate-readout').textContent === '1.10×'`);
+      evalIn(cdp, popupSession, `${rowB}.querySelector('.rate-readout').textContent === '1.10×'`);
     await evalIn(cdp, media2bSession, `document.querySelector('audio').playbackRate = 1.1`);
     if (!(await waitFor(readout110, 15000).catch(() => null))) {
       await evalIn(cdp, media2bSession, `document.querySelector('audio').playbackRate = 1.1`);
@@ -854,7 +861,7 @@ async function main() {
       : bad('overridden page keeps its rate across further global changes', `B=${bStill110}`);
 
     // reset to global
-    await evalIn(cdp, popupSession, `${row(1)}.querySelector('.rate-reset').click()`);
+    await evalIn(cdp, popupSession, `${rowB}.querySelector('.rate-reset').click()`);
     try {
       await waitFor(() =>
         evalIn(cdp, media2bSession, `Math.abs(document.querySelector('audio').playbackRate - 2.75) < 0.01`),
@@ -862,7 +869,7 @@ async function main() {
     } catch {
       const diag = await Promise.all([
         evalIn(cdp, media2bSession, `JSON.stringify({ paused: document.querySelector('audio').paused, rate: document.querySelector('audio').playbackRate, def: document.querySelector('audio').defaultPlaybackRate })`),
-        evalIn(cdp, popupSession, `${row(1)} ? JSON.stringify({ resetHidden: ${row(1)}.querySelector('.rate-reset').hidden, readout: ${row(1)}.querySelector('.rate-readout').textContent }) : 'no row'`),
+        evalIn(cdp, popupSession, `${rowB} ? JSON.stringify({ resetHidden: ${rowB}.querySelector('.rate-reset').hidden, readout: ${rowB}.querySelector('.rate-readout').textContent }) : 'no row'`),
         evalIn(cdp, swSession, `Promise.all([chrome.storage.session.get(['speedOverrides','speedRevs','speedManaged']), chrome.storage.local.get('speed')]).then(([s, l]) => JSON.stringify({ ...s, speed: l.speed }))`, true),
       ]);
       note(`reset-2.75 diagnostics: page=${diag[0]} popup=${diag[1]} session=${diag[2]}`);
@@ -899,7 +906,7 @@ async function main() {
          return true;
        })()`,
     );
-    await evalIn(cdp, popupSession, `${row(0)}.querySelector('.mute').click()`);
+    await evalIn(cdp, popupSession, `${rowA}.querySelector('.mute').click()`);
     await waitFor(() =>
       evalIn(cdp, swSession, `chrome.tabs.get(${muteTabId}).then(t => !!t.mutedInfo?.muted)`, true),
     );
@@ -916,7 +923,7 @@ async function main() {
         cdp,
         popupSession,
         `(() => {
-           const r = ${row(0)};
+           const r = ${rowA};
            return r ? { aria: r.querySelector('.mute').getAttribute('aria-label'), badge: !r.querySelector('.eq-muted').hidden } : null;
          })()`,
       );
@@ -935,7 +942,7 @@ async function main() {
     await evalIn(
       cdp,
       popupSession,
-      `(() => { const v = ${row(0)}.querySelector('.vol'); v.value = '0.4'; v.dispatchEvent(new Event('input', {bubbles:true})); })()`,
+      `(() => { const v = ${rowA}.querySelector('.vol'); v.value = '0.4'; v.dispatchEvent(new Event('input', {bubbles:true})); })()`,
     );
     await sleep(500);
     const muteAfterVolume = await evalIn(
@@ -944,7 +951,7 @@ async function main() {
     muteAfterVolume?.muted === true
       ? ok('element volume is independent of tab mute — the mute stays')
       : bad('element volume is independent of tab mute — the mute stays', JSON.stringify(muteAfterVolume));
-    await evalIn(cdp, popupSession, `${row(0)}.querySelector('.mute').click()`);
+    await evalIn(cdp, popupSession, `${rowA}.querySelector('.mute').click()`);
     await waitFor(() => evalIn(cdp, swSession, `chrome.tabs.query({muted:true}).then(t => t.length === 0)`));
     ok('row unmute restores the tab');
 
@@ -984,8 +991,8 @@ async function main() {
     }
 
     // --- pin target (overflow menu) ------------------------------------------------
-    await evalIn(cdp, popupSession, `${row(0)}.querySelector('.menu-btn').click()`);
-    await evalIn(cdp, popupSession, `${row(0)}.querySelector('.pin').click()`);
+    await evalIn(cdp, popupSession, `${rowA}.querySelector('.menu-btn').click()`);
+    await evalIn(cdp, popupSession, `${rowA}.querySelector('.pin').click()`);
     const target = await evalIn(cdp, swSession, `chrome.storage.session.get('target').then(s => s.target)`, true);
     const pinnedMediaTabId = await evalIn(cdp, swSession, `chrome.tabs.query({url:${JSON.stringify(MEDIA_URL)}}).then(t => t[0].id)`, true);
     target === pinnedMediaTabId
@@ -1005,7 +1012,7 @@ async function main() {
       true,
     );
     if (playB !== 'played') note(`B play() result: ${playB}`);
-    await evalIn(cdp, popupSession, `${row(1)}.querySelector('.rate-inc').click()`);
+    await evalIn(cdp, popupSession, `${rowB}.querySelector('.rate-inc').click()`);
     try {
       await waitFor(() =>
         evalIn(cdp, media2bSession, `Math.abs(document.querySelector('audio').playbackRate - 3) < 0.01`),
@@ -2083,7 +2090,7 @@ async function main() {
     // --- volume boost (plumbing) ---------------------------------------------------------
     // Truth-first: whatever this browser allows, the UI must never show a
     // state the pipeline does not have. Capture audibility itself is a manual
-    // checklist item (headless has no ears). Boost START is offered for the
+    // manual check (headless has no ears). Boost START is offered for the
     // viewed tab only (tabCapture targets need the activeTab grant), so make
     // the media tab the viewed tab and reload the popup to re-query.
     await evalIn(
@@ -2264,8 +2271,8 @@ async function main() {
           ? ok('failed capture releases the offscreen document (no lingering pipeline doc)')
           : bad('failed capture releases the offscreen document (no lingering pipeline doc)', 'offscreen document survived a failed startup');
         const captureSkipReason = HEADED
-          ? 'the browser refused real tab capture; active-pipeline coverage remains unexecuted. Release check: npm run verify-capture and manual CHECKLIST #59d.'
-          : 'headless capture/audibility did not establish an active pipeline; active-pipeline coverage remains unexecuted. Release check: npm run e2e:headed, npm run verify-capture, or manual CHECKLIST #59d.';
+          ? 'the browser refused real tab capture; active-pipeline coverage remains unexecuted. Release check: npm run verify-capture and manual boost-capture check.'
+          : 'headless capture/audibility did not establish an active pipeline; active-pipeline coverage remains unexecuted. Release check: npm run e2e:headed, npm run verify-capture, or manual boost-capture check.';
         for (const name of [
           'boost capture established — chip shows 250% truthfully',
           'offscreen audio document created for the boost pipeline',
@@ -2732,7 +2739,7 @@ async function main() {
     // --- speed regression matrix (deterministic fixture, no network) ------------
     // One continuous scenario over test/speed-suite.html — generated 180 s
     // tones, so nothing ends mid-assert. Covers the shipped state model
-    // (DESIGN.md R1–R7): policy revs, SPA survival, native adoption, resets,
+    // (ARCHITECTURE.md R1-R7): policy revs, SPA survival, native adoption, resets,
     // rapid interactions, popup reopen cycles, managed-tab reachability.
     // The rev/stale-report internals additionally run in the background mock.
     const fix = {};
@@ -3979,9 +3986,9 @@ async function main() {
     }
     if (!HEADED) console.log('RELEASE CHECK NOT EXECUTED: npm run e2e:headed (headed audible/capture acceptance).');
     if (skipped.some((r) => r.name.includes('boost') || r.name.includes('offscreen') || r.name.includes('capture'))) {
-      console.log('RELEASE CHECK NOT EXECUTED: active capture/audibility acceptance — npm run verify-capture and manual CHECKLIST #59d.');
+      console.log('RELEASE CHECK NOT EXECUTED: active capture/audibility acceptance - npm run verify-capture and manual boost-capture check.');
     }
-    console.log('MANUAL CHECK NOT EXECUTED: test/media-page.html remote MP4/MP3 and YouTube-embed interoperability, including the pending plan-033 live frame observation.');
+    console.log('MANUAL CHECK NOT EXECUTED: test/media-page.html remote MP4/MP3 and YouTube-embed interoperability, including the pending live frame-origin observation.');
     if (failed) process.exitCode = 1;
   } catch (err) {
     console.error('E2E setup failure:', err.message);

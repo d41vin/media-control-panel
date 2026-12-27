@@ -2,7 +2,7 @@
 // page-level manager (via the background): one global default plus optional
 // per-page overrides.
 //
-// State ownership (see RESEARCH.md):
+// State ownership (see ARCHITECTURE.md):
 //   - global speed: chrome.storage.local, key 'speed' — survives restarts.
 //   - page overrides: chrome.storage.session, key 'speedOverrides' —
 //     { [tabId]: { url, rate, at } }. Session-scoped by design: they die with
