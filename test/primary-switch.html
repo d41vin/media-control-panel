@@ -37,11 +37,15 @@
       for (const [index, el] of els.entries()) {
         el.src = MEDIA_URL;
         el.volume = index === 0 ? 0.2 : 0.4;
-        el.playbackRate = index === 0 ? 1 : 1.25;
         el.load();
       }
       // blob WebM can report Infinity duration in some Chrome builds
       await Promise.all(els.map(finiteDuration));
+      // Set playbackRate after load()/ready: the media load algorithm resets
+      // playbackRate to defaultPlaybackRate, so an earlier write would vanish.
+      for (const [index, el] of els.entries()) {
+        el.playbackRate = index === 0 ? 1 : 1.25;
+      }
       if (IS_FRAME) els[0].playbackRate = 1.5;
 
       window.mcpPrimary = {
@@ -59,13 +63,13 @@
           old.pause();
           const replacement = old.cloneNode(false);
           replacement.title = title;
-          replacement.playbackRate = rate;
           replacement.volume = 0.6;
           old.replaceWith(replacement);
           els[index] = replacement;
           replacement.src = MEDIA_URL;
           replacement.load();
           await finiteDuration(replacement);
+          replacement.playbackRate = rate;
           await replacement.play();
           return { title: replacement.title, rate: replacement.playbackRate };
         },
