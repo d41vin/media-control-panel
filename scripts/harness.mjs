@@ -2173,6 +2173,113 @@ async function main() {
       console.log('  ok  loop guard: v/URL changes clear only our loop, page-set loop survives, ads suspend/restore, self-removes');
     }
 
+    // --- v2.5.1 card order + current-tab marker --------------------------------
+    const orderTarget = await cdp.send('Target.createTarget', {
+      url: `http://127.0.0.1:${SERVE_PORT}/test/popup-mock.html?order=1`,
+    });
+    const orderSession = (
+      await cdp.send('Target.attachToTarget', { targetId: orderTarget.targetId, flatten: true })
+    ).sessionId;
+    await cdp.send('Runtime.enable', {}, orderSession);
+    await waitFor(() => evalIn(cdp, orderSession, `!!chrome._mock`), 15000);
+    const orderUi = await evalIn(
+      cdp,
+      orderSession,
+      `(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const until = async (fn, label, ms = 6000) => {
+           const end = Date.now() + ms;
+           let last;
+           while (Date.now() < end) {
+             last = await fn();
+             if (last) return last;
+             await sleep(25);
+           }
+           throw new Error(label + ': last=' + JSON.stringify(last));
+         };
+         const failures = [];
+         const expect = (name, ok, detail) => {
+           if (!ok) failures.push(detail === undefined ? name : name + ':' + JSON.stringify(detail));
+         };
+         const titles = () => [...document.querySelectorAll('#list .row .t-title')].map((n) => n.textContent);
+         const rowByTitle = (title) =>
+           [...document.querySelectorAll('#list .row')].find((r) => r.querySelector('.t-title').textContent === title);
+         const markers = () =>
+           [...document.querySelectorAll('#list .row')].map((r) => ({
+             title: r.querySelector('.t-title').textContent,
+             current: r.querySelector('.t-site').hasAttribute('data-current'),
+             before: getComputedStyle(r.querySelector('.t-site'), '::before').content,
+             weight: getComputedStyle(r.querySelector('.t-site'), '::before').fontWeight,
+           }));
+         const initialOrder = [
+           'Order W1 pinned paused',
+           'Order W2 active',
+           'Order W1 playing 1',
+           'Order W1 playing 2',
+           'Order W3 playing',
+           'Order W2 paused',
+           'Order W1 paused low id',
+           'Order W3 paused',
+         ];
+         await until(() => JSON.stringify(titles()) === JSON.stringify(initialOrder), 'initial current-tab order');
+         expect('card order is pinned, current tab, playing, paused with current-window preference',
+           JSON.stringify(titles()) === JSON.stringify(initialOrder), titles());
+         const initialMarkers = markers();
+         const currentMarks = initialMarkers.filter((m) => m.current);
+         expect('only the active tab carries the current-tab marker and This tab · pseudo-text',
+           currentMarks.length === 1 &&
+             currentMarks[0].title === 'Order W2 active' &&
+             currentMarks[0].before.includes('This tab') &&
+             currentMarks[0].weight === '510' &&
+             initialMarkers.filter((m) => !m.current).every((m) => m.before === 'none'),
+           initialMarkers);
+
+         // Play/pause never re-sorts the list.
+         rowByTitle('Order W1 playing 1').querySelector('.play').click();
+         await until(() => rowByTitle('Order W1 playing 1')?.classList.contains('paused'), 'play row pauses');
+         await sleep(60);
+         expect('pausing a card does not re-sort the list',
+           JSON.stringify(titles()) === JSON.stringify(initialOrder), titles());
+         rowByTitle('Order W1 playing 1').querySelector('.play').click();
+         await until(() => !rowByTitle('Order W1 playing 1')?.classList.contains('paused'), 'play row resumes');
+         await sleep(60);
+         expect('playing a card does not re-sort the list',
+           JSON.stringify(titles()) === JSON.stringify(initialOrder), titles());
+
+         // Switching the active tab updates currentWindowId, marker and order.
+         chrome._mock.fireActivated(7); // Order W1 paused low id (window 1)
+         const activatedOrder = [
+           'Order W1 pinned paused',
+           'Order W1 paused low id',
+           'Order W1 playing 1',
+           'Order W1 playing 2',
+           'Order W2 active',
+           'Order W3 playing',
+           'Order W2 paused',
+           'Order W3 paused',
+         ];
+         await until(() => JSON.stringify(titles()) === JSON.stringify(activatedOrder), 'activation reorder');
+         const afterMarkers = markers();
+         const afterMarks = afterMarkers.filter((m) => m.current);
+         expect('active-tab change updates the marker and current-window ordering',
+           JSON.stringify(titles()) === JSON.stringify(activatedOrder) &&
+             afterMarks.length === 1 &&
+             afterMarks[0].title === 'Order W1 paused low id' &&
+             afterMarks[0].before.includes('This tab') &&
+             afterMarkers.find((m) => m.title === 'Order W2 active')?.current === false,
+           { titles: titles(), markers: afterMarkers });
+         return { failures };
+       })()`,
+      true,
+      30000,
+    );
+    if (orderUi?.failures?.length) {
+      failed = true;
+      console.error(`FAIL  popup v2.5.1 card order: ${JSON.stringify(orderUi)}`);
+    } else {
+      console.log('  ok  popup v2.5.1 card order: pinned → current tab → playing → paused, current-window preference, This tab marker, play/pause keeps order');
+    }
+
     // let any async fallout surface
     await sleep(800);
     const themeOk =

@@ -5,8 +5,10 @@ only their stated assertions; this human pass checks real Chrome, real sites,
 browser-owned UI and **actual audibility**. Through v2.5 the static checks,
 mock harness and E2E cover the new pause hold/rollback, card sizing, loop
 button + injected guard, song notes, away-settings helper/duration and the
-deterministic broken-art harness fix; verification results for the current
-release are recorded in README's verification table. A headed real-YouTube
+deterministic broken-art harness fix; v2.5.1 adds current-tab/current-window
+card ordering and the `This tab · ` marker (static checks and mock harness
+cover both); verification results for the current release are recorded in
+README's verification table. A headed real-YouTube
 v2.5 pass (Chrome 159.0.8154.113, signed out) observed instant pause staying
 paused 350 ms later while `tab.audible` was still true, a full 19 s replay loop,
 playlist Next clearing our loop with the popup closed, and the Loop button
@@ -29,10 +31,11 @@ and reopen the popup (stale assets are the #1 "it's broken" cause).
 | 2 | Card anatomy | Look at a card | 44 px art + title + source on top, 44 px play button (20 px glyph), seek bar with times, controls row below — **no details chevron anywhere** |
 | 2b | Card sizing | Compare card art/play with match card and history | Card art and play are 44 px (play radius 8 px, glyph 20 px); favicon stays a centred 20 px image; title/site stay vertically centred; match art stays 56 px and history art 32 px |
 | 3 | Artwork | Open a site that sets mediaSession artwork (e.g. YouTube) | Card art shows the media artwork; sites without it fall back to favicon, then letter tile |
-| 4 | Playing state | Pause the video in the tab; reopen the popup | Card shows play icon, no equalizer, lighter title; sorts below playing cards when the popup reopens |
+| 4 | Playing state | Pause the video in the tab; reopen the popup | Card shows play icon, no equalizer, lighter title; sorts by pinned → current tab → playing → rest when the popup reopens |
 | 5 | Card play/pause | Click the card's play/pause button | The tab's video starts/stops; icon, equalizer, `.paused` and `Pause all` state flip on click with no spinner; the card does not jump |
 | 5b | Instant pause with lagging audible | Play a YouTube video, click pause, and watch the card in the same second | Icon flips to Play, equalizer hides, `.paused` applies and Pause all disables immediately despite Chrome's lagging `tab.audible`; after 3 s the row re-reads truth once. A later external resume flips it back at once; a failed command rolls back |
-| 5c | Stable card order | With two playing cards, play/pause and Alt+solo them | Cards stay where they are; order changes only when the popup opens, tabs appear/disappear, or pin changes |
+| 5c | Stable card order | With two playing cards (and tabs in another window), play/pause and Alt+solo them | Cards stay where they are; order is pinned, current tab, playing, the rest, then current window and tab position — recomputed only when the popup opens, active tab changes, tabs appear/disappear, or pin changes |
+| 5d | Current-tab marker | Open the popup on a media tab; also switch tabs while the popup is open as a page | That card's site line begins with the burgundy `This tab · ` marker; only the active tab is marked, and switching the active tab moves the marker and updates the order |
 | 6 | Exclusive playback | Two tabs playing → `Alt+click` play on one card | The clicked tab plays, the other pauses; nothing changes if the clicked card has no playable media |
 | 7 | Seek / duration boundaries | Drag the position slider on finite loaded media; then test media whose duration is still unknown and a LIVE stream, including focused-card arrow keys | Loaded finite media jumps and matches the page player. Unknown duration shows `—` with seek, ±10 s and keyboard seeking truthfully disabled until finite metadata arrives (never falsely labelled LIVE). Actual LIVE (`duration === Infinity`) shows the red LIVE tag and disables the same seek controls |
 | 8 | ±10 s | Click `−10S` / `+10S` | Page skips 10 s back/forward |

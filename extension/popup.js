@@ -267,6 +267,8 @@ let boostStates = new Map();
  * boost (reset, or reading its state) works from any card.
  */
 let activeTabId = null;
+/** The viewed tab's window; ordering prefers this window after rank. */
+let currentWindowId = null;
 /** Current URL/title of the viewed tab, for identify-state URL gating. */
 let activeTabUrl = null;
 let activeTabTitle = '';
@@ -1334,6 +1336,7 @@ function updateRow(rec) {
 
   const extra = rec.probe && rec.probe.elementCount > 1 ? ` · ×${rec.probe.elementCount}` : '';
   setText(nodes.site, (host || 'system page') + extra);
+  nodes.site.toggleAttribute('data-current', rec.tab.id === activeTabId);
 
   // The icon SVGs are rebuilt only when their state flips: a ping that
   // changes nothing must not replace DOM nodes every second.
@@ -1596,12 +1599,19 @@ function syncCard(rec) {
   }
 }
 
-/** Order: pinned target, playing, then the rest; stable within groups. */
+/** Order: pinned, current tab, playing, the rest; then current window, tab position. */
 function reorder() {
-  const order = [...rows.values()].sort((a, b) => {
-    const rank = (r) => (r.tab.id === pinnedTabId ? 0 : r.playing ? 1 : 2);
-    return rank(a) - rank(b) || a.tab.index - b.tab.index || a.tab.id - b.tab.id;
-  });
+  const rank = (r) =>
+    r.tab.id === pinnedTabId ? 0 : r.tab.id === activeTabId ? 1 : r.playing ? 2 : 3;
+  const away = (r) => (r.tab.windowId === currentWindowId ? 0 : 1);
+  const order = [...rows.values()].sort(
+    (a, b) =>
+      rank(a) - rank(b) ||
+      away(a) - away(b) ||
+      a.tab.windowId - b.tab.windowId ||
+      a.tab.index - b.tab.index ||
+      a.tab.id - b.tab.id,
+  );
   for (const rec of order) listEl.append(rec.nodes.li);
 }
 
@@ -3409,9 +3419,11 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   removeRow(tabId);
   if (tabId === activeTabId) {
     activeTabId = null;
+    currentWindowId = null;
     activeTabUrl = null;
     activeTabTitle = '';
     if (currentView === 'songs') renderStatus();
+    reorder();
   }
 });
 
@@ -3780,20 +3792,25 @@ async function init() {
   try {
     const [current] = await chrome.tabs.query({ active: true, currentWindow: true });
     activeTabId = typeof current?.id === 'number' ? current.id : null;
+    currentWindowId = typeof current?.windowId === 'number' ? current.windowId : null;
     activeTabUrl = typeof current?.url === 'string' ? current.url : null;
     activeTabTitle = typeof current?.title === 'string' ? current.title : '';
   } catch {
     activeTabId = null;
+    currentWindowId = null;
     activeTabUrl = null;
     activeTabTitle = '';
   }
   if (shortcutRecent) showView('songs', identifyToggle);
-  chrome.tabs.onActivated?.addListener?.(({ tabId }) => {
+  chrome.tabs.onActivated?.addListener?.(({ tabId, windowId }) => {
     activeTabId = tabId;
     const rec = rows.get(tabId);
+    currentWindowId =
+      typeof windowId === 'number' ? windowId : rec?.tab.windowId ?? null;
     activeTabUrl = rec?.tab.url ?? null;
     activeTabTitle = rec?.tab.title ?? '';
     for (const r of rows.values()) updateRow(r);
+    reorder();
     if (currentView === 'songs') renderStatus();
     void chrome.tabs
       .get(tabId)

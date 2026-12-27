@@ -388,6 +388,11 @@ kbd {
 .t-title { font-size: 13px; font-weight: 590; line-height: 18px; letter-spacing: -0.006em; }
 .row.paused .t-title { font-weight: 510; }
 .t-site { font-size: 11px; line-height: 14px; color: var(--muted); }
+.t-site[data-current]::before {
+  content: 'This tab · ';
+  color: var(--accent-text);
+  font-weight: 510;
+}
 
 .icon-btn {
   flex: none;

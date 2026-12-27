@@ -1,6 +1,6 @@
 {
   "name": "media-control-panel",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "private": true,
   "description": "A compact popup for every tab playing media — playback, loop, speed, volume boosts, mute, song identification with notes, YouTube cleanup and an away timer. Pure HTML/CSS/JS, no build step.",
   "type": "module",

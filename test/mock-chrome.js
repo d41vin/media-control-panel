@@ -65,8 +65,8 @@ function fakeMedia(tag, props) {
 function fakeTab(def) {
   const tab = {
     id: def.id,
-    index: def.id - 1,
-    windowId: 1,
+    index: typeof def.index === 'number' ? def.index : def.id - 1,
+    windowId: typeof def.windowId === 'number' ? def.windowId : 1,
     title: def.title,
     url: def.url,
     favIconUrl: def.favicon ?? null,
@@ -711,7 +711,8 @@ export function installMockChrome({ sessionSeed = {} } = {}) {
       },
       fireActivated(tabId) {
         for (const other of tabs.values()) other.active = other.id === tabId;
-        for (const fn of onActivated) fn({ tabId, windowId: 1 });
+        const target = tabs.get(tabId);
+        for (const fn of onActivated) fn({ tabId, windowId: target?.windowId ?? 1 });
       },
       /**
        * A full top-level navigation commits: the tab's URL becomes `url` and

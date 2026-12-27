@@ -1,4 +1,4 @@
-# Design — v2.5 "Quiet media cards"
+# Design — v2.5.1 "Quiet media cards"
 
 A compact control surface for a 440 px toolbar popup. The reference is Chrome's
 Global Media Controls for *behavior*; the look is quiet and neutral: Linear's
@@ -311,9 +311,11 @@ reports `.ad-showing`.
   command reporting playing ends the hold at once; a failed command rolls the
   optimistic state (and any prior hold) back. Icon, equalizer, `.paused` and
   Pause-all state flip on click without a spinner.
-- **P2 (stable cards).** Play/pause never reorders cards. Ordering (pinned
-  first, then playing, then paused/muted; stable within groups) is recomputed
-  only when the popup opens, tabs appear or disappear, or the pin changes.
+- **P2 (stable cards).** Play/pause never reorders cards. Ordering is pinned
+  target, current tab, other playing, then the rest; within a rank, the
+  current window comes first, then window order, tab position and tab id.
+  It is recomputed when the popup opens, the active tab changes, tabs appear
+  or disappear, or the pin changes.
 
 ## YouTube cleanup lifecycle (normative)
 
@@ -817,9 +819,12 @@ surfaces are the cards and popovers inside.
 - **Focus**: every control has a `:focus-visible` ring in `--accent-text`;
   segments and popover rows use an inset offset so the ring is never clipped.
   `Tab` order runs header → speed bar → card controls in DOM order.
-- **Sorting**: pinned target first, then playing, then paused/muted. Order is
-  recomputed when the popup opens, tabs appear or disappear, or the pin
-  changes — never on play/pause.
+- **Sorting**: pinned target first, then the current tab, then playing, then
+  paused/muted; within a rank the current window comes first, then window
+  order, tab position and tab id. The active tab's site line carries the
+  burgundy `This tab · ` marker (`.t-site[data-current]::before`). Order is
+  recomputed when the popup opens, the active tab changes, tabs appear or
+  disappear, or the pin changes — never on play/pause.
 
 ## Motion
 
