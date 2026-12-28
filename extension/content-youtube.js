@@ -3,9 +3,6 @@
 // attributes on <html> for the static youtube-cleanup.css, and turns /shorts/ID
 // links into /watch?v=ID without adding a history entry. Also reacts to
 // storage.onChanged so toggling a switch applies without a reload.
-//
-// Selectors in the stylesheet are based on levelsio/superlevels unhook.js
-// (MIT), verified and extended against live YouTube; see README credits.
 
 (() => {
   const ATTRS = [

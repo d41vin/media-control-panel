@@ -1,6 +1,7 @@
 /* YouTube cleanup — static rules keyed off attributes set on <html> by
-   content-youtube.js. Selectors based on levelsio/superlevels unhook.js (MIT),
-   verified and extended against live YouTube. Never hide player controls:
+   content-youtube.js.
+   Some selectors adapted from levelsio/superlevels (MIT).
+   Verified and extended against live YouTube. Never hide player controls:
    .ytp-next-button / .ytp-prev-button are outside these rules.
 
    Rules per switch:

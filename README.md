@@ -83,8 +83,7 @@ Before changing speed, boost or mute behaviour, read [ARCHITECTURE.md](ARCHITECT
 
 ## Licence and credits
 
-[MIT](LICENSE). See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+[MIT](LICENSE).
 
-- YouTube cleanup selectors are based on [levelsio/superlevels](https://github.com/levelsio/superlevels) (MIT).
 - [Inter](https://github.com/rsms/inter) font (OFL).
 - Song identification uses [AudD](https://audd.io) with your own key.
