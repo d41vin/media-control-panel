@@ -83,7 +83,8 @@ Before changing speed, boost or mute behaviour, read [ARCHITECTURE.md](ARCHITECT
 
 ## Licence and credits
 
-[GPL-3.0](LICENSE).
+[MIT](LICENSE). See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-- Audio fingerprinting is a JavaScript port of [SongRec](https://github.com/marin-m/SongRec) (GPL-3.0).
+- YouTube cleanup selectors are based on [levelsio/superlevels](https://github.com/levelsio/superlevels) (MIT).
 - [Inter](https://github.com/rsms/inter) font (OFL).
+- Song identification uses [AudD](https://audd.io) with your own key.
