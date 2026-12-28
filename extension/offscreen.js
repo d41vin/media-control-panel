@@ -14,8 +14,8 @@
 // is recorded or sent anywhere.
 //
 // Identification (see the tap section at the bottom): a short PCM buffer is
-// held in memory only, and just the Shazam fingerprint derived from it is
-// sent to the identification service the user asked for.
+// held in memory only and, when the user asks, a short audio clip is sent to
+// the identification service the user chose.
 //
 // Gain changes adjust the existing GainNode (setTargetAtTime for a smooth,
 // click-free ramp) and never restart the capture. Resetting to 100 % stops

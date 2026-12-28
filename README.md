@@ -15,7 +15,7 @@ Every tab playing audio or video, in one Chrome popup.
 - **Control every tab:** play, pause, seek, previous/next, loop, Picture-in-Picture, pause all and mute all.
 - **Speed:** 0.25× to 16×, set globally or per page.
 - **Volume:** per-tab volume, mute, and boost up to 600%.
-- **Song identification:** name the song in the current tab. History with notes, search, and CSV, JSON or text export.
+- **Song identification:** name the song in the current tab with your own AudD key. History with notes, search, and CSV, JSON or text export.
 - **YouTube cleanup:** switches to hide Shorts, the home feed, related videos and end screens.
 - **Away timer:** pause everything when you step away, or after a set time.
 - **Appearance:** dark, light or system.
@@ -44,12 +44,11 @@ Change them at `chrome://extensions/shortcuts`.
 
 ## Song identification
 
-- **Shazam** (default) needs no key. It uses an **unofficial** endpoint that may break, limit requests, or be against Shazam's terms. Use it at your own discretion. An audio fingerprint is sent, not the audio.
-- **AudD** (optional) is an official, paid API. Add your own key in Settings. A short audio clip is sent to AudD. The key stays in your browser.
+Song identification uses **AudD**. Choose AudD in Settings and add your own AudD API key; no service is selected by default. New AudD accounts get 300 free requests, and after that it is a paid service. A short audio clip is sent to AudD only when you ask, and the key stays in your browser.
 
 ## Privacy
 
-No accounts and no analytics. Volume boost is processed on your device. Audio data leaves it only when you ask to identify a song, as described above. Artwork and favicons load from the addresses the playing site provides.
+No accounts and no analytics. Volume boost is processed on your device. Audio data leaves it only when you ask to identify a song: a short audio clip is sent to AudD. Artwork and favicons load from the addresses the playing site provides.
 
 ## Permissions
 
@@ -73,7 +72,7 @@ No accounts and no analytics. Volume boost is processed on your device. Audio da
 Plain HTML, CSS and JavaScript. Tests need Node 22+ and Chrome.
 
 ```sh
-npm test         # static checks and fingerprint test
+npm test         # static checks and any provider tests
 npm run harness  # behaviour tests against a mocked Chrome
 npm run e2e      # end-to-end tests in real Chrome
 npm run serve    # local media test pages on port 8080

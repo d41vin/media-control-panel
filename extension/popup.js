@@ -54,6 +54,13 @@ import {
   sourceWithTime,
 } from './lib/identify.js';
 import {
+  PROVIDERS,
+  availableProviders,
+  getProvider,
+  providerAvailable,
+  providerKey,
+} from './lib/providers.js';
+import {
   BOOST_ERROR_CLEAR_MS,
   BOOST_MAX,
   BOOST_MIN,
@@ -117,7 +124,9 @@ const shortcutMuteAll = document.getElementById('shortcut-mute-all');
 const shortcutIdentify = document.getElementById('shortcut-identify');
 const shortcutsChangeGeneral = document.getElementById('shortcuts-change-general');
 const shortcutsChangeIdentify = document.getElementById('shortcuts-change-identify');
-const serviceButtons = [...document.querySelectorAll('[data-service-value]')];
+const serviceChoices = document.getElementById('service-choices');
+const serviceHelp = document.getElementById('service-help');
+const serviceButtons = new Map(); // provider id -> segmented button
 const settingInputs = {
   autoPauseOnOpen: document.getElementById('set-autopause'),
   badge: document.getElementById('set-badge'),
@@ -197,6 +206,7 @@ let identifyStates = new Map();
 /** storage.local songHistory, newest first. */
 let songHistory = [];
 let auddKeySaved = false;
+let savedStorageKeys = new Set();
 let identifyStatus = null;
 let historySearch = '';
 let expandedSongId = null;
@@ -2376,16 +2386,38 @@ function sendIdentify(message) {
   return chrome.runtime.sendMessage(message).catch(() => {});
 }
 
+function setKeyPresence(storageKey, present) {
+  if (present) savedStorageKeys.add(storageKey);
+  else savedStorageKeys.delete(storageKey);
+  if (storageKey === AUDD_KEY) auddKeySaved = present;
+}
+
+function providerHasKey(provider) {
+  const storageKey = providerKey(provider);
+  return !storageKey || savedStorageKeys.has(storageKey);
+}
+
+function selectedProvider() {
+  const provider = getProvider(settings.identifyService);
+  return provider && providerAvailable(provider, providerHasKey) ? provider : null;
+}
+
 function startIdentifyOnActiveTab(service) {
-  if (typeof activeTabId !== 'number') return;
+  if (typeof activeTabId !== 'number') return false;
+  const requested = typeof service === 'string' ? service : settings.identifyService;
+  const provider = getProvider(requested);
+  if (!provider || !providerAvailable(provider, providerHasKey)) return false;
   detailsKey = null;
-  void sendIdentify({ type: 'mcp-identify-start', tabId: activeTabId, service });
+  const message = { type: 'mcp-identify-start', tabId: activeTabId };
+  if (typeof service === 'string') message.service = provider.id;
+  void sendIdentify(message);
+  return true;
 }
 
 /**
- * Open the Songs view. If the current tab is playing audio, listening starts
- * right away (the click that opened the view is the gesture tabCapture needs)
- * unless a run or a fresh result is already on screen.
+ * Open the Songs view. If the current tab is playing audio and a usable
+ * service is selected, listening starts right away (the click that opened the
+ * view is the gesture tabCapture needs) unless a run or fresh result is shown.
  */
 function openSongs() {
   if (currentView === 'songs') {
@@ -2396,7 +2428,7 @@ function openSongs() {
   const state = activeIdentifyState();
   if (state && (state.state === 'listening' || state.state === 'matching')) return;
   if (state && state.state !== 'cancelled' && state.state !== 'interrupted') return;
-  if (rows.get(activeTabId)?.playing) startIdentifyOnActiveTab();
+  if (rows.get(activeTabId)?.playing && selectedProvider()) startIdentifyOnActiveTab();
 }
 
 function renderSongs() {
@@ -2462,6 +2494,20 @@ function buildIdleCard(rec) {
   return row;
 }
 
+function buildSetupCard() {
+  const row = el('div', 'identify-row');
+  const mark = el('span', 'identify-mark');
+  mark.append(icon('note'));
+  const text = el('div', 'identify-text');
+  text.append(el('span', 'identify-row-label', 'Set up song identification'));
+  text.append(el('span', 'identify-row-sub', 'Choose a service in Settings.'));
+  const open = el('button', 'text-btn primary', 'Settings');
+  open.type = 'button';
+  open.addEventListener('click', () => showView('settings', identifyToggle));
+  row.append(mark, text, open);
+  return row;
+}
+
 /**
  * Render the one status card in the Songs view: idle, listening/matching,
  * match, or error. Progress-only updates touch the readout; a stable card is
@@ -2485,6 +2531,14 @@ function renderStatus() {
     return;
   }
   listenCardKey = null;
+  if (!selectedProvider()) {
+    const key = `setup:${activeTabId}:${activeTabUrl ?? ''}:${settings.identifyService ?? ''}`;
+    if (statusCardKey === key) return;
+    statusCardKey = key;
+    detailsKey = null;
+    songsStatus.replaceChildren(buildSetupCard());
+    return;
+  }
   if (state && state.state === 'matched' && state.match) {
     const key = `match:${state.reqId}`;
     if (statusCardKey === key) return;
@@ -2497,7 +2551,7 @@ function renderStatus() {
     const copy = resultCopy(state);
     if (copy) {
       const raw = String(state.errorDetails ?? state.error ?? '');
-      const key = `result:${state.reqId}:${state.state}:${state.service ?? ''}:${raw}:${auddKeySaved}`;
+      const key = `result:${state.reqId}:${state.state}:${state.service ?? ''}:${raw}:${[...savedStorageKeys].sort().join(',')}`;
       if (statusCardKey === key) return;
       statusCardKey = key;
       songsStatus.replaceChildren(resultCard(state, copy, key));
@@ -2522,7 +2576,13 @@ function artWithFallback(url, cls, makeFallback) {
 }
 
 function serviceLabel(service) {
-  return service === 'audd' ? 'AudD' : 'Shazam';
+  const provider = getProvider(service);
+  if (provider) return provider.label;
+  if (typeof service === 'string' && service.trim()) {
+    const raw = service.trim();
+    return raw.charAt(0).toUpperCase() + raw.slice(1);
+  }
+  return 'The service';
 }
 
 function isProtectedPage(url) {
@@ -2543,15 +2603,16 @@ function describeServiceFailure(raw, service) {
     return { title: 'Too many requests', sentence: `${svc} is limiting requests. Try again shortly.` };
   }
   if (/needs an api key/i.test(text)) {
-    return { title: 'AudD key needed', sentence: 'Add an AudD API key in Settings, then try again.' };
+    const article = /^[aeiou]/i.test(svc) ? 'an' : 'a';
+    return { title: `${svc} key needed`, sentence: `Add ${article} ${svc} API key in Settings, then try again.` };
   }
   if (/\b401\b|\b403\b/.test(details)) {
+    const needsKey = getProvider(service)?.needsKey === true;
     return {
       title: 'Service refused the request',
-      sentence:
-        service === 'audd'
-          ? 'AudD rejected the API key. Check it in Settings, then try again.'
-          : `${svc} refused the request. Try again shortly.`,
+      sentence: needsKey
+        ? `${svc} rejected the API key. Check it in Settings, then try again.`
+        : `${svc} refused the request. Try again shortly.`,
     };
   }
   if (/non-json|\b5\d\d\b/.test(text)) {
@@ -2586,7 +2647,7 @@ function describeCaptureFailure(raw, tabUrl) {
 }
 
 function resultCopy(state) {
-  const service = state.service === 'audd' ? 'audd' : 'shazam';
+  const service = typeof state.service === 'string' ? state.service : null;
   const svc = serviceLabel(service);
   if (state.state === 'none') {
     return {
@@ -2621,6 +2682,30 @@ function resultCopy(state) {
     };
   }
   return null;
+}
+
+const SEARCH_LINK_KEYS = new Set(['youtube', 'spotify', 'appleMusic']);
+
+function humanizeLinkKey(key) {
+  const spaced = String(key)
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : 'Link';
+}
+
+/** Provider-owned links beyond the generated YouTube/Spotify/Apple Music ones. */
+function extraLinkButtons(links) {
+  if (!links || typeof links !== 'object') return [];
+  const out = [];
+  const seen = new Set();
+  for (const [key, url] of Object.entries(links)) {
+    if (SEARCH_LINK_KEYS.has(key)) continue;
+    if (typeof url !== 'string' || !url.startsWith('https://') || seen.has(url)) continue;
+    seen.add(url);
+    out.push({ label: getProvider(key)?.label ?? humanizeLinkKey(key), url });
+  }
+  return out;
 }
 
 function matchCard(match) {
@@ -2659,10 +2744,7 @@ function matchCard(match) {
   addLink('YouTube', links.youtube);
   addLink('Spotify', links.spotify);
   addLink('Apple Music', links.appleMusic);
-  // the provider's own page, when it returned one (Shazam does)
-  if (typeof match.links?.shazam === 'string' && match.links.shazam.startsWith('https://')) {
-    addLink('Shazam', match.links.shazam);
-  }
+  for (const link of extraLinkButtons(match.links)) addLink(link.label, link.url);
   card.append(head, primary, linkRow);
   return card;
 }
@@ -2680,12 +2762,18 @@ function resultCard(state, copy, key) {
     return b;
   };
   add('Retry', () => startIdentifyOnActiveTab());
-  // AudD is never automatic: it spends quota, so it is only offered here
-  const canTryAudd =
-    auddKeySaved &&
-    state.service !== 'audd' &&
-    (state.state === 'service-error' || state.state === 'none' || state.state === 'silent');
-  if (canTryAudd) add('Try with AudD', () => startIdentifyOnActiveTab('audd'));
+  // Another usable provider is offered only when a real alternative exists;
+  // a single-service setup has no fallback button.
+  const available = availableProviders(providerHasKey);
+  if (
+    available.length > 1 &&
+    (state.state === 'service-error' || state.state === 'none' || state.state === 'silent')
+  ) {
+    for (const alt of available) {
+      if (alt.id === state.service) continue;
+      add(`Try with ${alt.label}`, () => startIdentifyOnActiveTab(alt.id));
+    }
+  }
   let detail = null;
   if (copy.raw) {
     const open = detailsKey === key;
@@ -2793,8 +2881,8 @@ function historyActions(entry) {
   add('YouTube', () => openLink(links.youtube));
   add('Spotify', () => openLink(links.spotify));
   add('Apple Music', () => openLink(links.appleMusic));
-  if (typeof entry.links?.shazam === 'string' && entry.links.shazam.startsWith('https://')) {
-    add('Shazam', () => openLink(entry.links.shazam));
+  for (const link of extraLinkButtons(entry.links)) {
+    add(link.label, () => openLink(link.url));
   }
   const source = sourceWithTime(entry.sourceUrl, entry.positionSec);
   if (source) add('Source', () => openLink(source));
@@ -3031,7 +3119,7 @@ function identifyStatusCopy(status) {
           ? status.text
           : '';
     if (raw) {
-      const copy = describeServiceFailure(raw, status.service === 'audd' ? 'audd' : 'shazam');
+      const copy = describeServiceFailure(raw, typeof status.service === 'string' ? status.service : null);
       return { text: copy.sentence, error: true };
     }
     return { text: 'The last identification failed. Try again shortly.', error: true };
@@ -3063,14 +3151,44 @@ function identifyStatusCopy(status) {
   return { text: when ? `Last check: ${when}` : 'No identification yet.', error: false };
 }
 
-function renderSettings() {
-  for (const btn of serviceButtons) {
-    const value = btn.dataset.serviceValue;
-    const available = value !== 'audd' || auddKeySaved;
-    btn.setAttribute('aria-checked', String(settings.identifyService === value));
-    btn.disabled = !available;
-    btn.title = available ? '' : 'Save an AudD API key first';
+function buildServiceChoices() {
+  if (!serviceChoices || serviceButtons.size) return;
+  for (const provider of PROVIDERS) {
+    const btn = el('button', 'seg', provider.label);
+    btn.type = 'button';
+    btn.dataset.serviceValue = provider.id;
+    btn.setAttribute('role', 'radio');
+    btn.setAttribute('aria-checked', 'false');
+    btn.addEventListener('click', () => {
+      if (btn.disabled || settings.identifyService === provider.id) return;
+      settings = { ...settings, identifyService: provider.id };
+      renderSettings();
+      void changeSetting('identifyService', provider.id);
+    });
+    serviceChoices.append(btn);
+    serviceButtons.set(provider.id, btn);
   }
+}
+
+function renderServiceChoices() {
+  buildServiceChoices();
+  for (const provider of PROVIDERS) {
+    const btn = serviceButtons.get(provider.id);
+    if (!btn) continue;
+    const available = providerAvailable(provider, providerHasKey);
+    btn.setAttribute('aria-checked', String(settings.identifyService === provider.id));
+    btn.disabled = !available;
+    btn.title = available ? '' : `Save an ${provider.label} API key first`;
+  }
+  if (serviceHelp) {
+    const selected = getProvider(settings.identifyService);
+    serviceHelp.textContent =
+      selected?.help ?? PROVIDERS.map((provider) => provider.help).join(' ');
+  }
+}
+
+function renderSettings() {
+  renderServiceChoices();
   auddKeyInput.placeholder = auddKeySaved ? 'Saved key (masked)' : 'Not set';
   auddRemove.hidden = !auddKeySaved;
   const status = identifyStatusCopy(identifyStatus);
@@ -3189,7 +3307,8 @@ async function saveAuddKey() {
   auddKeyInput.value = ''; // the key is never rendered back
   try {
     await chrome.storage.local.set({ [AUDD_KEY]: value });
-    auddKeySaved = true;
+    // saving a key makes the service selectable; it never selects it for the user
+    setKeyPresence(AUDD_KEY, true);
     if (currentView === 'settings') renderSettings();
     if (currentView === 'songs') renderStatus();
     showAuddSaved();
@@ -3529,26 +3648,31 @@ async function adoptTab(tab) {
 async function init() {
   pauseAllBtn.addEventListener('click', () => void (pausedByAll ? resumeAll() : pauseAll()));
   muteAllBtn.addEventListener('click', () => void muteAll());
+  const keyStorage = [...new Set(PROVIDERS.map((provider) => providerKey(provider)).filter(Boolean))];
   const [tabs, stored, local] = await Promise.all([
     chrome.tabs.query({}),
     chrome.storage.session
       .get(['target', 'recent', 'speedOverrides', 'boosts', IDENTIFY_KEY, SHORTCUT_KEY])
       .catch(() => ({})),
-    chrome.storage.local.get([HISTORY_KEY, AUDD_KEY, STATUS_KEY, 'awayState']).catch(() => ({})),
+    chrome.storage.local.get([HISTORY_KEY, STATUS_KEY, 'awayState', ...keyStorage]).catch(() => ({})),
   ]);
   const shortcutAt = Number(stored[SHORTCUT_KEY]);
   const shortcutRecent =
     Number.isFinite(shortcutAt) &&
     shortcutAt > 0 &&
     Date.now() - shortcutAt < IDENTIFY_SHORTCUT_WINDOW_MS;
+  savedStorageKeys = new Set(
+    keyStorage.filter((key) => typeof local[key] === 'string' && local[key].trim() !== ''),
+  );
+  auddKeySaved = savedStorageKeys.has(AUDD_KEY);
   settings = await loadSettings();
   applyTheme(settings.theme);
   renderTheme();
   renderAwaySettings();
+  renderServiceChoices();
   globalSpeed = await loadGlobalSpeed();
   identifyStates = new Map(Object.entries(stored.identify ?? {}).map(([k, v]) => [Number(k), v]));
   songHistory = Array.isArray(local[HISTORY_KEY]) ? local[HISTORY_KEY] : [];
-  auddKeySaved = typeof local[AUDD_KEY] === 'string' && !!local[AUDD_KEY];
   identifyStatus = local[STATUS_KEY] ?? null;
   awayState = normalizeAwayState(local.awayState);
   renderAwayRow();
@@ -3659,15 +3783,6 @@ async function init() {
     renderHistory();
     void chrome.runtime.sendMessage({ type: 'mcp-identify-history-clear' }).catch(() => {});
   });
-  for (const btn of serviceButtons) {
-    btn.addEventListener('click', () => {
-      const value = btn.dataset.serviceValue;
-      if (btn.disabled || settings.identifyService === value) return;
-      settings = { ...settings, identifyService: value };
-      renderSettings();
-      void changeSetting('identifyService', value);
-    });
-  }
   auddSave.addEventListener('click', () => void saveAuddKey());
   auddKeyInput.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter') return;
@@ -3676,12 +3791,14 @@ async function init() {
   });
   auddRemove.addEventListener('click', () => {
     hideAuddSaved();
-    auddKeySaved = false;
+    setKeyPresence(AUDD_KEY, false);
     void chrome.storage.local.remove(AUDD_KEY).catch(() => {});
-    // AudD is not selectable without a key: fall back to Shazam
-    if (settings.identifyService === 'audd') {
-      settings = { ...settings, identifyService: 'shazam' };
-      void changeSetting('identifyService', 'shazam');
+    // a service whose key was removed is no longer usable: clear the choice
+    // instead of silently picking another service for the user
+    const selected = getProvider(settings.identifyService);
+    if (selected && selected.needsKey && !providerAvailable(selected, providerHasKey)) {
+      settings = { ...settings, identifyService: null };
+      void changeSetting('identifyService', null);
     }
     if (currentView === 'settings') renderSettings();
     if (currentView === 'songs') renderStatus();
@@ -3717,6 +3834,7 @@ async function init() {
         for (const [key, input] of Object.entries(settingInputs)) input.checked = s[key];
         renderAwaySettings();
         if (currentView === 'settings') renderSettings();
+        if (currentView === 'songs') renderStatus();
       });
     }
     if (area === 'local' && changes.awayState) {
@@ -3767,10 +3885,19 @@ async function init() {
       songHistory = Array.isArray(changes.songHistory.newValue) ? changes.songHistory.newValue : [];
       if (currentView === 'songs') renderHistory();
     }
-    if (area === 'local' && changes.auddKey) {
-      auddKeySaved = typeof changes.auddKey.newValue === 'string' && !!changes.auddKey.newValue;
-      if (currentView === 'settings') renderSettings();
-      if (currentView === 'songs') renderStatus();
+    if (area === 'local' && keyStorage.some((key) => changes[key])) {
+      for (const key of keyStorage) {
+        if (!changes[key]) continue;
+        setKeyPresence(
+          key,
+          typeof changes[key].newValue === 'string' && changes[key].newValue.trim() !== '',
+        );
+      }
+      void loadSettings().then((s) => {
+        settings = s;
+        if (currentView === 'settings') renderSettings();
+        if (currentView === 'songs') renderStatus();
+      });
     }
     if (area === 'local' && changes.identifyStatus) {
       identifyStatus = changes.identifyStatus.newValue ?? null;

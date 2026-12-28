@@ -1964,7 +1964,7 @@
       url: 'https://www.youtube.com/watch?v=identify',
       elements: [{ tag: 'VIDEO', playing: true, time: 30, duration: 300 }],
     });
-    // deterministic chord signal, 12 s (the signature test's generator)
+    // deterministic chord signal, 12 s
     const chord = (() => {
       let seed = 1;
       const rand = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
@@ -1992,29 +1992,34 @@
     };
 
     let fetchMode = 'match';
-    const shazamCalls = [];
+    const identifyCalls = [];
     window.fetch = async (url, init) => {
-      shazamCalls.push({ url: String(url), init });
+      identifyCalls.push({ url: String(url), init });
       if (fetchMode === 'timeout') {
         throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
       }
       if (fetchMode === 'network') throw new TypeError('Failed to fetch');
       if (fetchMode === 'error') return new Response('upstream down', { status: 503 });
-      if (fetchMode === 'none') return new Response(JSON.stringify({ matches: [] }), { status: 200 });
+      if (fetchMode === 'none') {
+        return new Response(JSON.stringify({ status: 'success', result: null }), { status: 200 });
+      }
       return new Response(
         JSON.stringify({
-          matches: [
-            {
-              track: {
-                title: 'Mock Song',
-                subtitle: 'Mock Artist',
-                key: 'k1',
-                url: 'https://www.shazam.com/track/k1',
-                images: { coverart: 'https://img.example/a.jpg' },
-                sections: [{ type: 'SONG', metadata: [{ title: 'Album', text: 'Mock Album' }] }],
-              },
+          status: 'success',
+          result: {
+            title: 'Mock Song',
+            artist: 'Mock Artist',
+            album: 'Mock Album',
+            song_link: 'https://audd.io/song/k1',
+            apple_music: {
+              url: 'https://music.apple.com/song/k1',
+              artwork: { url: 'https://img.example/a.jpg' },
             },
-          ],
+            spotify: {
+              external_urls: { spotify: 'https://open.spotify.com/track/k1' },
+              album: { images: [{ url: 'https://img.example/b.jpg' }] },
+            },
+          },
         }),
         { status: 200 },
       );
@@ -2035,12 +2040,53 @@
       return { gum: gumCalls.at(-1), held, built };
     }
 
+    // Nothing usable yet: no default service, no key -> shortcut paints ! and
+    // never starts a capture.
+    {
+      mock.fireActivated(identifyTarget.id);
+      await until(async () => (await chrome.tabs.query({ active: true }))[0]?.id === identifyTarget.id);
+      const gumBefore = gumCalls.length;
+      const workletsBefore = workletNodes.length;
+      mock.fireCommand('identify-song');
+      const flagged = await until(() => mock.badgeText() === '!');
+      await new Promise((r) => setTimeout(r, 180));
+      assert(
+        'shortcut with no usable service shows ! and starts no capture',
+        flagged &&
+          gumCalls.length === gumBefore &&
+          workletNodes.length === workletsBefore &&
+          !(await identifyStateFor()),
+        `badge="${mock.badgeText()}" gum=${gumCalls.length - gumBefore} worklets=${workletNodes.length - workletsBefore} state=${JSON.stringify(await identifyStateFor())}`,
+      );
+      await until(() => mock.badgeText() !== '!', 6000);
+    }
+
+    // A chosen service plus its stored key enables the capture pipeline.
+    await chrome.storage.local.set({
+      auddKey: 'test-audd-token',
+      settings: {
+        autoPauseOnOpen: false,
+        badge: true,
+        recentTabs: true,
+        theme: 'system',
+        identifyService: 'audd',
+        youtubeHideShorts: false,
+        youtubeHideHome: false,
+        youtubeHideRelated: false,
+        youtubeHideEndScreens: false,
+        awayMode: 'off',
+        awayDuration: 30,
+        awayCustomHours: 1,
+      },
+    });
+    await until(async () => (await chrome.storage.local.get('settings')).settings?.identifyService === 'audd');
+
     {
       fetchMode = 'match';
-      const callsBefore = shazamCalls.length;
+      const callsBefore = identifyCalls.length;
       const { gum, held, built } = await startIdentifyAndTap();
       assert('identification starts through the offscreen tap', held && built, `held=${held} built=${built}`);
-      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s
+      feed(pcmBlocks(chord)); // 12 s
       const matched = await until(async () => (await identifyStateFor())?.state === 'matched');
       const history = (await chrome.storage.local.get('songHistory')).songHistory ?? [];
       assert(
@@ -2049,12 +2095,12 @@
           history[0]?.title === 'Mock Song' &&
           history[0]?.artist === 'Mock Artist' &&
           history[0]?.album === 'Mock Album' &&
-          history[0]?.service === 'shazam' &&
-          history[0]?.links?.shazam === 'https://www.shazam.com/track/k1',
+          history[0]?.service === 'audd' &&
+          history[0]?.links?.audd === 'https://audd.io/song/k1',
         `state=${JSON.stringify(await identifyStateFor())} history=${JSON.stringify(history[0])}`,
       );
       assert('the match tap released its capture', await until(() => gum.track.stopCalls === 1), `stops=${gum.track.stopCalls}`);
-      assert('one Shazam request produced the match', shazamCalls.length === callsBefore + 1, `calls=${shazamCalls.length - callsBefore}`);
+      assert('one AudD request produced the match', identifyCalls.length === callsBefore + 1, `calls=${identifyCalls.length - callsBefore}`);
     }
 
     {
@@ -2090,21 +2136,21 @@
 
     {
       fetchMode = 'none';
-      const callsBefore = shazamCalls.length;
+      const callsBefore = identifyCalls.length;
       await startIdentifyAndTap();
       feed(pcmBlocks(chord)); // 12 s
       const none = await until(async () => (await identifyStateFor())?.state === 'none');
       assert(
-        'no match after the 4/8/12 s attempts',
-        none && shazamCalls.length - callsBefore === 3,
-        `state=${JSON.stringify(await identifyStateFor())} calls=${shazamCalls.length - callsBefore}`,
+        'no match after the 12 s attempt',
+        none && identifyCalls.length - callsBefore === 1,
+        `state=${JSON.stringify(await identifyStateFor())} calls=${identifyCalls.length - callsBefore}`,
       );
     }
 
     {
       fetchMode = 'error';
       await startIdentifyAndTap();
-      feed(pcmBlocks(chord.subarray(0, 64000)));
+      feed(pcmBlocks(chord));
       const errored = await until(async () => (await identifyStateFor())?.state === 'service-error');
       const entry = await identifyStateFor();
       assert(
@@ -2116,28 +2162,28 @@
 
     {
       fetchMode = 'match';
-      const callsBefore = shazamCalls.length;
+      const callsBefore = identifyCalls.length;
       await startIdentifyAndTap();
       feed(Array.from({ length: 120 }, () => new Float32Array(1600))); // 12 s of silence
       const silent = await until(async () => (await identifyStateFor())?.state === 'silent');
       assert(
         'silence is Nothing audible and never calls the service',
-        silent && shazamCalls.length === callsBefore,
-        `state=${JSON.stringify(await identifyStateFor())} calls=${shazamCalls.length - callsBefore}`,
+        silent && identifyCalls.length === callsBefore,
+        `state=${JSON.stringify(await identifyStateFor())} calls=${identifyCalls.length - callsBefore}`,
       );
     }
 
     {
       fetchMode = 'none';
-      const callsBefore = shazamCalls.length;
+      const callsBefore = identifyCalls.length;
       const { gum } = await startIdentifyAndTap();
       feed(pcmBlocks(chord.subarray(0, 16000)));
       await chrome.runtime.sendMessage({ type: 'mcp-identify-cancel', tabId: identifyTarget.id });
       const cancelled = await until(async () => (await identifyStateFor())?.state === 'cancelled');
       assert(
         'cancel stops the run, releases the tap and makes no request',
-        cancelled && (await until(() => gum.track.stopCalls === 1)) && shazamCalls.length === callsBefore,
-        `state=${JSON.stringify(await identifyStateFor())} stops=${gum.track.stopCalls} calls=${shazamCalls.length - callsBefore}`,
+        cancelled && (await until(() => gum.track.stopCalls === 1)) && identifyCalls.length === callsBefore,
+        `state=${JSON.stringify(await identifyStateFor())} stops=${gum.track.stopCalls} calls=${identifyCalls.length - callsBefore}`,
       );
     }
 
@@ -2172,7 +2218,7 @@
         album: null,
         art: null,
         links: {},
-        service: 'shazam',
+        service: 'audd',
         sourceUrl: 'https://example.com/a',
         tabTitle: 't',
         positionSec: 1,
@@ -2225,10 +2271,10 @@
       );
     }
 
-    // Provider request timeout: both services pass a timeout signal and turn a
-    // TimeoutError/AbortError into a service error, never a capture timeout.
+    // Provider request timeout and registry behavior: the provider passes a
+    // timeout signal and turns TimeoutError/AbortError into a service error.
     {
-      const { shazamRecognize, auddRecognize } = await import(extBase + 'providers.js');
+      const { auddRecognize, recognize, getProvider, PROVIDERS } = await import(extBase + 'providers.js');
       const failure = async (fn) => {
         try {
           await fn();
@@ -2238,29 +2284,37 @@
         }
       };
       fetchMode = 'timeout';
-      const shazamTimedOut = await failure(() => shazamRecognize(chord));
-      const shazamSignal = shazamCalls.at(-1)?.init?.signal;
       const auddTimedOut = await failure(() => auddRecognize(chord, 'test-token'));
-      const auddSignal = shazamCalls.at(-1)?.init?.signal;
+      const auddSignal = identifyCalls.at(-1)?.init?.signal;
       fetchMode = 'network';
-      const shazamNetwork = await failure(() => shazamRecognize(chord));
       const auddNetwork = await failure(() => auddRecognize(chord, 'test-token'));
       fetchMode = 'match';
+      const unknownError = await failure(() => recognize(chord, 'missing-provider', ''));
       assert(
-        'both providers pass a timeout signal and report timeouts/network failures as service errors',
-        shazamTimedOut === 'Shazam request timed out' &&
-          auddTimedOut === 'AudD request timed out' &&
-          shazamSignal instanceof AbortSignal &&
+        'AudD passes a timeout signal and reports timeouts/network failures as service errors',
+        auddTimedOut === 'AudD request timed out' &&
           auddSignal instanceof AbortSignal &&
-          shazamSignal !== auddSignal &&
-          shazamNetwork === 'Shazam network error: Failed to fetch' &&
           auddNetwork === 'AudD network error: Failed to fetch',
-        `shazam=${shazamTimedOut} audd=${auddTimedOut} net=${shazamNetwork}/${auddNetwork} signals=${shazamSignal instanceof AbortSignal}/${auddSignal instanceof AbortSignal}`,
+        `audd=${auddTimedOut} net=${auddNetwork} signal=${auddSignal instanceof AbortSignal}`,
+      );
+      assert(
+        'provider registry has no default service and rejects unknown ids',
+        PROVIDERS.every(
+          (provider) =>
+            typeof provider.id === 'string' &&
+            typeof provider.label === 'string' &&
+            typeof provider.help === 'string' &&
+            typeof provider.needsKey === 'boolean' &&
+            typeof provider.recognize === 'function',
+        ) &&
+          getProvider('missing-provider') === null &&
+          /Unknown song-identification service/.test(unknownError ?? ''),
+        `providers=${PROVIDERS.map((p) => p.id)} unknown=${unknownError}`,
       );
 
       fetchMode = 'timeout';
       await startIdentifyAndTap();
-      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s
+      feed(pcmBlocks(chord)); // 12 s
       const timedOut = await until(async () => (await identifyStateFor())?.state === 'service-error');
       const timedOutEntry = await identifyStateFor();
       const statusTimedOut = await until(async () => {
@@ -2271,7 +2325,7 @@
         'a provider timeout lands as a timed-out service error, not Capture timed out',
         timedOut &&
           timedOutEntry?.error === 'Service not responding' &&
-          /Shazam request timed out/.test(timedOutEntry?.errorDetails ?? '') &&
+          /AudD request timed out/.test(timedOutEntry?.errorDetails ?? '') &&
           !/capture/i.test(timedOutEntry?.errorDetails ?? '') &&
           statusTimedOut,
         `state=${JSON.stringify(timedOutEntry)} status=${JSON.stringify((await chrome.storage.local.get('identifyStatus')).identifyStatus)}`,
@@ -2297,7 +2351,7 @@
       gumCalls.at(-1)?.resolve();
       const shortcutBuilt = await until(() => workletNodes.length > workletsBefore);
       await new Promise((r) => setTimeout(r, 150));
-      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s
+      feed(pcmBlocks(chord)); // 12 s
       const shortcutMatched = await until(async () => (await identifyStateFor())?.state === 'matched');
       const matchBadge = await until(() => mock.badgeText() === '✓');
       assert(
@@ -2323,7 +2377,7 @@
           badge: false,
           recentTabs: true,
           theme: 'system',
-          identifyService: 'shazam',
+          identifyService: 'audd',
         },
       });
       const badgeOffCleared = await until(() => mock.badgeText() === '');
@@ -2336,7 +2390,7 @@
       gumCalls.at(-1)?.resolve();
       const offBuilt = await until(() => workletNodes.length > workletsBeforeOff);
       await new Promise((r) => setTimeout(r, 150));
-      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s -> 503 service error
+      feed(pcmBlocks(chord)); // 12 s -> 503 service error
       const offErrored = await until(async () => (await identifyStateFor())?.state === 'service-error');
       const failureBadge = await until(() => mock.badgeText() === '!');
       assert(
@@ -2355,7 +2409,7 @@
           badge: true,
           recentTabs: true,
           theme: 'system',
-          identifyService: 'shazam',
+          identifyService: 'audd',
         },
       });
       await until(() => mock.badgeText() === expectedCountBadge);
@@ -2370,15 +2424,15 @@
       targetEl.currentTime = 50;
       targetEl.playbackRate = 2;
       await startIdentifyAndTap();
-      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s captured -> 8 media seconds
+      feed(pcmBlocks(chord)); // 12 s captured -> 12 media seconds; 50 - 12×2 = 26
       const rewound = await until(async () => {
         const history = (await chrome.storage.local.get('songHistory')).songHistory ?? [];
-        return history[0]?.positionSec === 42;
+        return history[0]?.positionSec === 26;
       });
       const rewoundEntry = (await chrome.storage.local.get('songHistory')).songHistory?.[0];
       assert(
-        'history position rewinds by captured seconds × playback rate (50 - 4×2 = 42)',
-        rewound && rewoundEntry?.positionSec === 42,
+        'history position rewinds by captured seconds × playback rate (50 - 12×2 = 26)',
+        rewound && rewoundEntry?.positionSec === 26,
         `entry=${JSON.stringify(rewoundEntry)}`,
       );
 
@@ -2386,7 +2440,7 @@
       targetEl.currentTime = 3;
       targetEl.playbackRate = 1.5;
       await startIdentifyAndTap();
-      feed(pcmBlocks(chord.subarray(0, 64000))); // 4 s -> 6 media seconds; 3 - 6 floors at 0
+      feed(pcmBlocks(chord)); // 12 s -> 18 media seconds; 3 - 18 floors at 0
       const floored = await until(async () => {
         const history = (await chrome.storage.local.get('songHistory')).songHistory ?? [];
         return history.length > 0 && history[0]?.positionSec === 0;
@@ -2413,10 +2467,12 @@
           defaults.youtubeHideEndScreens === false &&
           defaults.awayMode === 'off' &&
           defaults.awayDuration === 30 &&
-          defaults.awayCustomHours === 1,
+          defaults.awayCustomHours === 1 &&
+          defaults.identifyService === null,
         JSON.stringify({
           yt: [defaults.youtubeHideShorts, defaults.youtubeHideHome, defaults.youtubeHideRelated, defaults.youtubeHideEndScreens],
           away: [defaults.awayMode, defaults.awayDuration, defaults.awayCustomHours],
+          identifyService: defaults.identifyService,
         }),
       );
       assert(
@@ -2455,7 +2511,7 @@
         badge: true,
         recentTabs: true,
         theme: 'system',
-        identifyService: 'shazam',
+        identifyService: null,
         youtubeHideShorts: false,
         youtubeHideHome: false,
         youtubeHideRelated: false,

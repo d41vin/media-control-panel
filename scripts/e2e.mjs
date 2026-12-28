@@ -2390,7 +2390,7 @@ async function main() {
       const auddDisabledBefore = await evalIn(
         cdp,
         popupSession2,
-        `document.querySelector('[data-service-value="audd"]').disabled`,
+        `(() => { const b = document.querySelector('[data-service-value="audd"]'); return !!b && b.disabled && b.getAttribute('aria-checked') === 'false'; })()`,
       );
       await evalIn(
         cdp,
@@ -2409,14 +2409,17 @@ async function main() {
           cdp,
           popupSession2,
           `(async () => {
-             const s = await chrome.storage.local.get('auddKey');
+             const s = await chrome.storage.local.get(['auddKey', 'settings']);
+             const b = document.querySelector('[data-service-value="audd"]');
              return {
                stored: s.auddKey ?? null,
+               service: s.settings?.identifyService ?? null,
                input: document.getElementById('audd-key').value,
                savedHidden: document.getElementById('audd-saved').hidden,
                savedText: document.getElementById('audd-saved').textContent,
                removeHidden: document.getElementById('audd-remove').hidden,
-               auddDisabled: document.querySelector('[data-service-value="audd"]').disabled,
+               auddDisabled: b.disabled,
+               auddChecked: b.getAttribute('aria-checked'),
              };
            })()`,
           true,
@@ -2425,9 +2428,10 @@ async function main() {
       }, 5000).catch(() => null);
       auddDisabledBefore && auddSavedState &&
       auddSavedState.input === '' && auddSavedState.savedText === 'Saved' &&
-      !auddSavedState.removeHidden && !auddSavedState.auddDisabled
-        ? ok('AudD key: Enter saves, input clears, Saved shows, Remove and AudD service become available')
-        : bad('AudD key: Enter saves, input clears, Saved shows, Remove and AudD service become available', JSON.stringify({ auddDisabledBefore, auddSavedState }));
+      !auddSavedState.removeHidden && !auddSavedState.auddDisabled &&
+      auddSavedState.auddChecked === 'false' && auddSavedState.service === null
+        ? ok('AudD key: Enter saves, input clears, Saved shows, Remove and AudD service become available without selecting it')
+        : bad('AudD key: Enter saves, input clears, Saved shows, Remove and AudD service become available without selecting it', JSON.stringify({ auddDisabledBefore, auddSavedState }));
       const savedHid = await waitFor(
         () => evalIn(cdp, popupSession2, `document.getElementById('audd-saved').hidden`),
         5000,
@@ -2439,33 +2443,14 @@ async function main() {
         () => evalIn(cdp, swSession, `chrome.storage.local.get('settings').then(s => s.settings?.identifyService === 'audd')`, true),
         5000,
       ).catch(() => false);
-      await evalIn(cdp, popupSession2, `document.getElementById('audd-remove').click()`);
-      const auddRemoved = await waitFor(async () => {
-        const v = await evalIn(
-          cdp,
-          popupSession2,
-          `(async () => {
-             const local = await chrome.storage.local.get(['auddKey', 'settings']);
-             return {
-               key: local.auddKey ?? null,
-               service: local.settings?.identifyService ?? null,
-               shazamChecked: document.querySelector('[data-service-value="shazam"]').getAttribute('aria-checked'),
-               auddDisabled: document.querySelector('[data-service-value="audd"]').disabled,
-               removeHidden: document.getElementById('audd-remove').hidden,
-             };
-           })()`,
-          true,
-        );
-        return v.key === null && v.service === 'shazam' && v.shazamChecked === 'true' && v.auddDisabled && v.removeHidden ? v : null;
-      }, 5000).catch(() => null);
-      auddSelected && auddRemoved
-        ? ok('AudD Remove clears the key and returns the service to Shazam')
-        : bad('AudD Remove clears the key and returns the service to Shazam', JSON.stringify({ auddSelected, auddRemoved }));
+      auddSelected
+        ? ok('user selects AudD and the choice persists')
+        : bad('user selects AudD and the choice persists', 'selection was not persisted');
 
       const statusMatch = await evalIn(
         cdp,
         swSession,
-        `chrome.storage.local.set({ identifyStatus: { ok: true, service: 'shazam', kind: 'match', title: 'Midnight City', artist: 'M83', at: Date.now() } })`,
+        `chrome.storage.local.set({ identifyStatus: { ok: true, service: 'audd', kind: 'match', title: 'Midnight City', artist: 'M83', at: Date.now() } })`,
         true,
       );
       const matchStatusText = await waitFor(
@@ -2483,7 +2468,7 @@ async function main() {
       await evalIn(
         cdp,
         swSession,
-        `chrome.storage.local.set({ identifyStatus: { ok: false, service: 'shazam', kind: 'error', title: null, artist: null, error: 'Shazam 429: rate limited', at: Date.now() } })`,
+        `chrome.storage.local.set({ identifyStatus: { ok: false, service: 'audd', kind: 'error', title: null, artist: null, error: 'AudD 429: rate limited', at: Date.now() } })`,
         true,
       );
       const errorStatus = await waitFor(
@@ -2492,7 +2477,7 @@ async function main() {
           popupSession2,
           `(() => {
              const el = document.getElementById('identify-status');
-             return el.textContent === 'Shazam is limiting requests. Try again shortly.' && el.classList.contains('error')
+             return el.textContent === 'AudD is limiting requests. Try again shortly.' && el.classList.contains('error')
                ? { text: el.textContent, error: el.classList.contains('error') }
                : null;
            })()`,
@@ -2543,9 +2528,35 @@ async function main() {
       tryBack.media && tryBack.focus === 'identify-toggle'
         ? ok('Back from Try-now Songs falls back to the note toggle for focus')
         : bad('Back from Try-now Songs falls back to the note toggle for focus', JSON.stringify(tryBack));
-      await evalIn(cdp, swSession, `Promise.all([chrome.storage.session.remove(['identify', 'identifyShortcutAt']), chrome.storage.local.remove(['auddKey', 'identifyStatus', 'songHistory'])])`, true);
+
+      // Removing the key clears the selected service instead of falling back.
       await evalIn(cdp, popupSession2, `document.getElementById('settings-toggle').click()`);
-      await waitFor(() => evalIn(cdp, popupSession2, `!document.getElementById('settings').hidden && document.activeElement.id === 'settings-back'`));
+      await waitFor(() => evalIn(cdp, popupSession2, `!document.getElementById('settings').hidden`));
+      await evalIn(cdp, popupSession2, `document.getElementById('audd-remove').click()`);
+      const auddRemoved = await waitFor(async () => {
+        const v = await evalIn(
+          cdp,
+          popupSession2,
+          `(async () => {
+             const local = await chrome.storage.local.get(['auddKey', 'settings']);
+             const b = document.querySelector('[data-service-value="audd"]');
+             return {
+               key: local.auddKey ?? null,
+               service: local.settings?.identifyService ?? null,
+               auddChecked: b?.getAttribute('aria-checked') ?? null,
+               auddDisabled: b?.disabled ?? null,
+               removeHidden: document.getElementById('audd-remove').hidden,
+             };
+           })()`,
+          true,
+        );
+        return v.key === null && v.service === null && v.auddChecked === 'false' && v.auddDisabled && v.removeHidden ? v : null;
+      }, 5000).catch(() => null);
+      auddRemoved
+        ? ok('AudD Remove clears the key and the service choice (no fallback default)')
+        : bad('AudD Remove clears the key and the service choice (no fallback default)', JSON.stringify(auddRemoved));
+      await evalIn(cdp, swSession, `Promise.all([chrome.storage.session.remove(['identify', 'identifyShortcutAt']), chrome.storage.local.remove(['auddKey', 'identifyStatus', 'songHistory'])])`, true);
+      await waitFor(() => evalIn(cdp, popupSession2, `!document.getElementById('settings').hidden`));
     }
 
     // --- appearance: System / Light / Dark, applied and persisted ----------------

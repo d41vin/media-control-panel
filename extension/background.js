@@ -27,16 +27,14 @@ import { pagePause, pageProbe, pageToggle } from './lib/page.js';
 import { adapterFor } from './lib/adapters.js';
 import { installSpeedManager } from './lib/manager.js';
 import { awayMinutes, loadSettings, saveSettings } from './lib/settings.js';
-import { makeSignature } from './lib/signature.js';
-import { recognize } from './lib/providers.js';
+import { getProvider, providerKey, recognize } from './lib/providers.js';
 import {
-  AUDD_KEY,
-  AUDD_ATTEMPTS,
   HISTORY_KEY,
   IDENTIFY_ATTEMPTS,
   IDENTIFY_KEY,
   SHORTCUT_KEY,
   addHistoryEntry,
+  hasAudibleSamples,
   setHistoryNote,
 } from './lib/identify.js';
 import {
@@ -159,7 +157,7 @@ async function refreshSettings() {
   const badgeChanged = s.badge !== badgeEnabled;
   badgeEnabled = s.badge;
   recentEnabled = s.recentTabs;
-  identifyService = s.identifyService === 'audd' ? 'audd' : 'shazam';
+  identifyService = s.identifyService;
   if (!s.recentTabs) void chrome.storage.session.remove('recent').catch(() => {});
   if (badgeChanged) void updateBadge();
   await queueAway(() => applyAwaySettings(s));
@@ -1052,7 +1050,7 @@ async function ensureOffscreen() {
     // would silently kill the pipeline while a boosted tab is merely paused.
     reasons: ['USER_MEDIA'],
     justification:
-      'Audio processing: tab volume boost (local Web Audio gain) and song identification (a short in-memory PCM tap; only the derived fingerprint is sent to the identification service you choose).',
+      'Audio processing: tab volume boost (local Web Audio gain) and song identification (a short in-memory PCM tap; only a short audio clip is sent to the identification service you choose).',
   });
 }
 
@@ -1196,19 +1194,19 @@ async function syncBoostMute(tabId) {
 //     any moment, so reopening shows progress or the result;
 //   - storage.local 'songHistory' is the durable result list (newest first,
 //     1000 max, deduped per tab+song within 10 minutes);
-//   - storage.local 'auddKey' holds the AudD token (never logged, exported or
-//     committed) and 'identifyStatus' the last service outcome.
+//   - the chosen provider's key lives under its own storage.local key (never
+//     logged, exported or committed) and 'identifyStatus' holds the last
+//     service outcome.
 //
 // Capture is current-tab only (the activeTab rule of boost B1). A boosted tab's
 // existing chain stream is tapped instead of requesting a second capture.
 // Boost always wins: starting one cancels an identification and waits for its
-// tracks to be released first. Attempts run over the same growing buffer at
-// 4/8/12 s and stop at the first match; AudD gets one attempt only because it
-// charges per request.
+// tracks to be released first. Providers declare their own attempt schedule;
+// AudD uses one attempt only because it charges per request.
 
 const identifyRuns = new Map(); // tabId -> run
 let identifyReqSeq = 0;
-let identifyService = 'shazam'; // settings mirror (refreshSettings)
+let identifyService = null; // settings mirror (refreshSettings)
 let latestShortcutRun = null; // only its outcome paints the feedback badge
 
 let identifyMirror = {}; // storage.session 'identify' as this worker last wrote it
@@ -1264,11 +1262,12 @@ function queueIdentifyMirror(fn) {
 }
 
 function mirrorRun(run) {
+  const targetSec = run.attempts.at(-1);
   const entry = {
     reqId: run.reqId,
     state: run.phase,
-    capturedSec: Math.min(IDENTIFY_ATTEMPTS.at(-1), Math.floor(run.total / 16000)),
-    targetSec: IDENTIFY_ATTEMPTS.at(-1),
+    capturedSec: Math.min(targetSec, Math.floor(run.total / 16000)),
+    targetSec,
     service: run.service,
     tabTitle: run.tabTitle,
     sourceUrl: run.sourceUrl,
@@ -1317,13 +1316,29 @@ function mutateHistory(fn) {
   return next;
 }
 
-async function loadAuddKey() {
+function attemptsForService(service) {
+  const attempts = getProvider(service)?.attempts;
+  return Array.isArray(attempts) && attempts.length ? attempts : IDENTIFY_ATTEMPTS;
+}
+
+async function loadProviderKey(provider) {
+  const storageKey = providerKey(provider);
+  if (!storageKey) return '';
   try {
-    const { auddKey } = await chrome.storage.local.get(AUDD_KEY);
-    return typeof auddKey === 'string' ? auddKey : '';
+    const stored = await chrome.storage.local.get(storageKey);
+    const value = stored?.[storageKey];
+    return typeof value === 'string' ? value.trim() : '';
   } catch {
     return '';
   }
+}
+
+/** The service id when it exists and its required key is present, else null. */
+async function usableService(service) {
+  const provider = getProvider(service);
+  if (!provider) return null;
+  if (provider.needsKey && !(await loadProviderKey(provider))) return null;
+  return provider.id;
 }
 
 async function writeIdentifyStatus(status) {
@@ -1391,6 +1406,7 @@ function newIdentifyRun(tab, service) {
     tabId: tab.id,
     reqId: ++identifyReqSeq,
     service,
+    attempts: attemptsForService(service),
     tabTitle: tab.title ?? '',
     sourceUrl: tab.url ?? '',
     startedAt: Date.now(),
@@ -1432,7 +1448,7 @@ async function showIdentifyingBadge() {
 }
 
 async function driveIdentify(run, tab) {
-  const attempts = run.service === 'audd' ? AUDD_ATTEMPTS : IDENTIFY_ATTEMPTS;
+  const attempts = run.attempts;
   const maxSec = attempts.at(-1);
   run.timer = setTimeout(
     () => finishIdentifyRun(run, { phase: 'capture-error', error: 'Capture timed out' }),
@@ -1443,9 +1459,20 @@ async function driveIdentify(run, tab) {
     await ensureBoostState(); // boosted tab? the in-memory map may be cold
     void mirrorRun(run);
     await showIdentifyingBadge();
-    if (run.service === 'audd' && !(await loadAuddKey())) {
-      const details = 'AudD needs an API key (Settings → Song identification)';
-      void writeIdentifyStatus({ ok: false, service: 'audd', kind: 'error', error: details });
+    const provider = getProvider(run.service);
+    if (!provider) {
+      const details = 'No song-identification service is selected';
+      void writeIdentifyStatus({ ok: false, service: run.service, kind: 'error', error: details });
+      finishIdentifyRun(run, {
+        phase: 'service-error',
+        error: 'Service not responding',
+        errorDetails: details,
+      });
+      return;
+    }
+    if (provider.needsKey && !(await loadProviderKey(provider))) {
+      const details = `${provider.label} needs an API key (Settings → Song identification)`;
+      void writeIdentifyStatus({ ok: false, service: provider.id, kind: 'error', error: details });
       finishIdentifyRun(run, {
         phase: 'service-error',
         error: 'Service not responding',
@@ -1510,13 +1537,14 @@ async function driveIdentify(run, tab) {
 }
 
 function startIdentifyRun(tab, service = identifyService, { viaShortcut = false } = {}) {
+  if (!getProvider(service)) return null;
   const previous = identifyRuns.get(tab.id);
   if (previous) {
     previous.superseded = true;
     cancelIdentifyRun(tab.id);
   }
   clearShortcutBadge();
-  const run = newIdentifyRun(tab, service === 'audd' ? 'audd' : 'shazam');
+  const run = newIdentifyRun(tab, service);
   run.viaShortcut = viaShortcut;
   latestShortcutRun = viaShortcut ? run : null;
   identifyRuns.set(tab.id, run);
@@ -1560,7 +1588,7 @@ async function handleIdentifyPcm(msg) {
  */
 function maybeAttemptIdentify(run) {
   if (run.settled || run.trying) return;
-  const attempts = run.service === 'audd' ? AUDD_ATTEMPTS : IDENTIFY_ATTEMPTS;
+  const attempts = run.attempts;
   const nextAt = attempts[run.attempt];
   if (nextAt === undefined || run.total < nextAt * 16000) return;
   run.trying = true;
@@ -1573,9 +1601,9 @@ function maybeAttemptIdentify(run) {
 async function tryIdentifyMatch(run, attempts) {
   const samples = identifySamples(run);
   const isLast = run.attempt >= attempts.length;
-  // silence is decided before any request: a zero-peak signature is "Nothing
-  // audible", and AudD must never be charged for it
-  if (!makeSignature(samples).peaks) {
+  // silence is decided before any request: silence is "Nothing audible",
+  // and no service is ever charged for it
+  if (!hasAudibleSamples(samples)) {
     if (isLast) finishIdentifyRun(run, { phase: 'silent', error: 'Nothing audible' });
     else {
       run.phase = 'listening';
@@ -1586,8 +1614,13 @@ async function tryIdentifyMatch(run, attempts) {
     return;
   }
   try {
-    const auddKey = run.service === 'audd' ? await loadAuddKey() : '';
-    const match = await recognize(samples, { service: run.service, auddKey });
+    const provider = getProvider(run.service);
+    if (!provider) throw new Error(`Unknown song-identification service: ${run.service ?? '(none)'}`);
+    const key = provider.needsKey ? await loadProviderKey(provider) : '';
+    if (provider.needsKey && !key) {
+      throw new Error(`${provider.label} needs an API key (Settings → Song identification)`);
+    }
+    const match = await recognize(samples, provider.id, key);
     if (run.settled) return; // cancelled while the request was in flight
     if (match) {
       finishIdentifyRun(run, { phase: 'matched', match });
@@ -1947,8 +1980,15 @@ async function routeMessage(msg, sender) {
       if (typeof msg.tabId !== 'number') return;
       const tab = await chrome.tabs.get(msg.tabId).catch(() => null);
       if (!tab || typeof tab.id !== 'number') return;
+      // resolve settings and key presence fresh: never start a capture when no
+      // usable service is selected (including an unavailable stored value)
+      const fresh = await loadSettings();
+      identifyService = fresh.identifyService;
+      const requested = typeof msg.service === 'string' ? msg.service : identifyService;
+      const service = await usableService(requested);
+      if (!service) return;
       await ensureIdentifyState();
-      startIdentifyRun(tab, msg.service === 'audd' ? 'audd' : identifyService);
+      startIdentifyRun(tab, service);
       return;
     }
     case 'mcp-identify-cancel': {
@@ -2121,7 +2161,7 @@ async function onTabGone(tabId) {
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.settings) void refreshSettings();
+  if (area === 'local' && (changes.settings || changes.auddKey)) void refreshSettings();
   if (area === 'local' && changes.speed) {
     globalSpeed = clampSpeed(changes.speed.newValue);
     void requestSpeedEverywhere();
@@ -2252,10 +2292,20 @@ async function handleCommand(command) {
     // without the popup ever opening
     const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     if (tab?.id !== undefined) {
-      await ensureIdentifyState();
-      // a popup opened within the next minute lands on Songs to show the result
+      const fresh = await loadSettings();
+      identifyService = fresh.identifyService;
+      const service = await usableService(identifyService);
+      // a popup opened within the next minute lands on Songs (setup or result)
       await chrome.storage.session.set({ [SHORTCUT_KEY]: Date.now() }).catch(() => {});
-      startIdentifyRun(tab, identifyService, { viaShortcut: true });
+      if (!service) {
+        // nothing usable: never start capturing audio, just flag the shortcut
+        clearShortcutBadge();
+        showShortcutBadge('!');
+        await updateBadge();
+        return;
+      }
+      await ensureIdentifyState();
+      startIdentifyRun(tab, service, { viaShortcut: true });
     }
     return;
   }

@@ -257,20 +257,17 @@
         </div>
         <h3 class="group-title">Song identification</h3>
         <div class="settings-inner">
-          <div class="setting">
+          <div class="setting setting-stack">
             <div class="setting-text">
               <span id="set-service-label" class="setting-label">Service</span>
-              <p>Shazam is unofficial and may stop working; AudD is official and needs a key.</p>
+              <p id="service-help">Choose a service in Settings.</p>
             </div>
-            <div class="segmented" role="radiogroup" aria-labelledby="set-service-label">
-              <button type="button" class="seg" data-service-value="shazam" role="radio" aria-checked="true">Shazam</button>
-              <button type="button" class="seg" data-service-value="audd" role="radio" aria-checked="false">AudD</button>
-            </div>
+            <div id="service-choices" class="segmented" role="radiogroup" aria-labelledby="set-service-label"></div>
           </div>
           <div class="setting setting-stack">
             <div class="setting-text">
               <label for="audd-key">AudD API key</label>
-              <p>Stored on this device only. Get one at <button type="button" class="link-btn" data-open="https://dashboard.audd.io">dashboard.audd.io</button>.</p>
+              <p>Stored on this device only. Get one at <button type="button" class="link-btn" data-open="https://dashboard.audd.io">dashboard.audd.io</button>. New accounts get 300 free requests; after that it is paid.</p>
             </div>
             <div class="key-row">
               <input id="audd-key" class="key-input" type="password" autocomplete="off" spellcheck="false" placeholder="Not set" aria-label="AudD API key" />
