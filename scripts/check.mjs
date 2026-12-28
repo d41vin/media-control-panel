@@ -178,8 +178,8 @@ if (/\.ytp-(?:next|prev|play|pause|mute|volume|settings|fullscreen|progress-bar)
 if (/ytd-rich-shelf-renderer(?!\[is-shorts\])/.test(cssWithoutComments)) {
   fail('youtube-cleanup.css must not use a blanket ytd-rich-shelf-renderer rule');
 }
-if (!/levelsio\/superlevels/.test(ytCss) || !/MIT/.test(ytCss)) {
-  fail('YouTube cleanup selectors must credit levelsio/superlevels unhook.js (MIT)');
+if (!ytCss.includes('Some selectors adapted from levelsio/superlevels (MIT).')) {
+  fail('YouTube cleanup selectors must credit levelsio/superlevels (MIT)');
 }
 ok('YouTube cleanup stylesheet keyed off html attributes, required selectors present, player controls untouched');
 
