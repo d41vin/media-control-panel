@@ -3,6 +3,8 @@
 // settings panel gets exactly the v2.0 popup. Both the popup and the
 // background worker import this module.
 
+import { PROVIDERS, getProvider, providerAvailable, providerKey } from './providers.js';
+
 export const DEFAULT_SETTINGS = Object.freeze({
   // pause every playing tab when the popup opens (opt-in)
   autoPauseOnOpen: false,
@@ -12,8 +14,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   recentTabs: true,
   // appearance: follow the OS/browser, or force light/dark
   theme: 'system',
-  // song-identification service (the AudD key lives on its own storage key)
-  identifyService: 'shazam',
+  // song-identification service; no service is selected by default
+  identifyService: null,
   // YouTube cleanup switches (all off by default)
   youtubeHideShorts: false,
   youtubeHideHome: false,
@@ -26,7 +28,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 export const THEMES = ['system', 'light', 'dark'];
-export const IDENTIFY_SERVICES = ['shazam', 'audd'];
+export const IDENTIFY_SERVICES = Object.freeze(PROVIDERS.map((provider) => provider.id));
 export const AWAY_MODES = ['off', 'away', 'timer'];
 export const AWAY_DURATIONS = [15, 30, 60];
 export const AWAY_CUSTOM_HOURS_MIN = 0.5;
@@ -56,16 +58,28 @@ export function awayMinutes(raw) {
   return AWAY_DURATIONS.includes(dur) ? dur : DEFAULT_SETTINGS.awayDuration;
 }
 
-function normalize(raw) {
+const keyedProviders = () => PROVIDERS.filter((provider) => provider.needsKey);
+
+function keyStorageKeys() {
+  return [...new Set(keyedProviders().map((provider) => providerKey(provider)).filter(Boolean))];
+}
+
+function hasStoredKey(stored, provider) {
+  const key = providerKey(provider);
+  if (!key) return false;
+  const value = stored?.[key];
+  return typeof value === 'string' && value.trim() !== '';
+}
+
+function normalize(raw, hasKey = () => false) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const out = {};
   for (const key of Object.keys(DEFAULT_SETTINGS)) {
     out[key] = typeof src[key] === 'boolean' ? src[key] : DEFAULT_SETTINGS[key];
   }
   out.theme = THEMES.includes(src.theme) ? src.theme : DEFAULT_SETTINGS.theme;
-  out.identifyService = IDENTIFY_SERVICES.includes(src.identifyService)
-    ? src.identifyService
-    : DEFAULT_SETTINGS.identifyService;
+  const provider = getProvider(src.identifyService);
+  out.identifyService = provider && providerAvailable(provider, hasKey) ? provider.id : null;
   out.awayMode = AWAY_MODES.includes(src.awayMode) ? src.awayMode : DEFAULT_SETTINGS.awayMode;
   if (src.awayDuration === 'custom') out.awayDuration = 'custom';
   else if (AWAY_DURATIONS.includes(Number(src.awayDuration))) out.awayDuration = Number(src.awayDuration);
@@ -78,16 +92,23 @@ function normalize(raw) {
 
 export async function loadSettings() {
   try {
-    const { settings } = await chrome.storage.local.get('settings');
-    return normalize(settings);
+    const keys = keyStorageKeys();
+    const stored = await chrome.storage.local.get(['settings', ...keys]);
+    return normalize(stored.settings, (provider) => hasStoredKey(stored, provider));
   } catch {
-    return { ...DEFAULT_SETTINGS }; // storage unavailable; defaults govern
+    return normalize(DEFAULT_SETTINGS); // storage unavailable; defaults govern
   }
 }
 
 /** Persist and return the normalized settings (the truth, not the input). */
 export async function saveSettings(settings) {
-  const clean = normalize(settings);
+  let stored = {};
+  try {
+    stored = await chrome.storage.local.get(keyStorageKeys());
+  } catch {
+    stored = {};
+  }
+  const clean = normalize(settings, (provider) => hasStoredKey(stored, provider));
   try {
     await chrome.storage.local.set({ settings: clean });
   } catch {

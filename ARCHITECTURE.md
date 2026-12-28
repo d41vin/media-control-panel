@@ -13,8 +13,9 @@ See README for usage and screenshots.
 - `extension/lib/page.js` — injected page functions (probe/ping/toggle/pause/seek/volume/mute/loop/PiP); self-contained, serialized via `toString`.
 - `extension/lib/` — `manager.js` event-driven self-removing speed manager; `loop.js` self-removing per-track loop guard; `speed.js` rate helpers;
   `settings.js` defaults/normalization; `adapters.js` site next/prev + YouTube player sync; `identify.js` history/notes/exports;
-  `signature.js` Shazam fingerprint (SongRec port); `providers.js` Shazam/AudD requests; `pcm-worklet.js` 16 kHz capture tap.
-- `scripts/` — `check.mjs`, `signature-test.mjs`, `serve-check.mjs`, `harness.mjs`, `e2e.mjs`, `youtube-check.mjs`,
+  `providers.js` provider registry and AudD requests; `extra-providers.js` optional provider entries (empty by default);
+  `pcm-worklet.js` 16 kHz capture tap.
+- `scripts/` — `check.mjs` (also runs any `extra-*-test.mjs` tests), `serve-check.mjs`, `harness.mjs`, `e2e.mjs`, `youtube-check.mjs`,
   `screenshot.mjs`, `verify-capture.mjs`, `browser.mjs`, `make-icons.mjs`.
 - `test/` — Chrome mock, popup/background harness pages, restart pages, media fixtures, speed-suite/primary-switch/volume-sync/player-sync pages.
 - `serve.mjs` — loopback-only fixture server (test/ and extension/ only).

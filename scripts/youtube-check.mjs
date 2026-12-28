@@ -523,7 +523,7 @@ async function main() {
         badge: true,
         recentTabs: true,
         theme: 'system',
-        identifyService: 'shazam',
+        identifyService: null,
         youtubeHideShorts: false,
         youtubeHideHome: false,
         youtubeHideRelated: false,

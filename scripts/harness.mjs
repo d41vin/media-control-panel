@@ -429,18 +429,63 @@ async function main() {
          const expectedPrevYear = prevYearDate.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
          const baseHistory = [
            { id: 's1', title: 'Song One', artist: 'Artist One', album: 'Album', art: null,
-             links: { shazam: 'https://www.shazam.com/track/1' }, service: 'shazam',
+             links: { audd: 'https://audd.io/song/1' }, service: 'audd',
              sourceUrl: 'https://www.youtube.com/watch?v=x', tabTitle: 'YouTube', positionSec: 12, at: nowMs },
            { id: 's2', title: 'Yesterday Song', artist: 'Artist Two', album: '', art: null, links: {},
              note: 'Remember the chorus\\nSecond line of the note',
-             service: 'shazam', sourceUrl: 'https://open.spotify.com/track/2', tabTitle: 'Spotify', positionSec: 0, at: yesterday },
+             service: 'audd', sourceUrl: 'https://open.spotify.com/track/2', tabTitle: 'Spotify', positionSec: 0, at: yesterday },
            { id: 's3', title: 'Older Song', artist: 'Artist Three', album: '', art: null, links: {},
-             service: 'shazam', sourceUrl: 'https://vimeo.com/3', tabTitle: 'Vimeo', positionSec: 0, at: sameYearMs },
+             service: 'audd', sourceUrl: 'https://vimeo.com/3', tabTitle: 'Vimeo', positionSec: 0, at: sameYearMs },
            { id: 's4', title: '=Formula', artist: '@Artist', album: '', art: null, links: {},
-             service: 'shazam', sourceUrl: 'https://open.spotify.com/track/4', tabTitle: 'Spotify', positionSec: 0, at: prevYearMs },
+             service: 'audd', sourceUrl: 'https://open.spotify.com/track/4', tabTitle: 'Spotify', positionSec: 0, at: prevYearMs },
          ];
          await chrome.storage.local.set({ songHistory: baseHistory });
          await sleep(50);
+
+         // Nothing usable yet: Songs shows the setup card and a Settings button,
+         // and opening Songs must not start a capture.
+         if (document.getElementById('settings').hidden) document.getElementById('settings-toggle').click();
+         await until(() => !document.getElementById('settings').hidden, 'settings opens for setup');
+         const initialServices = [...document.querySelectorAll('#service-choices [data-service-value]')];
+         expect('registry renders AudD and the extra Shazam provider', initialServices.length === 2 && JSON.stringify(initialServices.map((b) => b.dataset.serviceValue)) === JSON.stringify(['audd', 'shazam']) && JSON.stringify(initialServices.map(text)) === JSON.stringify(['AudD', 'Shazam']), initialServices.map((b) => [b.dataset.serviceValue, text(b)]));
+         expect('no service is selected by default', initialServices.every((b) => b.getAttribute('aria-checked') === 'false'), initialServices.map((b) => b.getAttribute('aria-checked')));
+         expect('AudD starts disabled without a key while Shazam is available', initialServices[0].disabled && !initialServices[1].disabled, initialServices.map((b) => [b.dataset.serviceValue, b.disabled]));
+         expect('service help comes from both registry providers', /300 free requests/.test(text(document.getElementById('service-help'))) && /unofficial endpoint/.test(text(document.getElementById('service-help'))), text(document.getElementById('service-help')));
+         const messagesBeforeSetup = chrome._mock.identifyMessages.length;
+         document.getElementById('identify-toggle').click();
+         await until(() => !document.getElementById('songs-view').hidden, 'songs view opens on setup');
+         const setupCard = document.querySelector('#songs-status .identify-row');
+         const setupButton = setupCard?.querySelector('.text-btn');
+         expect('nothing usable shows Set up song identification', text(setupCard?.querySelector('.identify-row-label')) === 'Set up song identification', text(setupCard?.querySelector('.identify-row-label')));
+         expect('setup card has a button to Settings', !!setupButton && /settings/i.test(text(setupButton)), setupButton ? text(setupButton) : null);
+         await sleep(80);
+         expect('opening Songs without a usable service does not start a capture', chrome._mock.identifyMessages.filter((m) => m.type === 'mcp-identify-start').length === messagesBeforeSetup, chrome._mock.identifyMessages.slice(messagesBeforeSetup));
+         setupButton.click();
+         await until(() => !document.getElementById('settings').hidden, 'setup button opens Settings');
+         expect('setup button navigates to Settings', !document.getElementById('settings').hidden && document.getElementById('songs-view').hidden);
+
+         // AudD key: Enter saves, Saved shows briefly, AudD becomes selectable
+         // but is NOT auto-selected; the user picks it explicitly.
+         const keyInput = document.getElementById('audd-key');
+         keyInput.value = 'secret-test-key';
+         keyInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+         await until(async () => (await chrome.storage.local.get('auddKey')).auddKey === 'secret-test-key', 'audd key saved');
+         await until(() => !document.getElementById('audd-saved').hidden, 'audd saved badge');
+         const auddButton = document.querySelector('[data-service-value="audd"]');
+         const afterKeySettings = (await chrome.storage.local.get('settings')).settings;
+         expect('Enter saves the AudD key, clears input and shows Saved', keyInput.value === '' && keyInput.placeholder === 'Saved key (masked)' && !document.getElementById('audd-remove').hidden && text(document.getElementById('audd-saved')) === 'Saved');
+         expect('saving a first key enables AudD without selecting any service', !!auddButton && !auddButton.disabled && auddButton.getAttribute('aria-checked') === 'false' && document.querySelector('[data-service-value="shazam"]').getAttribute('aria-checked') === 'false' && (afterKeySettings?.identifyService ?? null) === null, { checked: auddButton?.getAttribute('aria-checked'), disabled: auddButton?.disabled, stored: afterKeySettings?.identifyService ?? null });
+         await until(() => document.getElementById('audd-saved').hidden, 'Saved hides briefly', 4000);
+         expect('Saved badge hides after a brief delay', document.getElementById('audd-saved').hidden);
+         const shazamButton = document.querySelector('[data-service-value="shazam"]');
+         shazamButton.click();
+         await until(async () => (await chrome.storage.local.get('settings')).settings?.identifyService === 'shazam', 'shazam selected');
+         await until(() => document.querySelector('[data-service-value="shazam"]').getAttribute('aria-checked') === 'true', 'shazam button checked');
+         expect('user can pick Shazam without a key and the selection persists', document.querySelector('[data-service-value="shazam"]').getAttribute('aria-checked') === 'true' && !shazamButton.disabled);
+         auddButton.click();
+         await until(async () => (await chrome.storage.local.get('settings')).settings?.identifyService === 'audd', 'audd selected');
+         await until(() => document.querySelector('[data-service-value="audd"]').getAttribute('aria-checked') === 'true', 'audd button checked');
+         expect('user picks AudD and the selection persists', document.querySelector('[data-service-value="audd"]').getAttribute('aria-checked') === 'true');
 
          // Open Songs from Settings (the popup harness starts on the settings view after theme checks)
          document.getElementById('identify-toggle').click();
@@ -489,7 +534,7 @@ async function main() {
          await until(() => !!document.querySelector('#history-list .song-row .song-expanded'), 'row expands');
          const expanded = document.querySelector('#history-list .song-row .song-expanded');
          const actionButtons = [...expanded.querySelectorAll('.song-actions .text-btn')].map((b) => text(b));
-         expect('expanded actions are the six plain text buttons', JSON.stringify(actionButtons) === JSON.stringify(['Copy', 'YouTube', 'Spotify', 'Apple Music', 'Shazam', 'Source']), actionButtons);
+         expect('expanded actions are the six plain text buttons', JSON.stringify(actionButtons) === JSON.stringify(['Copy', 'YouTube', 'Spotify', 'Apple Music', 'AudD', 'Source']), actionButtons);
          const gridColumns = getComputedStyle(expanded.querySelector('.song-actions')).gridTemplateColumns.split(' ').filter(Boolean).length;
          expect('expanded actions use a 3-column grid', gridColumns === 3, gridColumns);
          const del = expanded.querySelector('.song-delete .text-btn');
@@ -533,7 +578,7 @@ async function main() {
            reqId: ++reqSeq,
            capturedSec: 0,
            targetSec: 12,
-           service: 'shazam',
+           service: 'audd',
            tabTitle: tab1.title,
            sourceUrl: tab1.url,
            startedAt: Date.now(),
@@ -648,7 +693,7 @@ async function main() {
          expect('collapsed row without a note has no preview', !rowByTitle('Yesterday Song').querySelector('.song-note-preview'));
 
          // Bug 1: terminal states are URL-scoped and expire after 5 minutes
-         const match = { title: 'Midnight City', artist: 'M83', album: "Hurry Up, We're Dreaming", art: null, links: { shazam: 'https://www.shazam.com/track/2' } };
+         const match = { title: 'Midnight City', artist: 'M83', album: "Hurry Up, We're Dreaming", art: null, links: { audd: 'https://audd.io/song/2' } };
          await seedIdentify(baseState({ state: 'matched', match, sourceUrl: 'https://www.youtube.com/watch?v=somewhere-else' }));
          await until(() => !!document.querySelector('#songs-status .identify-row'), 'URL mismatch shows idle');
          expect('stored match on another URL is not shown', !document.querySelector('.match-card'));
@@ -674,23 +719,23 @@ async function main() {
          const primaryButtons = [...matchCard.querySelectorAll('.match-primary .text-btn')].map((b) => text(b));
          expect('match row 1 is Copy (primary) + Listen again', JSON.stringify(primaryButtons) === JSON.stringify(['Copy', 'Listen again']) && matchCard.querySelector('.match-primary .text-btn').classList.contains('primary'), primaryButtons);
          const linkButtons = [...matchCard.querySelectorAll('.match-links .text-btn')].map((b) => text(b));
-         expect('match row 2 links YouTube/Spotify/Apple Music/Shazam', JSON.stringify(linkButtons) === JSON.stringify(['YouTube', 'Spotify', 'Apple Music', 'Shazam']), linkButtons);
+         expect('match row 2 links YouTube/Spotify/Apple Music/AudD', JSON.stringify(linkButtons) === JSON.stringify(['YouTube', 'Spotify', 'Apple Music', 'AudD']), linkButtons);
          const linkColumns = getComputedStyle(matchCard.querySelector('.match-links')).gridTemplateColumns.split(' ').filter(Boolean).length;
          expect('match links use equal-width auto-fit columns', linkColumns === 4, linkColumns);
          matchCard.querySelector('.match-primary .text-btn').click();
          await until(() => clipboardWrites.at(-1) === 'M83 \u2013 Midnight City', 'match Copy');
          expect('match Copy copies Artist – Title', clipboardWrites.at(-1) === 'M83 \u2013 Midnight City', clipboardWrites.at(-1));
-         [...matchCard.querySelectorAll('.match-links .text-btn')].find((b) => text(b) === 'Shazam').click();
-         await until(() => createdUrls.at(-1) === 'https://www.shazam.com/track/2', 'match Shazam link');
+         [...matchCard.querySelectorAll('.match-links .text-btn')].find((b) => text(b) === 'AudD').click();
+         await until(() => createdUrls.at(-1) === 'https://audd.io/song/2', 'match AudD link');
          const messagesBeforeAgain = chrome._mock.identifyMessages.length;
          [...matchCard.querySelectorAll('.match-primary .text-btn')].find((b) => text(b) === 'Listen again').click();
          await until(() => chrome._mock.identifyMessages.length > messagesBeforeAgain && chrome._mock.identifyMessages.at(-1).type === 'mcp-identify-start', 'Listen again sends start');
 
-         // Match without provider Shazam link: three links; broken artwork falls back
+         // Match without a provider link: three search links; broken artwork falls back
          await seedIdentify(baseState({ state: 'matched', match: { title: 'No Art Song', artist: 'Someone', album: null, art: null, links: {} } }));
          await until(() => text(document.querySelector('.match-title')) === 'No Art Song', 'second match');
          const linkButtons3 = [...document.querySelectorAll('.match-links .text-btn')].map((b) => text(b));
-         expect('match without Shazam link has three links', JSON.stringify(linkButtons3) === JSON.stringify(['YouTube', 'Spotify', 'Apple Music']), linkButtons3);
+         expect('match without a provider link has three links', JSON.stringify(linkButtons3) === JSON.stringify(['YouTube', 'Spotify', 'Apple Music']), linkButtons3);
          const linkTracks3 = getComputedStyle(document.querySelector('.match-links')).gridTemplateColumns.split(' ').filter((v) => parseFloat(v) > 0);
          const linkWidths3 = [...document.querySelectorAll('.match-links .text-btn')].map((b) => Math.round(b.getBoundingClientRect().width));
          expect('three match links fill three equal columns', linkTracks3.length === 3 && new Set(linkWidths3).size === 1 && linkWidths3[0] > 100, { tracks: linkTracks3, widths: linkWidths3 });
@@ -727,34 +772,34 @@ async function main() {
              expect(label + ': no Details without raw text', !card.querySelector('.result-detail'));
            }
          };
-         await verifyResult('timeout', { state: 'service-error', service: 'shazam', error: 'Service not responding', errorDetails: 'Shazam request timed out' },
-           { title: 'Request timed out', sentence: 'Shazam took too long to respond. Try again in a moment.', error: true, raw: 'Shazam request timed out', buttons: ['Retry', 'Details'] });
-         await verifyResult('network', { state: 'service-error', service: 'shazam', error: 'Service not responding', errorDetails: 'Shazam network error: Failed to fetch' },
-           { title: 'Connection failed', sentence: "Couldn't reach Shazam. Check your connection and try again.", error: true, raw: 'Shazam network error: Failed to fetch', buttons: ['Retry', 'Details'] });
-         await verifyResult('429', { state: 'service-error', service: 'shazam', error: 'Service not responding', errorDetails: 'Shazam 429: rate limited' },
-           { title: 'Too many requests', sentence: 'Shazam is limiting requests. Try again shortly.', error: true, raw: 'Shazam 429: rate limited', buttons: ['Retry', 'Details'] });
-         await verifyResult('active stream', { state: 'capture-error', service: 'shazam', error: 'Capture failed', errorDetails: 'Cannot capture: active stream in use' },
+         await verifyResult('timeout', { state: 'service-error', service: 'audd', error: 'Service not responding', errorDetails: 'AudD request timed out' },
+           { title: 'Request timed out', sentence: 'AudD took too long to respond. Try again in a moment.', error: true, raw: 'AudD request timed out', buttons: ['Retry', 'Try with Shazam', 'Details'] });
+         await verifyResult('network', { state: 'service-error', service: 'audd', error: 'Service not responding', errorDetails: 'AudD network error: Failed to fetch' },
+           { title: 'Connection failed', sentence: "Couldn't reach AudD. Check your connection and try again.", error: true, raw: 'AudD network error: Failed to fetch', buttons: ['Retry', 'Try with Shazam', 'Details'] });
+         await verifyResult('429', { state: 'service-error', service: 'audd', error: 'Service not responding', errorDetails: 'AudD 429: rate limited' },
+           { title: 'Too many requests', sentence: 'AudD is limiting requests. Try again shortly.', error: true, raw: 'AudD 429: rate limited', buttons: ['Retry', 'Try with Shazam', 'Details'] });
+         await verifyResult('active stream', { state: 'capture-error', service: 'audd', error: 'Capture failed', errorDetails: 'Cannot capture: active stream in use' },
            { title: 'Tab already in use', sentence: 'Something else is capturing this tab.', error: true, raw: 'Cannot capture: active stream in use', buttons: ['Retry', 'Details'] });
-         await verifyResult('not invoked', { state: 'capture-error', service: 'shazam', error: 'Capture failed', errorDetails: 'tabCapture has not been invoked' },
+         await verifyResult('not invoked', { state: 'capture-error', service: 'audd', error: 'Capture failed', errorDetails: 'tabCapture has not been invoked' },
            { title: "Couldn't listen", sentence: 'Open Media Control while on this tab, then try again.', error: true, raw: 'tabCapture has not been invoked', buttons: ['Retry', 'Details'] });
-         await verifyResult('capture timeout', { state: 'capture-error', service: 'shazam', error: 'Capture failed', errorDetails: 'Capture timed out' },
+         await verifyResult('capture timeout', { state: 'capture-error', service: 'audd', error: 'Capture failed', errorDetails: 'Capture timed out' },
            { title: 'Listening timed out', sentence: "The recording didn't finish in time. Try again.", error: true, raw: 'Capture timed out', buttons: ['Retry', 'Details'] });
-         await verifyResult('silent', { state: 'silent', service: 'shazam', error: 'Nothing audible', errorDetails: null },
-           { title: 'Nothing audible', sentence: 'No sound was captured from this tab. Check that audio is playing, then try again.', error: false, buttons: ['Retry'] });
-         await verifyResult('no match', { state: 'none', service: 'shazam', error: 'No match', errorDetails: null },
-           { title: 'No match', sentence: "Couldn't recognize this audio with Shazam. Try again when the song is playing clearly.", error: false, buttons: ['Retry'] });
+         await verifyResult('silent', { state: 'silent', service: 'audd', error: 'Nothing audible', errorDetails: null },
+           { title: 'Nothing audible', sentence: 'No sound was captured from this tab. Check that audio is playing, then try again.', error: false, buttons: ['Retry', 'Try with Shazam'] });
+         await verifyResult('no match', { state: 'none', service: 'audd', error: 'No match', errorDetails: null },
+           { title: 'No match', sentence: "Couldn't recognize this audio with AudD. Try again when the song is playing clearly.", error: false, buttons: ['Retry', 'Try with Shazam'] });
 
          // Protected pages: URL decides even before raw text
          chrome._mock.fireUpdated(1, { url: 'chrome://settings' });
          await sleep(30);
-         await verifyResult('protected', { state: 'capture-error', service: 'shazam', error: 'Capture failed', errorDetails: 'Cannot access contents of this page', sourceUrl: 'chrome://settings' },
+         await verifyResult('protected', { state: 'capture-error', service: 'audd', error: 'Capture failed', errorDetails: 'Cannot access contents of this page', sourceUrl: 'chrome://settings' },
            { title: "Can't listen to this page", sentence: "Chrome doesn't allow listening to this page.", error: true, raw: 'Cannot access contents of this page', buttons: ['Retry', 'Details'] });
          chrome._mock.fireUpdated(1, { url: tab1.url });
          await until(() => !!document.querySelector('#songs-status .identify-row'), 'restoring the URL clears the stale protected-page error');
          expect('protected-page result hides once the tab leaves the protected URL', !document.querySelector('.result-card'));
 
          // Retry re-fires identification on the active tab
-         await seedIdentify(baseState({ state: 'capture-error', service: 'shazam', error: 'Capture failed', errorDetails: 'Capture timed out' }));
+         await seedIdentify(baseState({ state: 'capture-error', service: 'audd', error: 'Capture failed', errorDetails: 'Capture timed out' }));
          await until(() => !!document.querySelector('.result-card'), 'retryable error card');
          const retryBefore = chrome._mock.identifyMessages.length;
          const retryCard = document.querySelector('.result-card');
@@ -783,7 +828,7 @@ async function main() {
 
          // Broken history artwork falls back to the letter tile
          await chrome.storage.local.set({ songHistory: [
-           { id: 'broken', title: 'Broken Art', artist: 'Artist B', album: '', art: 'https://img.invalid/hist.jpg', links: {}, service: 'shazam',
+           { id: 'broken', title: 'Broken Art', artist: 'Artist B', album: '', art: 'https://img.invalid/hist.jpg', links: {}, service: 'audd',
              sourceUrl: 'https://vimeo.com/broken', tabTitle: 'Vimeo', positionSec: 0, at: nowMs },
          ] });
          await until(
@@ -839,24 +884,14 @@ async function main() {
          await until(() => createdUrls.length >= urlsBeforeChange + 2, 'shortcut change opens page');
          expect('Change buttons open chrome://extensions/shortcuts', createdUrls.slice(urlsBeforeChange).every((u) => u === 'chrome://extensions/shortcuts'), createdUrls.slice(urlsBeforeChange));
 
-         // AudD key: Enter saves, Saved shows briefly, AudD becomes selectable
-         const keyInput = document.getElementById('audd-key');
-         keyInput.value = 'secret-test-key';
-         keyInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-         await until(async () => (await chrome.storage.local.get('auddKey')).auddKey === 'secret-test-key', 'audd key saved');
-         await until(() => !document.getElementById('audd-saved').hidden, 'audd saved badge');
-         expect('Enter saves the AudD key, clears input and shows Saved', keyInput.value === '' && keyInput.placeholder === 'Saved key (masked)' && !document.getElementById('audd-remove').hidden && !document.querySelector('[data-service-value="audd"]').disabled && text(document.getElementById('audd-saved')) === 'Saved');
-         await until(() => document.getElementById('audd-saved').hidden, 'Saved hides briefly', 4000);
-         expect('Saved badge hides after a brief delay', document.getElementById('audd-saved').hidden);
-
          // Settings status copy
          const atToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 22, 56).getTime();
          const expectedStatusTime = new Date(atToday).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-         await chrome.storage.local.set({ identifyStatus: { ok: true, service: 'shazam', kind: 'match', title: 'Midnight City', artist: 'M83', at: atToday } });
+         await chrome.storage.local.set({ identifyStatus: { ok: true, service: 'audd', kind: 'match', title: 'Midnight City', artist: 'M83', at: atToday } });
          await until(() => text(document.getElementById('identify-status')) === 'Last match: Midnight City, ' + expectedStatusTime, 'status match copy');
          expect('settings status reads Last match: title, time', !document.getElementById('identify-status').classList.contains('error'));
-         await chrome.storage.local.set({ identifyStatus: { ok: false, service: 'shazam', kind: 'error', error: 'Shazam 429: rate limited', at: nowMs } });
-         await until(() => text(document.getElementById('identify-status')) === 'Shazam is limiting requests. Try again shortly.', 'status error copy');
+         await chrome.storage.local.set({ identifyStatus: { ok: false, service: 'audd', kind: 'error', error: 'AudD 429: rate limited', at: nowMs } });
+         await until(() => text(document.getElementById('identify-status')) === 'AudD is limiting requests. Try again shortly.', 'status error copy');
          expect('settings status error is one plain sentence', document.getElementById('identify-status').classList.contains('error'));
 
          // Try now opens Songs (focus Back) and starts identification; Back falls back to note when opener is hidden in Settings
@@ -870,24 +905,49 @@ async function main() {
          await until(() => !document.getElementById('media-view').hidden, 'back from Try now');
          expect('Back from hidden opener falls back to note toggle', document.activeElement === document.getElementById('identify-toggle'));
 
-         // With an AudD key saved, service errors offer Try with AudD
+         // Shazam link rendering, error copy and generic Try with fallbacks.
          document.getElementById('identify-toggle').click();
-         await until(() => !document.getElementById('songs-view').hidden, 'songs reopened for AudD fallback');
-         await seedIdentify(baseState({ state: 'service-error', service: 'shazam', error: 'Service not responding', errorDetails: 'Shazam request timed out' }));
-         await until(() => !!document.querySelector('.result-card'), 'error card for AudD fallback');
-         expect('saved key adds Try with AudD to service errors', JSON.stringify(buttonTexts(document.querySelector('.error-actions'))) === JSON.stringify(['Retry', 'Try with AudD', 'Details']), buttonTexts(document.querySelector('.error-actions')));
+         await until(() => !document.getElementById('songs-view').hidden, 'songs reopened for fallback check');
+         await seedIdentify(baseState({
+           state: 'matched',
+           service: 'shazam',
+           match: { ...match, links: { shazam: 'https://www.shazam.com/track/9' } },
+         }));
+         await until(() => !!document.querySelector('.match-card'), 'Shazam match card');
+         const shazamLinkButtons = [...document.querySelectorAll('.match-links .text-btn')].map((b) => text(b));
+         expect('Shazam match shows its provider link', JSON.stringify(shazamLinkButtons) === JSON.stringify(['YouTube', 'Spotify', 'Apple Music', 'Shazam']), shazamLinkButtons);
+         [...document.querySelectorAll('.match-links .text-btn')].find((b) => text(b) === 'Shazam').click();
+         await until(() => createdUrls.at(-1) === 'https://www.shazam.com/track/9', 'Shazam link opens');
+         await seedIdentify(baseState({ state: 'service-error', service: 'audd', error: 'Service not responding', errorDetails: 'AudD request timed out' }));
+         await until(() => !!document.querySelector('.result-card'), 'error card for fallback check');
+         expect('AudD error offers Try with Shazam', JSON.stringify(buttonTexts(document.querySelector('.error-actions'))) === JSON.stringify(['Retry', 'Try with Shazam', 'Details']), buttonTexts(document.querySelector('.error-actions')));
          const auddBefore = chrome._mock.identifyMessages.length;
+         [...document.querySelectorAll('.error-actions .text-btn')].find((b) => text(b) === 'Try with Shazam').click();
+         await until(() => chrome._mock.identifyMessages.length > auddBefore, 'Try with Shazam sends');
+         expect('Try with Shazam starts the Shazam service', chrome._mock.identifyMessages.at(-1).type === 'mcp-identify-start' && chrome._mock.identifyMessages.at(-1).service === 'shazam' && chrome._mock.identifyMessages.at(-1).tabId === 1, chrome._mock.identifyMessages.at(-1));
+         await seedIdentify(baseState({ state: 'none', service: 'audd', error: 'No match', errorDetails: null }));
+         await until(() => text(document.querySelector('.result-title')) === 'No match', 'no-match card for fallback check');
+         expect('AudD no-match offers Try with Shazam', JSON.stringify(buttonTexts(document.querySelector('.error-actions'))) === JSON.stringify(['Retry', 'Try with Shazam']), buttonTexts(document.querySelector('.error-actions')));
+         await seedIdentify(baseState({ state: 'service-error', service: 'shazam', error: 'Service not responding', errorDetails: 'Shazam request timed out' }));
+         await until(() => text(document.querySelector('.result-sentence')).includes('Shazam took too long'), 'Shazam error copy');
+         expect('Shazam error offers Try with AudD', JSON.stringify(buttonTexts(document.querySelector('.error-actions'))) === JSON.stringify(['Retry', 'Try with AudD', 'Details']), buttonTexts(document.querySelector('.error-actions')));
+         const shazamBefore = chrome._mock.identifyMessages.length;
          [...document.querySelectorAll('.error-actions .text-btn')].find((b) => text(b) === 'Try with AudD').click();
-         await until(() => chrome._mock.identifyMessages.length > auddBefore, 'Try with AudD sends');
+         await until(() => chrome._mock.identifyMessages.length > shazamBefore, 'Try with AudD sends');
          expect('Try with AudD starts the AudD service', chrome._mock.identifyMessages.at(-1).type === 'mcp-identify-start' && chrome._mock.identifyMessages.at(-1).service === 'audd' && chrome._mock.identifyMessages.at(-1).tabId === 1, chrome._mock.identifyMessages.at(-1));
-
          // Remove the AudD key and return to Settings, then close Settings via gear (focus restores)
          document.getElementById('settings-toggle').click();
          await until(() => !document.getElementById('settings').hidden, 'settings reopened');
+         await chrome.storage.local.set({ identifyStatus: { ok: false, service: 'shazam', kind: 'error', error: 'Shazam 429: rate limited', at: nowMs } });
+         await until(() => text(document.getElementById('identify-status')) === 'Shazam is limiting requests. Try again shortly.', 'Shazam status copy');
+         expect('Settings translates Shazam errors from the registry label', text(document.getElementById('identify-status')) === 'Shazam is limiting requests. Try again shortly.');
          document.getElementById('audd-remove').click();
          await until(async () => !(await chrome.storage.local.get('auddKey')).auddKey, 'audd key removed');
+         await until(async () => (await chrome.storage.local.get('settings')).settings?.identifyService === null, 'service cleared after key removal');
          await sleep(40);
-         expect('Remove clears the key and disables AudD', document.getElementById('audd-remove').hidden && keyInput.placeholder === 'Not set' && document.querySelector('[data-service-value="audd"]').disabled);
+         expect('Remove clears the key, disables AudD and clears the service choice', document.getElementById('audd-remove').hidden && keyInput.placeholder === 'Not set' && document.querySelector('[data-service-value="audd"]').disabled && document.querySelector('[data-service-value="audd"]').getAttribute('aria-checked') === 'false');
+         const shazamAfterRemove = document.querySelector('[data-service-value="shazam"]');
+         expect('Shazam stays available and unselected after AudD removal', !!shazamAfterRemove && !shazamAfterRemove.disabled && shazamAfterRemove.getAttribute('aria-checked') === 'false');
          document.getElementById('settings-toggle').click();
          await until(() => !document.getElementById('media-view').hidden, 'settings closed via gear');
          expect('gear toggles its view closed and restores focus', document.activeElement === document.getElementById('settings-toggle') && document.getElementById('settings').hidden);
@@ -908,7 +968,7 @@ async function main() {
       console.error(`FAIL  popup songs/settings UI: ${JSON.stringify(songsUi)}`);
     } else {
       console.log('  ok  popup songs view: single status card, match/error cards and translations, 56px art fallback, history container/dates/actions, clear-all empty state, focus restoration');
-      console.log('  ok  popup v2.3.1 regressions: URL/TTL state scope, identify ticks keep history DOM/focus, settings shortcut bindings + Change page, AudD Enter save/Saved, status copy, Try with AudD');
+      console.log('  ok  popup v2.6 (shazam): registry adds Shazam, setup card without a service, first-key save does not select, Shazam links/errors, generic Try with fallbacks');
     }
 
     // --- v2.4 Settings: YouTube cleanup switches + away timer --------------------

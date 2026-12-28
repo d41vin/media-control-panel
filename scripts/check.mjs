@@ -4,7 +4,7 @@
 //   npm test
 
 import { spawnSync } from 'node:child_process';
-import { readFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -20,20 +20,14 @@ const fail = (msg) => {
 };
 const ok = (msg) => console.log(`ok   ${msg}`);
 
-// 1. every JS file parses as a module
+// 1. every JS file parses as a module (including optional branch providers)
 for (const rel of [
   'popup.js',
   'background.js',
-  'lib/page.js',
-  'lib/adapters.js',
-  'lib/settings.js',
-  'lib/speed.js',
-  'lib/manager.js',
-  'lib/loop.js',
-  'lib/identify.js',
-  'lib/signature.js',
-  'lib/providers.js',
-  'lib/pcm-worklet.js',
+  ...readdirSync(join(ext, 'lib'))
+    .filter((name) => name.endsWith('.js'))
+    .sort()
+    .map((name) => `lib/${name}`),
   'offscreen.js',
   'content-youtube.js',
 ]) {
@@ -130,6 +124,9 @@ for (const theme of ['system', 'light', 'dark']) {
   if (!html.includes(`data-theme-value="${theme}"`)) fail(`appearance selector missing "${theme}"`);
 }
 ok('appearance selector offers System, Light and Dark');
+if (!html.includes('id="service-choices"')) fail('popup.html missing provider service choices container');
+if (/data-service-value=/.test(html)) fail('popup.html must build service choices from the provider registry');
+else ok('settings service choices are rendered from the provider registry');
 if (existsSync(join(ext, 'brand'))) fail('extension/brand asset directory should be removed');
 else ok('no brand asset directory');
 const popupCss = readFileSync(join(ext, 'popup.css'), 'utf8');
@@ -198,6 +195,7 @@ for (const key of ['youtubeHideShorts', 'youtubeHideHome', 'youtubeHideRelated',
 if (DEFAULT_SETTINGS.awayMode !== 'off') fail('DEFAULT_SETTINGS.awayMode must be off');
 if (DEFAULT_SETTINGS.awayDuration !== 30) fail('DEFAULT_SETTINGS.awayDuration must be 30');
 if (DEFAULT_SETTINGS.awayCustomHours !== 1) fail('DEFAULT_SETTINGS.awayCustomHours must be 1');
+if (DEFAULT_SETTINGS.identifyService !== null) fail('DEFAULT_SETTINGS.identifyService must be null');
 if (JSON.stringify(AWAY_MODES) !== JSON.stringify(['off', 'away', 'timer'])) fail('AWAY_MODES contract');
 if (JSON.stringify(AWAY_DURATIONS) !== JSON.stringify([15, 30, 60])) fail('AWAY_DURATIONS contract');
 if (validCustomHours(0.5) !== true || validCustomHours(12) !== true || validCustomHours(1.5) !== true) {
@@ -208,16 +206,35 @@ for (const bad of [0, 0.25, 12.5, 1.3, NaN, Infinity, '1.25', null]) {
 }
 if (awayMinutes({ awayDuration: 'custom', awayCustomHours: 1.5 }) !== 90) fail('awayMinutes custom conversion');
 if (awayMinutes({ awayDuration: 15 }) !== 15) fail('awayMinutes preset conversion');
+// registry: built-in providers plus optional extra-providers.js entries
+const extraProviders = await import(pathToFileURL(join(ext, 'lib', 'extra-providers.js')).href);
+if (!Array.isArray(extraProviders.default)) fail('lib/extra-providers.js must export an array');
+const { PROVIDERS, getProvider } = await import(pathToFileURL(join(ext, 'lib', 'providers.js')).href);
+if (!Array.isArray(PROVIDERS) || PROVIDERS.length < 1) fail('provider registry must contain at least the built-in provider');
+for (const provider of PROVIDERS) {
+  if (typeof provider?.id !== 'string' || !provider.id) fail('provider missing id');
+  if (typeof provider?.label !== 'string' || !provider.label) fail(`provider ${provider?.id}: missing label`);
+  if (typeof provider?.help !== 'string' || !provider.help) fail(`provider ${provider?.id}: missing help`);
+  if (typeof provider?.needsKey !== 'boolean') fail(`provider ${provider?.id}: needsKey must be boolean`);
+  if (typeof provider?.recognize !== 'function') fail(`provider ${provider?.id}: missing recognize(samples)`);
+}
+if (getProvider(null) !== null || getProvider('missing-provider') !== null) fail('unknown services must not resolve');
+else ok(`provider registry valid (${PROVIDERS.map((provider) => provider.id).join(', ')})`);
+
 // normalize via the public load/save API against a tiny storage mock
-const mockStore = { settings: undefined };
+const mockStore = { settings: undefined, auddKey: undefined };
 globalThis.chrome = {
   storage: {
     local: {
-      async get() {
+      async get(keys) {
+        if (typeof keys === 'string') return { [keys]: mockStore[keys] };
+        if (Array.isArray(keys)) {
+          return Object.fromEntries(keys.map((key) => [key, mockStore[key]]));
+        }
         return { settings: mockStore.settings };
       },
       async set(obj) {
-        mockStore.settings = obj.settings;
+        for (const [key, value] of Object.entries(obj)) mockStore[key] = value;
       },
     },
   },
@@ -253,6 +270,29 @@ if (accepted.awayMode !== 'timer' || accepted.awayDuration !== 'custom' || accep
 }
 const loaded = await settingsMod.loadSettings();
 if (JSON.stringify(loaded) !== JSON.stringify(accepted)) fail('loadSettings returns the normalized saved settings');
+{
+  const unknownService = await settingsMod.saveSettings({ identifyService: 'missing-provider' });
+  if (unknownService.identifyService !== null) fail('unknown identifyService must normalize to null');
+  const keyless = PROVIDERS.find((provider) => !provider.needsKey);
+  if (keyless) {
+    const chosen = await settingsMod.saveSettings({ identifyService: keyless.id });
+    if (chosen.identifyService !== keyless.id) fail(`available keyless service ${keyless.id} must stay selected`);
+  }
+  const keyed = PROVIDERS.find((provider) => provider.needsKey);
+  if (keyed) {
+    const missing = await settingsMod.saveSettings({ identifyService: keyed.id });
+    if (missing.identifyService !== null) fail(`unavailable keyed service ${keyed.id} must normalize to null`);
+    mockStore[keyed.keyStorageKey ?? 'auddKey'] = 'check-key';
+    const present = await settingsMod.saveSettings({ identifyService: keyed.id });
+    if (present.identifyService !== keyed.id) fail(`keyed service ${keyed.id} must stay selected when its key is present`);
+    const reloaded = await settingsMod.loadSettings();
+    if (reloaded.identifyService !== keyed.id) fail(`loadSettings must keep ${keyed.id} with its key present`);
+    mockStore[keyed.keyStorageKey ?? 'auddKey'] = undefined;
+    const removed = await settingsMod.loadSettings();
+    if (removed.identifyService !== null) fail(`unavailable stored ${keyed.id} must normalize to null`);
+  }
+  ok('identifyService normalizes unknown/unavailable values to null');
+}
 delete globalThis.chrome;
 ok('settings defaults (all v2.4 cleanup switches off, away mode off) and normalization validated');
 
@@ -523,6 +563,16 @@ for (const [f, src] of Object.entries(extFiles)) {
   }
 }
 ok(`message-type contract checked (${Object.keys(MESSAGE_CONTRACT).length} types) and storage-key contract checked (${declaredKeys.size} keys)`);
+
+// 7. branch-local provider tests: scripts/extra-*-test.mjs
+const extraTests = readdirSync(join(root, 'scripts'))
+  .filter((name) => /^extra-.*-test\.mjs$/.test(name))
+  .sort();
+for (const name of extraTests) {
+  const r = spawnSync(process.execPath, [join(root, 'scripts', name)], { stdio: 'inherit' });
+  if (r.status !== 0) fail(`scripts/${name} failed`);
+  else ok(`scripts/${name} passed`);
+}
 
 if (failures) {
   console.error(`\n${failures} check(s) failed`);

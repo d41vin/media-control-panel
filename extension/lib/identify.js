@@ -126,16 +126,30 @@ export function sourceWithTime(url, positionSec) {
   }
 }
 
+/** A cheap silence guard so no service request is made for a silent tap. */
+export function hasAudibleSamples(samples) {
+  if (!samples || typeof samples.length !== 'number') return false;
+  let peak = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i] < 0 ? -samples[i] : samples[i];
+    if (v > peak) {
+      peak = v;
+      if (peak >= 8) return true;
+    }
+  }
+  return false;
+}
+
 /** The best single link an entry has, for the CSV Link column. */
 export function primaryLink(entry) {
-  const links = entry.links ?? {};
+  const links = entry?.links && typeof entry.links === 'object' ? entry.links : {};
+  for (const value of Object.values(links)) {
+    const url = httpsOnly(value);
+    if (url) return url;
+  }
   return (
-    httpsOnly(links.shazam) ??
-    httpsOnly(links.audd) ??
-    httpsOnly(links.spotify) ??
-    httpsOnly(links.appleMusic) ??
-    httpsOnly(entry.sourceUrl) ??
-    searchLinks(entry.title, entry.artist).youtube ??
+    httpsOnly(entry?.sourceUrl) ??
+    searchLinks(entry?.title, entry?.artist).youtube ??
     ''
   );
 }

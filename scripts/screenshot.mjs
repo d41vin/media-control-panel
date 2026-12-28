@@ -383,7 +383,7 @@ async function main() {
       odysseus:
         'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/85/28/de/8528de5e-6fbb-012a-0c8b-b75562b426e0/961.jpg/100x100bb.jpg',
     };
-    const SHAZAM_TRACK = 'https://www.shazam.com/track/519160166/midnight-city';
+    const AUDD_TRACK = 'https://audd.io/';
     const nowMs = Date.now();
     const atToday = nowMs - 9 * 60 * 1000;
     const dYesterday = new Date(nowMs);
@@ -399,8 +399,8 @@ async function main() {
       artist: 'M83',
       album: "Hurry up, We're Dreaming",
       art: ART.midnight,
-      links: { shazam: SHAZAM_TRACK },
-      service: 'shazam',
+      links: { audd: AUDD_TRACK },
+      service: 'audd',
       sourceUrl: 'https://www.youtube.com/watch?v=dX3k_QDnzHE',
       tabTitle: 'Midnight City — M83 (Official Video) - YouTube',
       positionSec: 42,
@@ -415,7 +415,7 @@ async function main() {
       album: 'The Odyssey (Original Motion Picture Soundtrack)',
       art: ART.odysseus,
       links: {},
-      service: 'shazam',
+      service: 'audd',
       sourceUrl: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
       tabTitle: 'The Odyssey | Official Soundtrack',
       positionSec: 0,
@@ -428,7 +428,7 @@ async function main() {
       album: 'A Night At The Opera (Deluxe Edition)',
       art: null,
       links: {},
-      service: 'shazam',
+      service: 'audd',
       sourceUrl: 'https://www.youtube.com/watch?v=fJ9rUzIMcZQ',
       tabTitle: 'Queen – Bohemian Rhapsody (Official Video Remastered)',
       positionSec: 0,
@@ -441,7 +441,7 @@ async function main() {
       artist: 'M83',
       album: "Hurry up, We're Dreaming",
       art: ART.midnight,
-      links: { shazam: SHAZAM_TRACK },
+      links: { audd: AUDD_TRACK },
     };
 
     let reqSeq = 0;
@@ -453,7 +453,7 @@ async function main() {
         state: fixture.state,
         capturedSec: fixture.capturedSec ?? 0,
         targetSec: fixture.targetSec ?? 12,
-        service: fixture.service ?? 'shazam',
+        service: fixture.service ?? 'audd',
         tabTitle: 'Midnight City — sample audio',
         sourceUrl: idleTab.url,
         startedAt: nowMs,
@@ -465,7 +465,7 @@ async function main() {
       return sessionSet({ identify: { [idleTab.id]: entry } });
     };
 
-    const seedLocal = async ({ history = [], audd = false, status = null } = {}) => {
+    const seedLocal = async ({ history = [], audd = true, status = null } = {}) => {
       await localSet({ songHistory: history });
       if (status) await localSet({ identifyStatus: status });
       else await localRemove(['identifyStatus']);
@@ -473,7 +473,7 @@ async function main() {
       else await localRemove(['auddKey']);
       await sleep(60);
     };
-    const baseSettings = (theme, identifyService = 'shazam') => ({
+    const baseSettings = (theme, identifyService = null) => ({
       autoPauseOnOpen: false,
       badge: true,
       recentTabs: true,
@@ -509,8 +509,8 @@ async function main() {
 
     const captureSongsTheme = async (theme) => {
       await sessionRemove(['identify', 'identifyShortcutAt']);
-      await localRemove(['songHistory', 'auddKey', 'identifyStatus']);
-      await localSet({ settings: baseSettings(theme) });
+      await localRemove(['songHistory', 'identifyStatus']);
+      await localSet({ settings: baseSettings(theme, 'audd'), auddKey: 'audd-key-placeholder' });
       const galleryPopup = await openActionPopup([], { waitRows: 0, settleMs: 1500 });
       const ps = galleryPopup.session;
       const stateShot = (name) => shot(ps, `${name}-${theme}.png`, GALLERY_OUT);
@@ -540,7 +540,7 @@ async function main() {
       await waitPopup(ps, `document.querySelector('#songs-status .listen-sub')?.textContent.trim() === 'Matching…'`);
       await stateShot('matching');
 
-      // match with artwork + Shazam link, plus its history row
+      // match with artwork + AudD link, plus its history row
       await seedLocal({ history: historyOne });
       await setIdentify({ state: 'matched', capturedSec: 12, match: matchMidnight });
       await waitPopup(
@@ -586,76 +586,76 @@ async function main() {
       );
       await stateShot('match-broken-art');
 
-      // match with only the three search links (provider returned no Shazam link)
+      // match with only the three search links (provider returned no link)
       await setIdentify({ state: 'matched', capturedSec: 12, match: { ...matchMidnight, links: {} } });
       await waitPopup(
         ps,
         `document.querySelector('#songs-status .match-title')?.textContent === 'Midnight City' && document.querySelectorAll('#songs-status .match-links .text-btn').length === 3`,
       );
-      await stateShot('match-no-shazam');
+      await stateShot('match-no-link');
 
-      // no match / silent (saved AudD key shows Try with AudD)
+      // no match / silent (single service: no fallback button)
       await seedLocal({ history: [], audd: true });
       await setIdentify({ state: 'none', capturedSec: 12 });
       await waitPopup(
         ps,
-        `document.querySelector('#songs-status .result-title')?.textContent === 'No match' && [...document.querySelectorAll('#songs-status .error-actions .text-btn')].some((b) => b.textContent === 'Try with AudD')`,
+        `document.querySelector('#songs-status .result-title')?.textContent === 'No match' && ![...document.querySelectorAll('#songs-status .error-actions .text-btn')].some((b) => /^Try with/.test(b.textContent))`,
       );
       await stateShot('no-match');
       await setIdentify({ state: 'silent', capturedSec: 12 });
       await waitPopup(ps, `document.querySelector('#songs-status .result-title')?.textContent === 'Nothing audible'`);
       await stateShot('silent');
 
-      // provider timeout without a key
-      await seedLocal({ history: [], audd: false });
-      await setIdentify({
-        state: 'service-error',
-        capturedSec: 12,
-        service: 'shazam',
-        error: 'Service not responding',
-        errorDetails: 'Shazam request timed out',
-      });
-      await waitPopup(
-        ps,
-        `document.querySelector('#songs-status .result-title')?.textContent === 'Request timed out' && ![...document.querySelectorAll('#songs-status .error-actions .text-btn')].some((b) => b.textContent === 'Try with AudD')`,
-      );
-      await stateShot('error-timeout');
-
-      // timeout with Details expanded and Try with AudD (key saved)
+      // provider timeout
       await seedLocal({ history: [], audd: true });
       await setIdentify({
         state: 'service-error',
         capturedSec: 12,
-        service: 'shazam',
+        service: 'audd',
         error: 'Service not responding',
-        errorDetails: 'Shazam request timed out',
+        errorDetails: 'AudD request timed out',
       });
       await waitPopup(
         ps,
-        `document.querySelector('#songs-status .result-title')?.textContent === 'Request timed out' && [...document.querySelectorAll('#songs-status .error-actions .text-btn')].some((b) => b.textContent === 'Try with AudD')`,
+        `document.querySelector('#songs-status .result-title')?.textContent === 'Request timed out' && ![...document.querySelectorAll('#songs-status .error-actions .text-btn')].some((b) => /^Try with/.test(b.textContent))`,
+      );
+      await stateShot('error-timeout');
+
+      // timeout with Details expanded
+      await seedLocal({ history: [], audd: true });
+      await setIdentify({
+        state: 'service-error',
+        capturedSec: 12,
+        service: 'audd',
+        error: 'Service not responding',
+        errorDetails: 'AudD request timed out',
+      });
+      await waitPopup(
+        ps,
+        `document.querySelector('#songs-status .result-title')?.textContent === 'Request timed out'`,
       );
       await popupClickText(ps, '#songs-status .error-actions .text-btn', 'Details');
       await waitPopup(
         ps,
         `(() => {
            const d = document.querySelector('#songs-status .result-detail');
-           return d && !d.hidden && d.textContent === 'Shazam request timed out';
+           return d && !d.hidden && d.textContent === 'AudD request timed out';
          })()`,
       );
       await stateShot('error-timeout-details');
 
       // network failure
-      await seedLocal({ history: [], audd: false });
+      await seedLocal({ history: [], audd: true });
       await setIdentify({
         state: 'service-error',
         capturedSec: 12,
-        service: 'shazam',
+        service: 'audd',
         error: 'Service not responding',
-        errorDetails: 'Shazam network error: Failed to fetch',
+        errorDetails: 'AudD network error: Failed to fetch',
       });
       await waitPopup(
         ps,
-        `document.querySelector('#songs-status .result-title')?.textContent === 'Connection failed' && document.querySelector('#songs-status .result-sentence')?.textContent.includes('Shazam')`,
+        `document.querySelector('#songs-status .result-title')?.textContent === 'Connection failed' && document.querySelector('#songs-status .result-sentence')?.textContent.includes('AudD')`,
       );
       await stateShot('error-network');
 
@@ -663,14 +663,14 @@ async function main() {
       await setIdentify({
         state: 'service-error',
         capturedSec: 12,
-        service: 'shazam',
+        service: 'audd',
         error: 'Service not responding',
-        errorDetails: 'Shazam 429: Too Many Requests',
+        errorDetails: 'AudD 429: Too Many Requests',
       });
       await waitPopup(ps, `document.querySelector('#songs-status .result-title')?.textContent === 'Too many requests'`);
       await stateShot('error-429');
 
-      // AudD rejected key / missing key
+      // AudD rejected key
       await seedLocal({ history: [], audd: true });
       await setIdentify({
         state: 'service-error',
@@ -684,19 +684,9 @@ async function main() {
         `document.querySelector('#songs-status .result-sentence')?.textContent.includes('AudD rejected the API key')`,
       );
       await stateShot('error-audd-key');
-      await seedLocal({ history: [], audd: false });
-      await setIdentify({
-        state: 'service-error',
-        capturedSec: 12,
-        service: 'audd',
-        error: 'Service not responding',
-        errorDetails: 'AudD needs an API key (add one in Settings)',
-      });
-      await waitPopup(ps, `document.querySelector('#songs-status .result-title')?.textContent === 'AudD key needed'`);
-      await stateShot('error-audd-no-key');
 
       // capture timeout (a capture error, not a provider timeout)
-      await setIdentify({ state: 'capture-error', capturedSec: 12, service: 'shazam', error: 'Capture timed out' });
+      await setIdentify({ state: 'capture-error', capturedSec: 12, service: 'audd', error: 'Capture timed out' });
       await waitPopup(ps, `document.querySelector('#songs-status .result-title')?.textContent === 'Listening timed out'`);
       await stateShot('error-capture-timeout');
 
@@ -704,7 +694,7 @@ async function main() {
       await setIdentify({
         state: 'capture-error',
         capturedSec: 0,
-        service: 'shazam',
+        service: 'audd',
         error: 'Cannot capture a tab with an active stream.',
       });
       await waitPopup(
@@ -715,7 +705,7 @@ async function main() {
       await setIdentify({
         state: 'capture-error',
         capturedSec: 0,
-        service: 'shazam',
+        service: 'audd',
         error: 'Extension has not been invoked for the current page (see activeTab permission).',
       });
       await waitPopup(
@@ -726,7 +716,7 @@ async function main() {
       await setIdentify({
         state: 'capture-error',
         capturedSec: 0,
-        service: 'shazam',
+        service: 'audd',
         error: 'Cannot access a chrome:// URL',
       });
       await waitPopup(
@@ -736,12 +726,12 @@ async function main() {
       await stateShot('error-protected-page');
 
       // interrupted
-      await setIdentify({ state: 'interrupted', capturedSec: 4, service: 'shazam' });
+      await setIdentify({ state: 'interrupted', capturedSec: 4, service: 'audd' });
       await waitPopup(ps, `document.querySelector('#songs-status .result-title')?.textContent === 'Identification was interrupted'`);
       await stateShot('interrupted');
 
       // idle + history list (today, yesterday, older; artwork + letter fallback)
-      await seedLocal({ history: historyThree, audd: false });
+      await seedLocal({ history: historyThree, audd: true });
       await setIdentify(null);
       await waitPopup(
         ps,
@@ -749,12 +739,12 @@ async function main() {
       );
       await stateShot('idle');
 
-      // expanded row with Shazam + Source (six buttons in the 3-column grid)
+      // expanded row with AudD + Source (six buttons in the 3-column grid)
       await popupClick(ps, '#history-list .song-row:nth-child(1) .song-main');
       await waitPopup(ps, `!!document.querySelector('#history-list .song-row:nth-child(1) .song-expanded')`);
       await stateShot('history-expanded');
 
-      // expanded row without Shazam (five buttons -> 3 + 2), row 2 Yesterday
+      // expanded row without a provider link (five buttons -> 3 + 2), row 2 Yesterday
       await popupClick(ps, '#history-list .song-row:nth-child(2) .song-main');
       await waitPopup(ps, `!!document.querySelector('#history-list .song-row:nth-child(2) .song-expanded')`);
       await stateShot('history-expanded-plain');
@@ -803,10 +793,10 @@ async function main() {
       await popupClick(ps, '#settings-toggle');
       await waitPopup(ps, `!document.getElementById('settings').hidden`);
       await localRemove(['auddKey', 'identifyStatus']);
-      await localSet({ settings: baseSettings(theme, 'shazam') });
+      await localSet({ settings: baseSettings(theme, null) });
       await waitPopup(
         ps,
-        `document.getElementById('identify-status').textContent.trim() === 'No identification yet.' && document.querySelector('[data-service-value="shazam"]').getAttribute('aria-checked') === 'true' && document.getElementById('audd-remove').hidden`,
+        `document.getElementById('identify-status').textContent.trim() === 'No identification yet.' && (() => { const b = document.querySelector('[data-service-value="audd"]'); return b && b.getAttribute('aria-checked') === 'false' && b.disabled && document.getElementById('audd-remove').hidden; })()`,
       );
       await sleep(250); // command bindings refresh
       await stateShot('settings-no-key');
@@ -844,20 +834,19 @@ async function main() {
       await evalIn(cdp, ps, `document.querySelector('.settings-scroll').scrollTop = 0`);
       await sleep(150);
 
-      await localRemove(['auddKey']);
-      await localSet({ settings: baseSettings(theme, 'shazam') });
+      await localSet({ settings: baseSettings(theme, 'audd') });
       await localSet({
         identifyStatus: {
           ok: false,
-          service: 'shazam',
+          service: 'audd',
           kind: 'error',
-          error: 'Shazam request timed out',
+          error: 'AudD request timed out',
           at: Date.now(),
         },
       });
       await waitPopup(
         ps,
-        `document.querySelector('[data-service-value="shazam"]').getAttribute('aria-checked') === 'true' && document.getElementById('identify-status').textContent.trim() === 'Shazam took too long to respond. Try again in a moment.' && document.getElementById('identify-status').classList.contains('error')`,
+        `document.querySelector('[data-service-value="audd"]').getAttribute('aria-checked') === 'true' && document.getElementById('identify-status').textContent.trim() === 'AudD took too long to respond. Try again in a moment.' && document.getElementById('identify-status').classList.contains('error')`,
       );
       await stateShot('settings-error');
       await evalIn(

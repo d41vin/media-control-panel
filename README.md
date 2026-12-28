@@ -44,8 +44,10 @@ Change them at `chrome://extensions/shortcuts`.
 
 ## Song identification
 
-- **Shazam** (default) needs no key. It uses an **unofficial** endpoint that may break, limit requests, or be against Shazam's terms. Use it at your own discretion. An audio fingerprint is sent, not the audio.
-- **AudD** (optional) is an official, paid API. Add your own key in Settings. A short audio clip is sent to AudD. The key stays in your browser.
+No service is selected by default. Choose one in Settings first.
+
+- **Shazam** needs no key. It uses an **unofficial** endpoint that may break, limit requests, or be against Shazam's terms. Use it at your own discretion. An audio fingerprint is sent, not the audio.
+- **AudD** is an official, paid API. Add your own key in Settings. New accounts get 300 free requests and it is paid after that. A short audio clip is sent to AudD only when you ask. The key stays in your browser.
 
 ## Privacy
 
